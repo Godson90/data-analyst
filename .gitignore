@@ -2,6 +2,9 @@
 .venv/
 .env
 .env.*
+!.env.example
+*.pem
+*.key
 out/
 node_modules/
 .next/

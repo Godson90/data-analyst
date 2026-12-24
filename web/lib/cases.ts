@@ -78,6 +78,10 @@ export function fetchCases(apiBase: string, token: string): Promise<CaseSummary[
   return getJson<CaseSummary[]>(apiBase, token, "/cases");
 }
 
+const CASE_ID_RE = /^[0-9a-f]{64}$/;
+
 export function fetchCase(apiBase: string, token: string, id: string): Promise<CaseDetail> {
+  // Case ids are 64 hex chars; anything else cannot exist, so answer 404 without a request.
+  if (!CASE_ID_RE.test(id)) return Promise.reject(new ApiError(404));
   return getJson<CaseDetail>(apiBase, token, `/cases/${encodeURIComponent(id)}`);
 }

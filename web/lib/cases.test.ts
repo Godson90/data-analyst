@@ -56,10 +56,18 @@ describe("fetchCases", () => {
 });
 
 describe("fetchCase", () => {
-  it("encodes the id in the path", async () => {
+  const id = "ab".repeat(32);
+  it("requests the case path for a valid id", async () => {
     const f = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ ...row, history: [] }) });
     vi.stubGlobal("fetch", f);
-    await fetchCase("http://api", "tok", "a/b");
-    expect(f.mock.calls[0][0]).toBe("http://api/cases/a%2Fb");
+    await fetchCase("http://api", "tok", id);
+    expect(f.mock.calls[0][0]).toBe(`http://api/cases/${id}`);
+  });
+  it.each(["..", "abc", "a/b", "AB".repeat(32)])("rejects %s with ApiError 404 and no request", async (bad) => {
+    const f = vi.fn();
+    vi.stubGlobal("fetch", f);
+    await expect(fetchCase("http://api", "tok", bad)).rejects.toMatchObject({ status: 404 });
+    await expect(fetchCase("http://api", "tok", bad)).rejects.toBeInstanceOf(ApiError);
+    expect(f).not.toHaveBeenCalled();
   });
 });
