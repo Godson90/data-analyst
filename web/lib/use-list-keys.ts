@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 /** Enter on a focused control belongs to that control, not to the list. */
 const INTERACTIVE = 'a, button, summary, [role="button"], [tabindex]:not([tabindex="-1"])';
 
-function isTyping(target: EventTarget | null): boolean {
+export function isTyping(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return target.closest("input, textarea, select, [contenteditable]") !== null;
 }

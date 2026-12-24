@@ -1,71 +1,77 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
+import { CaseHeader } from "@/components/case/case-header";
+import { EvidenceTable, hasHighlights } from "@/components/case/evidence-table";
+import { NotesPanel } from "@/components/case/notes-panel";
+import { Timeline } from "@/components/case/timeline";
+import { Panel } from "@/components/dashboard/panel";
 import { FlagBanner } from "@/components/flag-banner";
 import { Notice } from "@/components/notice";
-import { StateBadge } from "@/components/state-badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { ApiError, getCase, type CaseDetail } from "@/lib/api";
-import { safeMoney } from "@/lib/format";
+import { ApiError, getCase, getEvidence, getMe, listUsers, type CaseDetail, type Me } from "@/lib/api";
+import { canWorkCase } from "@/lib/pending";
 
 export default async function CasePage({ params }: PageProps<"/cases/[id]">) {
   await connection();
   const { id } = await params;
-  const back = (
-    <Link className="underline underline-offset-2" href="/queue">
-      Back to queue
-    </Link>
-  );
+
   let c: CaseDetail;
+  let me: Me;
   try {
-    c = await getCase(id);
+    [c, me] = await Promise.all([getCase(id), getMe()]);
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) notFound();
     const signedOut = e instanceof ApiError && e.status === 401;
     return (
       <main className="mx-auto w-full max-w-4xl space-y-4 p-4">
-        <Notice title={signedOut ? "Not signed in" : "Case unavailable"}>
+        <Notice title={signedOut ? "Session expired" : "Case unavailable"}>
           {signedOut
-            ? "Your session was not accepted. Sign in and try again."
+            ? "Your session has expired; reload to sign in again."
             : "The case service could not be reached. Try again shortly."}
         </Notice>
-        {back}
+        <Link className="underline underline-offset-2" href="/queue">
+          Back to queue
+        </Link>
       </main>
     );
   }
 
-  const rows: [string, React.ReactNode][] = [
-    ["Rule", `${c.rule_id}${c.rule_version ? ` (v${c.rule_version})` : ""}`],
-    ["Entity", c.entity_key],
-    ["Amount at risk", safeMoney(c.amount_at_risk)],
-    ["Score", String(c.score)],
-    ["State", <StateBadge key="s" state={c.state} />],
-    ["Evidence", c.evidence_ids?.length ? c.evidence_ids.join(", ") : "None"],
-  ];
+  // Each of these degrades on its own: names fall back to ids, evidence to its panel's error.
+  const [users, evidence] = await Promise.all([
+    listUsers().catch(() => []),
+    getEvidence(id).catch(() => null),
+  ]);
+  const names = Object.fromEntries(users.map((u) => [u.user_id, u.display_name]));
+  const payments = evidence?.payments.length ?? 0;
 
   return (
-    <main className="mx-auto w-full max-w-4xl space-y-4 p-4">
-      {back}
+    <main className="mx-auto w-full max-w-7xl space-y-4 p-4 md:p-6">
+      <CaseHeader case={c} me={me} users={users} />
       <FlagBanner />
-      <Card>
-        <CardHeader>
-          <CardTitle>Case {c.case_id}</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <dl className="grid grid-cols-[10rem_1fr] gap-x-4 gap-y-2 text-sm">
-            {rows.map(([k, v]) => (
-              <div key={k} className="contents">
-                <dt className="font-medium text-muted-foreground">{k}</dt>
-                <dd>{v}</dd>
-              </div>
-            ))}
-          </dl>
-          <section aria-labelledby="reason">
-            <h2 id="reason" className="text-sm font-medium text-muted-foreground">Reason flagged</h2>
-            <p className="text-sm whitespace-pre-wrap">{c.reason}</p>
-          </section>
-        </CardContent>
-      </Card>
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
+        <div className="min-w-0 space-y-4">
+          <Panel
+            title={evidence ? `Evidence · ${payments} payment${payments === 1 ? "" : "s"}` : "Evidence"}
+            subtitle={evidence && hasHighlights(evidence) ? "Matching fields highlighted" : undefined}
+            error={evidence === null}
+          >
+            {evidence && <EvidenceTable evidence={evidence} />}
+          </Panel>
+          <Card size="sm" className="min-w-0">
+            <CardHeader>
+              <CardTitle>Why this was flagged</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="whitespace-pre-wrap break-words text-muted-foreground">{c.reason}</p>
+            </CardContent>
+          </Card>
+        </div>
+        <div className="min-w-0 space-y-4">
+          <NotesPanel caseId={c.case_id} notes={c.notes} names={names} canWrite={canWorkCase(me, c)} />
+          <Timeline case={c} names={names} />
+        </div>
+      </div>
     </main>
   );
 }

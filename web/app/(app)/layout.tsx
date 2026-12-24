@@ -1,4 +1,5 @@
 import { connection } from "next/server";
+import { PendingProvider } from "@/components/case/pending-provider";
 import { AppSidebar } from "@/components/shell/app-sidebar";
 import { Header, type DevSwitcherProps } from "@/components/shell/header";
 import { Notice } from "@/components/notice";
@@ -74,12 +75,14 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   const [count, dev] = await Promise.all([openCount(me), devSwitcher(session.devUser)]);
 
   return (
-    <SidebarProvider>
-      <AppSidebar displayName={me.display_name} roles={me.roles} openCount={count} />
-      <div className="flex min-w-0 flex-1 flex-col">
-        <Header devSwitcher={dev} />
-        {children}
-      </div>
-    </SidebarProvider>
+    <PendingProvider>
+      <SidebarProvider>
+        <AppSidebar displayName={me.display_name} roles={me.roles} openCount={count} />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <Header devSwitcher={dev} />
+          {children}
+        </div>
+      </SidebarProvider>
+    </PendingProvider>
   );
 }
