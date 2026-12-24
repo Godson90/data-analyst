@@ -107,3 +107,33 @@ def test_synth_recall():
     flagged = {i for f in findings for i in f.evidence_ids}
     for ids in truth[truth.rule_id == "REVERSAL_NOT_FLAGGED"].payment_ids:
         assert not (set(ids.split(",")) & flagged)
+
+
+def test_unrelated_small_payment_does_not_hide_split():
+    f = run([row("S", "100.00", 1), row("A", "2600.00", 6), row("B", "2600.00", 9)])
+    assert len(f) == 1
+    assert f[0].evidence_ids == ("A", "B")
+    assert f[0].amount_at_risk == money("5200.00")
+
+
+def test_small_payment_included_when_its_window_qualifies():
+    f = run([row("S", "100.00", 1), row("A", "2600.00", 3), row("B", "2600.00", 6)])
+    assert len(f) == 1 and f[0].evidence_ids == ("S", "A", "B")
+
+
+def test_null_agency_rows_not_dropped():
+    f = run([row("A", "2600.00", 1, agency=None), row("B", "2600.00", 2, agency=None)])
+    assert len(f) == 1 and f[0].evidence_ids == ("A", "B")
+    assert run([row("A", "2600.00", 1, agency=None), row("B", "2600.00", 2)]) == []
+
+
+def test_null_vendor_rows_not_dropped():
+    f = run([row("A", "2600.00", 1, vendor_id=None), row("B", "2600.00", 2, vendor_id=None)])
+    assert len(f) == 1
+    assert run([row("A", "2600.00", 1, vendor_id=None), row("B", "2600.00", 2)]) == []
+
+
+def test_null_pay_date_rows_skipped():
+    rows = [row("A", "2600.00", 1), row("B", "2600.00", 2)]
+    rows[1]["pay_date"] = None
+    assert run(rows) == []

@@ -96,3 +96,37 @@ def test_cli_missing_input(tmp_path):
 
 def test_runresult_type(data):
     assert isinstance(run_detection(data), RunResult)
+
+
+def test_hostile_source_values_do_not_abort_run(data):
+    import pandas as pd
+
+    d = {k: v.copy() for k, v in data.items()}
+    pay = d["payments"]
+    base = pay.iloc[[0]].copy()
+    extra = pd.concat([base, base], ignore_index=True)
+    extra["payment_id"] = ["HOSTILE-1", "HOSTILE-2"]
+    extra["invoice_no"] = "CRIME 7"
+    extra["amount"] = Decimal("123.45")
+    extra["pay_date"] = pd.Timestamp("2025-06-01")
+    d["payments"] = pd.concat([pay, extra], ignore_index=True)
+    vend = d["vendors"].copy()
+    vid = vend["vendor_id"].iloc[0]
+    vend.loc[vend.index[0], "name"] = "Fraud Kickback LLC"
+    d["vendors"] = vend
+    ex = d["exclusions"]
+    row = ex.iloc[[0]].copy()
+    row["name"] = "Fraud Kickback LLC"
+    row["tin"] = None
+    d["exclusions"] = pd.concat([ex, row], ignore_index=True)
+    emp = d["employees"].copy()
+    emp.loc[emp.index[0], "address"] = "Crime Street 1"
+    emp.loc[emp.index[0], "bank_account"] = vend["bank_account"].iloc[0]
+    d["employees"] = emp
+    res = run_detection(d)
+    assert res.findings
+    assert any({"HOSTILE-1", "HOSTILE-2"} <= set(f.evidence_ids) for f in res.findings)
+    assert any(f.rule_id == "EXCL_MATCH" and f.entity_key == vid for f in res.findings)
+    for f in res.findings:
+        low = f.reason.lower()
+        assert "crime" not in low and "fraud" not in low and "kickback" not in low

@@ -55,7 +55,7 @@ def test_different_vendor_or_amount_not_flagged():
 
 
 def test_near_invoice_lower_score():
-    f = run([row("A", "10234"), row("B", "10284")])
+    f = run([row("A", "10234"), row("B", "102345")])
     assert len(f) == 1 and f[0].score == 0.75
 
 
@@ -82,3 +82,37 @@ def test_chain_longer_than_window_split():
             for i, d in enumerate(["2025-01-01", "2025-03-02", "2025-05-01", "2025-06-30"])]
     f = run(rows)
     assert len(f) == 2 and all(len(x.evidence_ids) == 2 for x in f)
+
+
+def test_recurring_sequential_invoices_not_flagged():
+    rows = [row(f"P{i}", f"RENT-100{i}", amount="2500.00", pay_date=f"2025-0{i + 1}-01")
+            for i in range(6)]
+    assert run(rows) == []
+
+
+def test_near_invoice_confusable_flagged():
+    f = run([row("A", "INV-1O23", pay_date="2025-02-01"),
+             row("B", "INV-1023", pay_date="2025-02-06")])
+    assert len(f) == 1 and f[0].score == 0.75
+
+
+def test_near_invoice_outside_14_days_not_flagged():
+    assert run([row("A", "10234", pay_date="2025-02-01"),
+                row("B", "1O234", pay_date="2025-02-16")]) == []
+
+
+def test_near_invoice_insert_delete_within_14_days_flagged():
+    assert len(run([row("A", "10234", pay_date="2025-02-01"),
+                    row("B", "102345", pay_date="2025-02-15")])) == 1
+
+
+def test_null_pay_date_rows_skipped():
+    rows = [row("A", "INV-1", pay_date=None), row("B", "INV-1", pay_date=None),
+            row("C", "INV-1", pay_date="2025-02-01")]
+    assert run(rows) == []
+    assert run([row("A", "10234", pay_date=None), row("B", "10235", pay_date="2025-02-01")]) == []
+
+
+def test_reason_has_no_invoice_numbers():
+    f = run([row("A", "CRIME 7"), row("B", "CRIME 7")])
+    assert len(f) == 1 and "CRIME" not in f[0].reason
