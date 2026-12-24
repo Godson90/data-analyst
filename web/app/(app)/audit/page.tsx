@@ -4,17 +4,12 @@ import { Forbidden } from "@/components/forbidden";
 import { Notice } from "@/components/notice";
 import { loadUserNames } from "@/components/queue/load";
 import { ApiError, getAudit, listCases, type AuditPage } from "@/lib/api";
+import { outcomeLabel } from "@/lib/audit";
 import { shortIds, stateLabel } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const CASE_ID_RE = /^[0-9a-f]{64}$/;
 const PAGE_SIZE = 50;
-
-/** Outcome the log records for an action; absent means the action went through. */
-function outcome(detail: Record<string, unknown>): string {
-  const o = detail.outcome ?? detail.result;
-  return typeof o === "string" && o ? stateLabel(o) : "Recorded";
-}
 
 export default async function AuditPage({ searchParams }: PageProps<"/audit">) {
   await connection();
@@ -87,7 +82,12 @@ export default async function AuditPage({ searchParams }: PageProps<"/audit">) {
                 <td className="px-2 py-1.5">{names[r.actor] ?? r.actor}</td>
                 <td className="break-words px-2 py-1.5">{stateLabel(r.action)}</td>
                 <td className="break-all px-2 py-1.5 tabular-nums">{target(r.target)}</td>
-                <td className="px-2 py-1.5">{outcome(r.detail)}</td>
+                <td className="px-2 py-1.5">
+                  {(() => {
+                    const o = outcomeLabel(r.detail);
+                    return <span className={o.ok ? undefined : "text-amber-700 dark:text-amber-400"}>{o.text}</span>;
+                  })()}
+                </td>
               </tr>
             ))}
           </tbody>

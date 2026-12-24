@@ -6,6 +6,7 @@ export const dynamic = "force-dynamic";
 type Match = { type: "case" | "vendor" | "page"; label: string; href: string };
 
 const LIMIT = 8;
+const MAX_CASES = 5;
 const HEADERS = { "Cache-Control": "no-store" };
 
 /** Pages the palette can open; mirrors the sidebar's role rules (the API enforces access). */
@@ -57,7 +58,7 @@ export async function GET(request: Request) {
         });
       }
     }
-    const results = [...caseMatches, ...vendors.values(), ...pages].slice(0, LIMIT);
+    const results = [...caseMatches.slice(0, MAX_CASES), ...vendors.values(), ...pages].slice(0, LIMIT);
     return Response.json({ results }, { headers: HEADERS });
   } catch (e) {
     const status = e instanceof ApiError && (e.status === 401 || e.status === 403) ? e.status : 502;

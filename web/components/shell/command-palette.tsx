@@ -95,7 +95,10 @@ export function CommandPalette() {
 
   function onOpenChange(next: boolean) {
     setOpen(next);
-    if (!next) setQuery("");
+    if (!next) {
+      setQuery("");
+      setResults([]);
+    }
   }
 
   function go(href: string) {
