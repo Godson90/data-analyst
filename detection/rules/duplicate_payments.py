@@ -26,12 +26,12 @@ def _edit_distance_le1(a: str, b: str) -> bool:
 
 
 def _clusters(sub: pd.DataFrame, window_days: int) -> list[pd.DataFrame]:
-    """Split rows (sorted by pay_date) into chains whose consecutive gaps fit the window."""
+    """Split rows into clusters spanning at most window_days from the cluster's first payment."""
     sub = sub.sort_values(["pay_date", "payment_id"])
     out, start = [], 0
     dates = list(sub["pay_date"])
     for i in range(1, len(dates) + 1):
-        if i == len(dates) or (dates[i] - dates[i - 1]).days > window_days:
+        if i == len(dates) or (dates[i] - dates[start]).days > window_days:
             out.append(sub.iloc[start:i])
             start = i
     return out
@@ -79,6 +79,7 @@ def duplicate_payments(data: dict[str, pd.DataFrame], window_days: int = 90) -> 
                 used.update(grp["payment_id"])
 
     # Second pass: same vendor and amount, invoice numbers one edit apart.
+    # Anchor-based, non-transitive grouping is intentional (keeps every member near the anchor).
     rest = pos[~pos["payment_id"].isin(used)]
     for (vendor, _amt), sub in rest.groupby(["vendor_id", "amount"], sort=True):
         if len(sub) < 2:

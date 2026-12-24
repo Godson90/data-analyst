@@ -75,3 +75,10 @@ def test_synth_recall():
     flagged = {i for f in findings for i in f.evidence_ids}
     for ids in truth[truth.rule_id == "REVERSAL_NOT_FLAGGED"].payment_ids:
         assert not (set(ids.split(",")) & flagged)
+
+
+def test_chain_longer_than_window_split():
+    rows = [row(f"P{i}", "INV-1", pay_date=d)
+            for i, d in enumerate(["2025-01-01", "2025-03-02", "2025-05-01", "2025-06-30"])]
+    f = run(rows)
+    assert len(f) == 2 and all(len(x.evidence_ids) == 2 for x in f)
