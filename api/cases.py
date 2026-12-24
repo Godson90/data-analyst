@@ -165,3 +165,24 @@ class CaseStore:
                 {"author": author, "created_at": datetime.now(UTC).isoformat(), "text": text}
             )
             return copy.deepcopy(case)
+
+    def reassign(
+        self, case_id: str, assignee: str, actor: str, audit: AuditHook | None = None
+    ) -> Case:
+        with self._lock:
+            case = self._cases.get(case_id)
+            if case is None:
+                raise CaseNotFound(case_id)
+            if audit is not None:
+                audit(copy.deepcopy(case))
+            case.history.append(
+                {
+                    "ts": datetime.now(UTC).isoformat(),
+                    "actor": actor,
+                    "event": "assignment",
+                    "from": sorted(case.assignees),
+                    "to": assignee,
+                }
+            )
+            case.assignees = {assignee}
+            return copy.deepcopy(case)

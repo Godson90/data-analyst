@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,6 +34,7 @@ from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
 from api.cases import Case, CaseState, CaseStore, InvalidTransition
 from api.evidence import EvidenceIndex
+from api.stats import compute_stats
 from api.users import UserDirectory
 
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
@@ -42,6 +43,7 @@ DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
 NOT_FOUND = {"detail": "Case not found"}
 LOG = logging.getLogger(__name__)
 CASE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+FIXED_TARGETS = frozenset({"cases", "users", "stats", "audit", "me"})  # non-case audit targets
 SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -50,7 +52,7 @@ def audit_target(case_id: str) -> str:
 
     Anything else (attacker-controlled, possibly unbounded) is recorded as a short hash.
     """
-    if case_id == "cases" or CASE_ID_RE.fullmatch(case_id):  # "cases" = the list target
+    if case_id in FIXED_TARGETS or CASE_ID_RE.fullmatch(case_id):
         return case_id
     return "invalid-id:" + hashlib.sha256(case_id.encode("utf-8", "replace")).hexdigest()[:16]
 
@@ -62,6 +64,10 @@ class AuditWriteError(RuntimeError):
 class DispositionBody(BaseModel):
     state: CaseState
     reason: str = Field(max_length=2000)
+
+
+class AssignBody(BaseModel):
+    assignee: str = Field(max_length=200)
 
 
 class NoteBody(BaseModel):
@@ -103,6 +109,12 @@ def _can_disposition(p: Principal, case: Case) -> bool:
     return Role.auditor in p.roles and p.user_id in case.assignees
 
 
+def _path_target(request: Request) -> str:
+    """The case id from the path, else the first path segment (a fixed literal or hashed)."""
+    segment = request.url.path.strip("/").split("/", 1)[0] or "cases"
+    return request.path_params.get("case_id", segment)
+
+
 def _principal(request: Request) -> Principal:
     """Authenticate the bearer token; on failure audit ``auth_failed`` and answer 401.
 
@@ -118,7 +130,7 @@ def _principal(request: Request) -> Principal:
             raise AuthError("missing token")
         p = verifier.verify(token.strip())
     except AuthError:
-        target = audit_target(request.path_params.get("case_id", "cases"))
+        target = audit_target(_path_target(request))
         audit.append("anonymous", "auth_failed", target, {"outcome": 401})
         raise HTTPException(
             status_code=401,
@@ -201,7 +213,7 @@ def create_app(
                                     headers=e.headers)
         endpoint = request.scope.get("endpoint")
         action = endpoint.__name__ if endpoint is not None else "invalid_request"
-        target = audit_target(request.path_params.get("case_id", "cases"))
+        target = audit_target(_path_target(request))
         audit.append(p.user_id, action, target, {"outcome": 422})
         return await request_validation_exception_handler(request, exc)
 
@@ -251,7 +263,7 @@ def create_app(
 
     @app.get("/me")
     def read_me(p: Caller):
-        return respond(p, "read_me", p.user_id, 200, {
+        return respond(p, "read_me", "me", 200, {
             "user_id": p.user_id,
             "display_name": users.display_name(p.user_id),
             "roles": sorted(str(r) for r in p.roles),
@@ -264,6 +276,46 @@ def create_app(
         body = [{"user_id": u.user_id, "display_name": u.display_name,
                  "roles": sorted(u.roles)} for u in users.all()]
         return respond(p, "list_users", "users", 200, body, count=len(body))
+
+    @app.post("/cases/{case_id}/assignment")
+    def assignment(case_id: str, body: AssignBody, p: Caller):
+        if Role.supervisor not in p.roles:
+            return forbidden(p, "assignment", case_id)
+        case = store.get(case_id)
+        if case is None:
+            return respond(p, "assignment", case_id, 404, NOT_FOUND)
+        if body.assignee not in users.auditors():
+            return respond(p, "assignment", case_id, 422, {"detail": "Unknown auditor"})
+        try:
+            updated = store.reassign(
+                case_id, body.assignee, p.user_id,
+                audit=audit_change(p, "assignment", case_id,
+                                   **{"from": sorted(case.assignees), "to": body.assignee}),
+            )
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
+
+    @app.get("/stats")
+    def read_stats(p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_stats", "stats")
+        visible = [c for c in store.list() if _can_read(p, c)]
+        return respond(p, "read_stats", "stats", 200, compute_stats(visible, evidence),
+                       count=len(visible))
+
+    @app.get("/audit")
+    def read_audit(
+        p: Caller,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        before: Annotated[int | None, Query(ge=1)] = None,
+    ):
+        if not p.roles & READ_ALL_ROLES:
+            return forbidden(p, "read_audit", "audit")
+        records = audit.read(limit=limit, before=before)
+        verified = audit.verify()[0]
+        return respond(p, "read_audit", "audit", 200,
+                       {"records": records, "verified": verified}, count=len(records))
 
     @app.get("/cases/{case_id}/evidence")
     def read_evidence(case_id: str, p: Caller):

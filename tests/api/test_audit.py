@@ -225,3 +225,21 @@ def test_append_rejects_secret_detail_keys(tmp_path, key):
     with pytest.raises(ValueError):
         log.append("a", "auth.login", "user-1", {key: "x"})
     assert not path.exists() or path.read_text() == ""
+
+
+def test_read_newest_first_with_before_and_limit(tmp_path):
+    log = AuditLog(tmp_path / "a.jsonl")
+    for i in range(5):
+        log.append("u", "act", f"t{i}", {})
+    assert [r["seq"] for r in log.read()] == [5, 4, 3, 2, 1]
+    assert [r["seq"] for r in log.read(limit=2)] == [5, 4]
+    assert [r["seq"] for r in log.read(limit=2, before=4)] == [3, 2]
+    assert log.read(before=1) == []
+
+
+def test_read_limit_bounds(tmp_path):
+    log = AuditLog(tmp_path / "a.jsonl")
+    with pytest.raises(ValueError):
+        log.read(limit=0)
+    with pytest.raises(ValueError):
+        log.read(limit=201)

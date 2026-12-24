@@ -146,3 +146,79 @@ def test_case_detail_includes_notes(client_ev, auth, case_ids):
     cid = case_ids["a1"]
     client_ev.post(f"/cases/{cid}/notes", json={"text": "n1"}, headers=h)
     assert client_ev.get(f"/cases/{cid}", headers=h).json()["notes"][0]["text"] == "n1"
+
+
+def _assign(client, headers, case_id, assignee):
+    return client.post(f"/cases/{case_id}/assignment", json={"assignee": assignee},
+                       headers=headers)
+
+
+def test_supervisor_reassigns_and_old_assignee_loses_access(client_ev, auth, case_ids):
+    r = _assign(client_ev, auth("sup-1", "supervisor"), case_ids["a1"], "auditor-2")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["assignees"] == ["auditor-2"]
+    assert body["history"][-1]["event"] == "assignment"
+    assert body["history"][-1]["from"] == ["auditor-1"]
+    assert body["history"][-1]["to"] == "auditor-2"
+    url = f"/cases/{case_ids['a1']}"
+    assert client_ev.get(url, headers=auth("auditor-1", "auditor")).status_code == 404
+    assert client_ev.get(url, headers=auth("auditor-2", "auditor")).status_code == 200
+
+
+def test_auditor_cannot_reassign(client_ev, auth, case_ids):
+    r = _assign(client_ev, auth("auditor-1", "auditor"), case_ids["a1"], "auditor-2")
+    assert r.status_code == 403
+
+
+def test_reassign_unknown_case_is_404(client_ev, auth):
+    assert _assign(client_ev, auth("sup-1", "supervisor"), "0" * 64, "auditor-2").status_code == 404
+
+
+def test_reassign_to_unknown_user_is_422(client_ev, auth, case_ids, store):
+    r = _assign(client_ev, auth("sup-1", "supervisor"), case_ids["a1"], "nobody")
+    assert r.status_code == 422
+    assert r.json() == {"detail": "Unknown auditor"}
+    assert store.get(case_ids["a1"]).assignees == {"auditor-1"}
+
+
+def test_stats_scoped_to_visible_cases(client_ev, auth):
+    a = client_ev.get("/stats", headers=auth("auditor-1", "auditor"))
+    assert a.status_code == 200
+    assert a.json()["totals"]["cases"] == 2
+    s = client_ev.get("/stats", headers=auth("sup-1", "supervisor"))
+    assert s.json()["totals"]["cases"] == 3
+    assert s.json()["totals"]["amount_at_risk"] == "2850.09"
+    assert client_ev.get("/stats", headers=auth("ds-1", "data_steward")).status_code == 403
+
+
+def test_stats_audit_target_is_readable(client_ev, auth, audit):
+    client_ev.get("/stats", headers=auth("sup-1", "supervisor"))
+    client_ev.get("/cases/users2", headers=auth("sup-1", "supervisor"))
+    recs = audit.read()
+    assert recs[1]["action"] == "read_stats" and recs[1]["target"] == "stats"
+    assert recs[0]["target"].startswith("invalid-id:")
+
+
+def test_me_audit_target_is_me(client_ev, auth, audit):
+    client_ev.get("/me", headers=auth("auditor-1", "auditor"))
+    assert audit.read(limit=1)[0]["target"] == "me"
+
+
+def test_audit_read_supervisor_only(client_ev, auth):
+    assert client_ev.get("/audit", headers=auth("auditor-1", "auditor")).status_code == 403
+    r = client_ev.get("/audit", headers=auth("ov-1", "oversight"))
+    assert r.status_code == 200
+    assert r.json()["verified"] is True
+    assert client_ev.get("/audit?limit=0", headers=auth("ov-1", "oversight")).status_code == 422
+    assert client_ev.get("/audit?limit=201", headers=auth("ov-1", "oversight")).status_code == 422
+
+
+def test_audit_read_does_not_include_its_own_record(client_ev, auth, audit):
+    client_ev.get("/me", headers=auth("sup-1", "supervisor"))
+    r = client_ev.get("/audit", headers=auth("sup-1", "supervisor"))
+    actions = [rec["action"] for rec in r.json()["records"]]
+    assert actions == ["read_me"]
+    assert audit.read(limit=1)[0]["action"] == "read_audit"
+    page = client_ev.get("/audit?limit=1&before=2", headers=auth("sup-1", "supervisor"))
+    assert [rec["seq"] for rec in page.json()["records"]] == [1]
