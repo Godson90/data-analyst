@@ -11,25 +11,21 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { ApiError, fetchCases, formatMoney, type CaseSummary } from "@/lib/cases";
-import { apiConfig } from "@/lib/session";
+import { ApiError, listCases, type CaseSummary } from "@/lib/api";
+import { safeMoney } from "@/lib/format";
 
+// Interim queue view; replaced by the real queue in a later task.
 export default async function QueuePage() {
   await connection(); // request-time only; never prerender at build
-  const cfg = apiConfig();
   let cases: CaseSummary[] = [];
   let problem: { title: string; body: string } | null = null;
-  if (!cfg) {
-    problem = { title: "Not signed in", body: "No credentials are configured for this session." };
-  } else {
-    try {
-      cases = await fetchCases(cfg.apiBase, cfg.token);
-    } catch (e) {
-      problem =
-        e instanceof ApiError && e.status === 401
-          ? { title: "Not signed in", body: "Your session was not accepted. Sign in and try again." }
-          : { title: "Cases unavailable", body: "The case service could not be reached. Try again shortly." };
-    }
+  try {
+    cases = await listCases();
+  } catch (e) {
+    problem =
+      e instanceof ApiError && e.status === 401
+        ? { title: "Not signed in", body: "Your session was not accepted. Sign in and try again." }
+        : { title: "Cases unavailable", body: "The case service could not be reached. Try again shortly." };
   }
 
   return (
@@ -66,7 +62,7 @@ export default async function QueuePage() {
                 </TableCell>
                 <TableCell>{c.rule_id}</TableCell>
                 <TableCell>{c.entity_key}</TableCell>
-                <TableCell className="text-right tabular-nums">{formatMoney(c.amount_at_risk)}</TableCell>
+                <TableCell className="text-right tabular-nums">{safeMoney(c.amount_at_risk)}</TableCell>
                 <TableCell className="text-right tabular-nums">{c.score}</TableCell>
                 <TableCell><StateBadge state={c.state} /></TableCell>
               </TableRow>

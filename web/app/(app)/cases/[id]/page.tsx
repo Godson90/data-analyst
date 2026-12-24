@@ -5,30 +5,20 @@ import { FlagBanner } from "@/components/flag-banner";
 import { Notice } from "@/components/notice";
 import { StateBadge } from "@/components/state-badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { ApiError, fetchCase, formatMoney, type CaseDetail } from "@/lib/cases";
-import { apiConfig } from "@/lib/session";
+import { ApiError, getCase, type CaseDetail } from "@/lib/api";
+import { safeMoney } from "@/lib/format";
 
 export default async function CasePage({ params }: PageProps<"/cases/[id]">) {
   await connection();
   const { id } = await params;
-  const cfg = apiConfig();
   const back = (
-    <Link className="underline underline-offset-2" href="/">
+    <Link className="underline underline-offset-2" href="/queue">
       Back to queue
     </Link>
   );
-  if (!cfg) {
-    return (
-      <main className="mx-auto w-full max-w-4xl space-y-4 p-4">
-        <Notice title="Not signed in">No credentials are configured for this session.</Notice>
-        {back}
-      </main>
-    );
-  }
-
   let c: CaseDetail;
   try {
-    c = await fetchCase(cfg.apiBase, cfg.token, id);
+    c = await getCase(id);
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) notFound();
     const signedOut = e instanceof ApiError && e.status === 401;
@@ -47,7 +37,7 @@ export default async function CasePage({ params }: PageProps<"/cases/[id]">) {
   const rows: [string, React.ReactNode][] = [
     ["Rule", `${c.rule_id}${c.rule_version ? ` (v${c.rule_version})` : ""}`],
     ["Entity", c.entity_key],
-    ["Amount at risk", formatMoney(c.amount_at_risk)],
+    ["Amount at risk", safeMoney(c.amount_at_risk)],
     ["Score", String(c.score)],
     ["State", <StateBadge key="s" state={c.state} />],
     ["Evidence", c.evidence_ids?.length ? c.evidence_ids.join(", ") : "None"],
