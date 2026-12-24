@@ -7,7 +7,7 @@ const session = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/session", () => session);
 vi.mock("next/server", () => ({ connection: async () => {} }));
-vi.mock("next/navigation", () => ({ usePathname: () => "/" }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ push: () => {}, refresh: () => {} }) }));
 vi.mock("@/app/actions", () => ({ switchDevUser: async () => {} }));
 vi.mock("next-themes", () => ({ useTheme: () => ({ resolvedTheme: "dark", setTheme: () => {} }) }));
 

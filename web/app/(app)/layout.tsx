@@ -1,5 +1,6 @@
 import { connection } from "next/server";
 import { PendingProvider } from "@/components/case/pending-provider";
+import { Freshness } from "@/components/shell/freshness";
 import { AppSidebar } from "@/components/shell/app-sidebar";
 import { Header, type DevSwitcherProps } from "@/components/shell/header";
 import { Notice } from "@/components/notice";
@@ -76,6 +77,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
 
   return (
     <PendingProvider>
+      <Freshness />
       <SidebarProvider>
         <AppSidebar displayName={me.display_name} roles={me.roles} openCount={count} />
         <div className="flex min-w-0 flex-1 flex-col">
