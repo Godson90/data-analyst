@@ -1,0 +1,39 @@
+"""Shared detection models."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
+
+from detection.language import assert_neutral
+
+_CENT = Decimal("0.01")
+
+
+def money(x: str | int | Decimal) -> Decimal:
+    return Decimal(x).quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule_id: str
+    rule_version: str
+    domain: str
+    entity_key: str
+    evidence_ids: tuple[str, ...]
+    amount_at_risk: Decimal
+    reason: str
+    score: float
+
+    def __post_init__(self) -> None:
+        if not self.evidence_ids:
+            raise ValueError("evidence_ids must not be empty")
+        if not 0.0 <= self.score <= 1.0:
+            raise ValueError("score must be within [0, 1]")
+        assert_neutral(self.reason)
+
+    @property
+    def finding_id(self) -> str:
+        key = f"{self.rule_id}|{self.rule_version}|" + ",".join(sorted(self.evidence_ids))
+        return hashlib.sha256(key.encode()).hexdigest()

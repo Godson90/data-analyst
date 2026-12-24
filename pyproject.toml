@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "state-audit-analytics"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "pandas==3.1.2",
+  "numpy==2.5.5",
+  "pydantic==2.14.4",
+  "fastapi==0.168.4",
+  "uvicorn==0.58.0",
+  "httpx==0.29.0",
+  "pyjwt[crypto]==2.15.1",
+  "pyarrow==27.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==9.2.0",
+  "ruff==0.17.8",
+  "pip-audit==2.10.1",
+]
+
+[tool.setuptools.packages.find]
+include = ["detection*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = [".venv", "node_modules"]
