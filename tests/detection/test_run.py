@@ -1,0 +1,98 @@
+import json
+import subprocess
+import sys
+from decimal import Decimal
+
+import pytest
+
+from detection.models import Finding
+from detection.rules import RULE_VERSIONS
+from detection.run import RunResult, load_inputs, read_findings, run_detection, write_run
+from scripts.synth import generate
+
+
+@pytest.fixture(scope="module")
+def synth_dir(tmp_path_factory):
+    d = tmp_path_factory.mktemp("synth")
+    for name, df in generate(7, 600).items():
+        df.to_csv(d / f"{name}.csv", index=False)
+    return d
+
+
+@pytest.fixture(scope="module")
+def data(synth_dir):
+    return load_inputs(synth_dir)
+
+
+def test_same_input_same_findings(data):
+    a, b = run_detection(data), run_detection(data)
+    assert [f.finding_id for f in a.findings] == [f.finding_id for f in b.findings]
+    assert a.manifest["input_sha256"] == b.manifest["input_sha256"]
+    assert a.manifest["run_id"] != b.manifest["run_id"]
+    assert a.findings
+
+
+def test_input_change_changes_hash(data):
+    base = run_detection(data).manifest["input_sha256"]
+    changed = {k: v.copy() for k, v in data.items()}
+    changed["payments"].loc[changed["payments"].index[0], "amount"] += Decimal("1.00")
+    new = run_detection(changed).manifest["input_sha256"]
+    assert new["payments"] != base["payments"]
+    assert new["vendors"] == base["vendors"]
+
+
+def test_manifest_lists_every_rule_version(data):
+    m = run_detection(data).manifest
+    assert m["rule_versions"] == RULE_VERSIONS
+    assert m["finding_count"] == len(run_detection(data).findings)
+    assert m["code_version"]
+
+
+def _f(rule, ev, amt, score):
+    return Finding(rule, "1", "d", "e", (ev,), Decimal(amt), "reason", score)
+
+
+def test_ranking_order(data):
+    fs = [_f("A", "x1", "10.00", 0.5), _f("A", "x2", "99.00", 0.5), _f("A", "x3", "1.00", 0.9)]
+    res = run_detection(data, rules={"A": lambda d: fs})
+    assert [f.evidence_ids[0] for f in res.findings] == ["x3", "x2", "x1"]
+
+
+def test_write_run_refuses_overwrite(data, tmp_path):
+    res = run_detection(data)
+    p = write_run(res, tmp_path)
+    assert (p / "findings.parquet").exists() and (p / "manifest.json").exists()
+    with pytest.raises(FileExistsError):
+        write_run(res, tmp_path)
+
+
+def test_write_read_roundtrip(data, tmp_path):
+    res = run_detection(data)
+    p = write_run(res, tmp_path)
+    assert read_findings(p) == res.findings
+    assert json.loads((p / "manifest.json").read_text())["run_id"] == res.manifest["run_id"]
+
+
+def test_cli_end_to_end(synth_dir, tmp_path):
+    r = subprocess.run(
+        [sys.executable, "-m", "detection.run", "--input", str(synth_dir), "--out", str(tmp_path)],
+        check=False, capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    run_dir = next(tmp_path.iterdir())
+    assert (run_dir / "findings.parquet").exists() and (run_dir / "manifest.json").exists()
+    assert str(run_dir) in r.stdout
+
+
+def test_cli_missing_input(tmp_path):
+    r = subprocess.run(
+        [sys.executable, "-m", "detection.run", "--input", str(tmp_path / "nope"),
+         "--out", str(tmp_path)],
+        check=False, capture_output=True, text=True,
+    )
+    assert r.returncode != 0
+    assert "missing" in r.stderr.lower()
+
+
+def test_runresult_type(data):
+    assert isinstance(run_detection(data), RunResult)
