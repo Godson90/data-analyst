@@ -7,7 +7,6 @@ import { Forbidden } from "@/components/forbidden";
 import { Notice } from "@/components/notice";
 import { CaseTable } from "@/components/queue/case-table";
 import { loadCases, loadUserNames } from "@/components/queue/load";
-import { getEvidence } from "@/lib/api";
 import { centsToString, flaggedCases, toCents } from "@/lib/charts";
 import { safeMoney } from "@/lib/format";
 
@@ -32,13 +31,7 @@ export default async function VendorPage({ params }: PageProps<"/vendors/[id]">)
   const cases = res.cases.filter((c) => c.entity_key === id);
   if (cases.length === 0) notFound();
 
-  // The vendor name only appears in case evidence; one lookup is enough.
-  let name: string | null = null;
-  try {
-    name = (await getEvidence(cases[0].case_id)).vendor?.name ?? null;
-  } catch {
-    // fall back to the vendor id
-  }
+  const name = cases.find((c) => c.vendor_name)?.vendor_name ?? null;
   const flagged = flaggedCases(cases, {});
   const exposure = centsToString(flagged.reduce((sum, c) => sum + toCents(c.amount_at_risk), 0n));
   const names = await loadUserNames();

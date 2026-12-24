@@ -11,8 +11,9 @@ export default async function VendorsPage() {
   await connection();
   const res = await loadCases();
   if (!res.ok && res.forbidden) return <Forbidden what="vendors" />;
-  // Names come from case evidence, which is fetched per case, so the list shows vendor ids.
-  const vendors = res.ok ? vendorExposure(flaggedCases(res.cases, {}), new Map(), Number.MAX_SAFE_INTEGER) : [];
+  const nameById = new Map<string, string | null>();
+  if (res.ok) for (const c of res.cases) if (c.vendor_name) nameById.set(c.entity_key, c.vendor_name);
+  const vendors = res.ok ? vendorExposure(flaggedCases(res.cases, {}), nameById, Number.MAX_SAFE_INTEGER) : [];
   return (
     <main className="mx-auto w-full max-w-6xl space-y-4 p-4">
       <div>
@@ -45,7 +46,8 @@ export default async function VendorsPage() {
                   <td className="px-2 py-1.5 tabular-nums text-muted-foreground">{i + 1}</td>
                   <td className="max-w-0 px-2 py-1.5 font-medium">
                     <Link href={`/vendors/${encodeURIComponent(v.vendor_id)}`} className="block truncate hover:underline">
-                      {v.vendor_id}
+                      {v.name ?? v.vendor_id}
+                      {v.name && <span className="ml-2 font-normal text-muted-foreground">{v.vendor_id}</span>}
                     </Link>
                   </td>
                   <td className="px-2 py-1.5 text-right tabular-nums">{v.count}</td>

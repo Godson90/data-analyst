@@ -74,7 +74,7 @@ class NoteBody(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
-def case_json(case: Case, *, detail: bool = False) -> dict:
+def case_json(case: Case, *, detail: bool = False, evidence: EvidenceIndex | None = None) -> dict:
     f = case.finding
     body = {
         "case_id": case.case_id,
@@ -90,6 +90,7 @@ def case_json(case: Case, *, detail: bool = False) -> dict:
         "assignees": sorted(case.assignees),
         "confirmed_by": case.confirmed_by,
         "referred_by": case.referred_by,
+        "vendor_name": evidence.vendor_name(f.entity_key) if evidence is not None else None,
     }
     if detail:
         body["history"] = case.history
@@ -221,7 +222,7 @@ def create_app(
     def list_cases(p: Caller):
         if not p.roles & READ_ROLES:
             return forbidden(p, "list_cases", "cases")
-        visible = [case_json(c) for c in store.list() if _can_read(p, c)]
+        visible = [case_json(c, evidence=evidence) for c in store.list() if _can_read(p, c)]
         return respond(p, "list_cases", "cases", 200, visible, count=len(visible))
 
     @app.get("/cases/{case_id}")
@@ -231,7 +232,7 @@ def create_app(
         case = store.get(case_id)
         if case is None or not _can_read(p, case):
             return respond(p, "read_case", case_id, 404, NOT_FOUND)
-        return respond(p, "read_case", case_id, 200, case_json(case, detail=True))
+        return respond(p, "read_case", case_id, 200, case_json(case, detail=True, evidence=evidence))
 
     @app.post("/cases/{case_id}/disposition")
     def disposition(case_id: str, body: DispositionBody, p: Caller):
@@ -259,7 +260,7 @@ def create_app(
                            {"detail": "Transition not allowed from the current state"}, **moves)
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
 
     @app.get("/me")
     def read_me(p: Caller):
@@ -294,7 +295,7 @@ def create_app(
             )
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
 
     @app.get("/stats")
     def read_stats(p: Caller):
@@ -356,7 +357,7 @@ def create_app(
             )
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
 
     @app.post("/cases/{case_id}/referral")
     def referral(case_id: str, p: Caller):
@@ -374,7 +375,7 @@ def create_app(
                           "the person who confirmed it"})
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
 
     return app
 

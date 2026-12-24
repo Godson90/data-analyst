@@ -27,6 +27,7 @@ const mk = (over: Partial<CaseSummary>): CaseSummary => ({
   assignees: [],
   confirmed_by: null,
   referred_by: null,
+  vendor_name: null,
   ...over,
 });
 

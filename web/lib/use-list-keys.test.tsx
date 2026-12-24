@@ -9,6 +9,7 @@ function Harness({ onOpen }: { onOpen: (i: number) => void }) {
   return (
     <div>
       <input aria-label="search" />
+      <button type="button">Sort</button>
       {[0, 1, 2].map((i) => (
         <div key={i} data-testid={`row-${i}`} {...rowProps(i)} />
       ))}
@@ -46,5 +47,15 @@ describe("useListKeys", () => {
     press(screen.getByLabelText("search"), "Enter");
     expect(selected()).toEqual([]);
     expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("leaves Enter to a focused button", () => {
+    const onOpen = vi.fn();
+    render(<Harness onOpen={onOpen} />);
+    press(window, "j");
+    press(screen.getByRole("button", { name: "Sort" }), "Enter");
+    expect(onOpen).not.toHaveBeenCalled();
+    press(window, "Enter");
+    expect(onOpen).toHaveBeenCalledWith(0);
   });
 });

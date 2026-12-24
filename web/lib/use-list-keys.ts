@@ -2,9 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+/** Enter on a focused control belongs to that control, not to the list. */
+const INTERACTIVE = 'a, button, summary, [role="button"], [tabindex]:not([tabindex="-1"])';
+
 function isTyping(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return target.closest("input, textarea, select, [contenteditable]") !== null;
+}
+
+function onControl(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest(INTERACTIVE) !== null;
 }
 
 /**
@@ -29,7 +36,7 @@ export function useListKeys({ count, onOpen }: { count: number; onOpen: (index: 
       const pressed = event["key"];
       if (pressed === "j") setRaw(Math.min(indexRef.current + 1, count - 1));
       else if (pressed === "k") setRaw(Math.max(indexRef.current - 1, 0));
-      else if (pressed === "Enter" && indexRef.current >= 0) onOpenRef.current(indexRef.current);
+      else if (pressed === "Enter" && indexRef.current >= 0 && !onControl(event.target)) onOpenRef.current(indexRef.current);
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

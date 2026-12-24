@@ -18,6 +18,7 @@ function mk(id: string, over: Partial<CaseSummary> = {}): CaseSummary {
     assignees: ["auditor-1"],
     confirmed_by: null,
     referred_by: null,
+    vendor_name: null,
     ...over,
   };
 }

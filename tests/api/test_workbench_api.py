@@ -222,3 +222,42 @@ def test_audit_read_does_not_include_its_own_record(client_ev, auth, audit):
     assert audit.read(limit=1)[0]["action"] == "read_audit"
     page = client_ev.get("/audit?limit=1&before=2", headers=auth("sup-1", "supervisor"))
     assert [rec["seq"] for rec in page.json()["records"]] == [1]
+
+
+def _vendor_case_app(audit, verifier, evidence):
+    from detection.models import Finding
+
+    f = Finding(rule_id="duplicate_payment", rule_version="1.0.0", domain="payments",
+                entity_key="V1", evidence_ids=("pay-1a", "pay-1b"),
+                amount_at_risk=Decimal("10.00"), reason="r", score=0.9)
+    from api.cases import CaseStore
+
+    store = CaseStore.from_findings([f], {f.finding_id: {"auditor-1"}})
+    return TestClient(create_app(store, audit, verifier, evidence=evidence)), f.finding_id
+
+
+def _ev_index():
+    return EvidenceIndex({
+        "payments": pd.DataFrame([_pay("pay-1a"), _pay("pay-1b")]),
+        "vendors": pd.DataFrame([{"vendor_id": "V1", "name": "Acme", "tin": "1", "address": "a",
+                                  "bank_account": "b", "phone": "p"}]),
+        "employees": pd.DataFrame([{"employee_id": "E1", "name": "J", "address": "x",
+                                    "bank_account": None, "phone": None}]),
+        "exclusions": pd.DataFrame([{"source": "SAM", "name": "O", "tin": "9"}]),
+    })
+
+
+def test_vendor_name_on_summary_and_detail_with_evidence(audit, verifier, auth, monkeypatch):
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    c, cid = _vendor_case_app(audit, verifier, _ev_index())
+    h = auth("auditor-1", "auditor")
+    assert c.get("/cases", headers=h).json()[0]["vendor_name"] == "Acme"
+    assert c.get(f"/cases/{cid}", headers=h).json()["vendor_name"] == "Acme"
+
+
+def test_vendor_name_is_none_without_evidence(audit, verifier, auth, monkeypatch):
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    c, cid = _vendor_case_app(audit, verifier, None)
+    h = auth("auditor-1", "auditor")
+    assert c.get("/cases", headers=h).json()[0]["vendor_name"] is None
+    assert c.get(f"/cases/{cid}", headers=h).json()["vendor_name"] is None

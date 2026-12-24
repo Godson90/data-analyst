@@ -38,6 +38,7 @@ export type CaseSummary = {
   assignees: string[];
   confirmed_by: string | null;
   referred_by: string | null;
+  vendor_name: string | null;
 };
 
 export type HistoryEntry = {
