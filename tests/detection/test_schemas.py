@@ -43,3 +43,10 @@ def test_does_not_mutate_input():
     df = frame()
     validate_frame(df, PAYMENT_COLS, "payment_id")
     assert df["amount"].iloc[0] == "10.005"
+
+
+def test_key_none_skips_key_checks():
+    from detection.schemas import EXCLUSION_COLS
+
+    df = pd.DataFrame({"source": ["S", "S"], "name": ["a", "a"], "tin": [None, None]})
+    assert len(validate_frame(df, EXCLUSION_COLS)) == 2

@@ -21,16 +21,17 @@ class SchemaError(ValueError):
     pass
 
 
-def validate_frame(df: pd.DataFrame, cols: tuple[str, ...], key: str) -> pd.DataFrame:
+def validate_frame(df: pd.DataFrame, cols: tuple[str, ...], key: str | None = None) -> pd.DataFrame:
     missing = [c for c in cols if c not in df.columns]
     if missing:
         raise SchemaError(f"missing columns: {missing}")
-    if key not in cols:
-        raise SchemaError(f"key {key!r} not in schema")
-    if df[key].isna().any():
-        raise SchemaError(f"null values in key {key!r}")
-    if df[key].duplicated().any():
-        raise SchemaError(f"duplicate values in key {key!r}")
+    if key is not None:
+        if key not in cols:
+            raise SchemaError(f"key {key!r} not in schema")
+        if df[key].isna().any():
+            raise SchemaError(f"null values in key {key!r}")
+        if df[key].duplicated().any():
+            raise SchemaError(f"duplicate values in key {key!r}")
     out = df.copy()
     if "amount" in cols:
         out["amount"] = pd.Series(

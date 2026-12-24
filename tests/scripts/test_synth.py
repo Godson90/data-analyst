@@ -102,3 +102,19 @@ def test_nulls_present():
         assert d["vendors"][col].isna().any()
     for col in ("bank_account", "address", "phone"):
         assert d["employees"][col].isna().any()
+
+
+def test_exclusions_validate_without_key():
+    d = generate(7)
+    out = validate_frame(d["exclusions"], EXCLUSION_COLS)
+    assert pd.api.types.is_datetime64_any_dtype(out["excluded_on"])
+
+
+def test_csv_roundtrip_nulls_normalize_to_none(tmp_path):
+    d = generate(7)
+    d["vendors"].to_csv(tmp_path / "v.csv", index=False)
+    v = pd.read_csv(tmp_path / "v.csv")
+    assert v["address"].isna().any()
+    assert v["address"].map(norm_text).isna().sum() == d["vendors"]["address"].isna().sum()
+    assert v["phone"].map(norm_digits).isna().sum() == d["vendors"]["phone"].isna().sum()
+    assert not (v["address"].map(norm_text) == "nan").any()

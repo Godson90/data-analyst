@@ -1,3 +1,4 @@
+import pandas as pd
 import pytest
 
 from detection.normalize import norm_digits, norm_invoice, norm_text
@@ -25,3 +26,9 @@ def test_norm_digits():
     assert norm_digits("(555) 123-4567") == "5551234567"
     assert norm_digits("abc") is None
     assert norm_digits(None) is None
+
+
+@pytest.mark.parametrize("fn", [norm_invoice, norm_text, norm_digits])
+@pytest.mark.parametrize("null", [float("nan"), pd.NA, pd.NaT])
+def test_nulls_return_none(fn, null):
+    assert fn(null) is None
