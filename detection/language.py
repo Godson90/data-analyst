@@ -30,15 +30,25 @@ BANNED: frozenset[str] = frozenset(
     }
 )
 
-_PREFIX_WORDS = frozenset({"embezzle"})
+# Whole-word patterns (with inflections). A bare stem such as "fraud" only matches as a
+# complete word, so "defrauded" and "FRAUDX9" are not flagged; inflections are explicit.
+_PATTERNS = (
+    r"fraud(?:s|ulen[a-z]*|ster[a-z]*)?",
+    r"embezzl[a-z]*",
+    r"kickbacks?",
+    r"brib(?:e|es|ed|ing|ery|eries)",
+    r"thefts?",
+    r"steal(?:s|ing)?|stole|stolen",
+    r"crim(?:e|es|inals?|inally)",
+    r"guilty",
+    r"scam(?:s|med|ming|mer|mers)?",
+    r"misappropriat[a-z]*",
+    r"launder(?:s|ed|ing)?",
+    r"illegal(?:ly)?",
+)
 
 _PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    + "|".join(
-        re.escape(w) + (r"[A-Za-z]*" if w in _PREFIX_WORDS else "")
-        for w in sorted(BANNED, key=len, reverse=True)
-    )
-    + r")(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])(?:" + "|".join(_PATTERNS) + r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 
