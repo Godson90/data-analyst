@@ -1,6 +1,7 @@
 import json
 from collections import Counter
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -315,35 +316,88 @@ def test_dev_app_refuses_outside_dev(monkeypatch, env):
         dev_app()
 
 
-def test_dev_app_loads_newest_run_round_robin(monkeypatch, tmp_path, rsa_keys, findings,
-                                              make_token):
+@pytest.fixture(scope="module")
+def synth_dir(tmp_path_factory):
+    from scripts.synth import generate
+
+    d = tmp_path_factory.mktemp("synth")
+    for name, df in generate(7).items():
+        df.to_csv(d / f"{name}.csv", index=False)
+    return d
+
+
+@pytest.fixture
+def dev_env(monkeypatch, tmp_path, synth_dir):
+    """cwd = tmp_path with out/synth copied in, a detection run and dev tokens written."""
+    import shutil
+
+    from detection.run import load_inputs, run_detection, write_run
+    from scripts.dev_tokens import main as dev_tokens
+
+    monkeypatch.chdir(tmp_path)
+    shutil.copytree(synth_dir, "out/synth")
+    result = run_detection(load_inputs(Path("out/synth")))
+    write_run(result, Path("out/runs"))
+    dev_tokens(["--out", "out/dev"])
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("DEV_INPUT_DIR", "out/synth")
+    monkeypatch.setenv("DEV_JWT_PUBLIC_KEY", Path("out/dev/dev_public.txt").read_text())
+    monkeypatch.setenv("DEV_USERS", Path("out/dev/users.json").read_text())
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    return result
+
+
+def test_dev_app_loads_newest_run_round_robin(dev_env):
     from api.main import _assign_round_robin
     from detection.run import RunResult, write_run
 
-    runs = tmp_path / "out" / "runs"
-    old = RunResult(findings=findings[:1], manifest={"run_id": "old", "started_at":
-                                                     "2026-01-01T00:00:00+00:00"})
-    new = RunResult(findings=findings, manifest={"run_id": "new", "started_at":
-                                                 "2026-06-01T00:00:00+00:00"})
-    write_run(new, runs)
-    write_run(old, runs)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("APP_ENV", "dev")
-    monkeypatch.setenv("DEV_JWT_PUBLIC_KEY", rsa_keys[1].decode())
-    monkeypatch.delenv("WEB_ORIGIN", raising=False)
-    from conftest import AUDIENCE, ISSUER
-
-    monkeypatch.setenv("DEV_JWT_AUDIENCE", AUDIENCE)
-    monkeypatch.setenv("DEV_JWT_ISSUER", ISSUER)
+    # an older run with fewer findings must not be picked
+    old = RunResult(findings=dev_env.findings[:1], manifest={
+        **dev_env.manifest, "run_id": "old", "started_at": "2020-01-01T00:00:00+00:00"})
+    write_run(old, Path("out/runs"))
     c = TestClient(dev_app())
-    tok = make_token("sup-1", "supervisor")
+    tok = json.loads(Path("out/dev/tokens.json").read_text())["supervisor-1"]
     r = c.get("/cases", headers={"Authorization": f"Bearer {tok}"})
-    assert r.status_code == 200 and len(r.json()) == 3
+    assert r.status_code == 200 and len(r.json()) == len(dev_env.findings)
     assert Decimal(r.json()[0]["amount_at_risk"]) > 0
 
-    ids = [f.finding_id for f in findings]
-    assert _assign_round_robin(ids) == {ids[0]: {"auditor-1"}, ids[1]: {"auditor-2"},
-                                        ids[2]: {"auditor-1"}}
+    assert _assign_round_robin(["x", "y", "z"], ["auditor-1", "auditor-2"]) == {
+        "x": {"auditor-1"}, "y": {"auditor-2"}, "z": {"auditor-1"}}
+
+
+def test_dev_app_assigns_cases_to_directory_auditors(dev_env):
+    c = TestClient(dev_app())
+    tokens = json.loads(Path("out/dev/tokens.json").read_text())
+    for user in ("auditor-1", "auditor-2"):
+        r = c.get("/cases", headers={"Authorization": f"Bearer {tokens[user]}"})
+        assert r.status_code == 200 and r.json()
+
+
+def test_dev_app_refuses_mismatched_inputs(dev_env):
+    path = Path("out/synth/payments.csv")
+    lines = path.read_text().splitlines()
+    cols = lines[0].split(",")
+    row = lines[1].split(",")
+    row[cols.index("amount")] = "99999.99"
+    lines[1] = ",".join(row)
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(RuntimeError, match="does not match"):
+        dev_app()
+
+
+def test_dev_app_requires_input_dir(dev_env, monkeypatch):
+    monkeypatch.delenv("DEV_INPUT_DIR")
+    with pytest.raises(RuntimeError, match="DEV_INPUT_DIR"):
+        dev_app()
+
+
+def test_dev_app_serves_evidence(dev_env):
+    c = TestClient(dev_app())
+    tokens = json.loads(Path("out/dev/tokens.json").read_text())
+    h = {"Authorization": f"Bearer {tokens['supervisor-1']}"}
+    case_id = c.get("/cases", headers=h).json()[0]["case_id"]
+    r = c.get(f"/cases/{case_id}/evidence", headers=h)
+    assert r.status_code == 200
 
 
 def test_auth_checked_before_body_validation(client, case_ids, audit):

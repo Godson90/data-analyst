@@ -379,8 +379,9 @@ def create_app(
     return app
 
 
-def _assign_round_robin(case_ids: list[str]) -> dict[str, set[str]]:
-    auditors = ("auditor-1", "auditor-2")
+def _assign_round_robin(case_ids: list[str], auditors: list[str]) -> dict[str, set[str]]:
+    if not auditors:
+        raise RuntimeError("DEV_USERS must include at least one user with the auditor role")
     return {cid: {auditors[i % len(auditors)]} for i, cid in enumerate(case_ids)}
 
 
@@ -394,25 +395,41 @@ def _newest_run(runs_dir: Path) -> Path:
 def dev_app() -> FastAPI:
     """Local development app: ``APP_ENV=dev uvicorn api.main:dev_app --factory``.
 
-    Loads the newest run under ``out/runs``, assigns cases round-robin to
-    ``auditor-1`` / ``auditor-2`` and verifies tokens with the PEM in
-    ``DEV_JWT_PUBLIC_KEY``. Refuses to start in any other environment.
+    Needs ``DEV_INPUT_DIR`` (the CSVs the run was computed from; verified against the
+    newest run's manifest) and ``DEV_JWT_PUBLIC_KEY`` (PEM). ``DEV_USERS`` (JSON user
+    directory) defaults to the four dev users from ``scripts.dev_tokens``. Cases are
+    assigned round-robin to the directory's auditors. Refuses to start outside dev.
     """
     if os.environ.get("APP_ENV") != "dev":
         raise RuntimeError("dev_app() runs only with APP_ENV=dev")
-    from detection.run import read_findings
+    from api.evidence import InputMismatch, verify_inputs
+    from detection.run import load_inputs, read_findings
+    from scripts.dev_tokens import DEV_USERS
 
     public_key = os.environ.get("DEV_JWT_PUBLIC_KEY")
     if not public_key:
         raise RuntimeError("DEV_JWT_PUBLIC_KEY must hold the dev RSA public key (PEM)")
+    input_dir = os.environ.get("DEV_INPUT_DIR")
+    if not input_dir:
+        raise RuntimeError("DEV_INPUT_DIR must point at the CSVs the detection run used")
     out = Path("out")
-    findings = read_findings(_newest_run(out / "runs"))
+    run_dir = _newest_run(out / "runs")
+    inputs = load_inputs(Path(input_dir))
+    try:
+        verify_inputs(inputs, json.loads((run_dir / "manifest.json").read_text()))
+    except InputMismatch as exc:
+        raise RuntimeError(f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
+    users = UserDirectory.from_json(os.environ.get("DEV_USERS") or json.dumps(DEV_USERS))
+    findings = read_findings(run_dir)
     store = CaseStore.from_findings(
-        findings, _assign_round_robin([f.finding_id for f in findings])
+        findings, _assign_round_robin([f.finding_id for f in findings], users.auditors())
     )
     verifier = JwtVerifier(
         public_key,
         audience=os.environ.get("DEV_JWT_AUDIENCE", "api://state-audit-dev"),
         issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
     )
-    return create_app(store, AuditLog(out / "audit.jsonl"), verifier)
+    return create_app(
+        store, AuditLog(out / "audit.jsonl"), verifier,
+        evidence=EvidenceIndex(inputs), users=users,
+    )
