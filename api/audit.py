@@ -6,13 +6,27 @@ Every case-API action is appended here as one JSON object per line::
 
 ``hash = sha256(canonical_json(record without "hash"))`` and each record's
 ``prev_hash`` is the previous record's ``hash`` (``"0" * 64`` for the first).
-Editing, deleting, reordering or inserting a line therefore breaks the chain,
-which :meth:`AuditLog.verify` reports.
+Editing, deleting, reordering or inserting a line anywhere *before the last
+line* breaks the chain, which :meth:`AuditLog.verify` reports.
+
+Removing lines from the *end* (tail truncation) leaves a valid, shorter chain.
+The chain alone cannot show that. It is caught only by comparing with a known
+head ``(seq, hash)``:
+- within a process lifetime, the instance checks the file against its own
+  in-memory head on every ``verify()``;
+- across restarts, truncation is detectable ONLY against an external anchor,
+  passed as ``verify(expected_head=...)``. A fresh instance without an anchor
+  cannot detect it. Production publishes :meth:`AuditLog.head` to WORM storage
+  (per line and periodically) and verifies against that anchor.
 
 This local file is a stand-in: in production each line is also shipped to
 immutable (WORM / time-based-retention) Azure Blob storage, which is the
 system of record. A hash chain alone shows tampering; it cannot stop someone
 who can rewrite the whole file from recomputing every hash, so WORM is required.
+
+A crash mid-write can leave a partial last line. On open, a newline is added
+after it so the next record stays on its own line. The partial line remains,
+and ``verify()`` keeps reporting it.
 
 Notes:
 - ``detail`` values that are not JSON-native (``Decimal``, ``datetime`` ...)
@@ -85,9 +99,26 @@ class AuditLog:
 
     def _resume(self) -> None:
         """Continue the chain from the last line. A broken chain is never healed."""
-        lines = self._read_lines()
-        if not lines:
+        with self._lock:
+            self._isolate_partial_tail()
+            lines = self._read_lines()
+            if lines:
+                self._load_head(lines)
+
+    def _isolate_partial_tail(self) -> None:
+        """Terminate a partial last line (crash mid-write) so it can't absorb the next record."""
+        if not self.path.exists() or self.path.stat().st_size == 0:
             return
+        with open(self.path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            ends_with_newline = fh.read(1) == b"\n"
+        if not ends_with_newline:
+            with open(self.path, "ab") as fh:
+                fh.write(b"\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+
+    def _load_head(self, lines: list[str]) -> None:
         try:
             last = json.loads(lines[-1])
             self._seq = int(last["seq"])
@@ -121,11 +152,24 @@ class AuditLog:
             self._prev_hash = record["hash"]
         return record
 
-    def verify(self) -> tuple[bool, int | None]:
+    def head(self) -> tuple[int, str]:
+        """Return ``(last seq, last hash)``: the value to publish to an external (WORM) anchor."""
+        with self._lock:
+            return self._seq, self._prev_hash
+
+    def verify(self, expected_head: tuple[int, str] | None = None) -> tuple[bool, int | None]:
         """Return ``(True, None)`` if the chain is intact, else ``(False, first_bad_seq)``.
 
         ``first_bad_seq`` is the seq the first bad line should have had (its line number).
+        Beyond the chain itself, the file must still contain this instance's own
+        in-memory head (catches truncation during the process lifetime). If
+        ``expected_head`` is given (an externally anchored ``head()``), the file
+        must contain that record with exactly that hash; otherwise
+        ``(False, expected_seq)``. Without an anchor, tail truncation that happened
+        before this instance was created cannot be detected.
         """
+        own_head = self.head()  # snapshot before reading: the file already holds it
+        hashes: list[str] = []
         expected_prev = GENESIS_HASH
         for lineno, line in enumerate(self._read_lines(), start=1):
             try:
@@ -142,4 +186,14 @@ class AuditLog:
             ):
                 return False, lineno
             expected_prev = record["hash"]
+            hashes.append(record["hash"])
+
+        for anchor in (own_head, expected_head):
+            if anchor is None:
+                continue
+            seq, digest = anchor
+            if seq <= 0:
+                continue
+            if len(hashes) < seq or hashes[seq - 1] != digest:
+                return False, seq
         return True, None

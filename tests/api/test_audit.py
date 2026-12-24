@@ -88,10 +88,23 @@ def _seq_gap(lines):
     return lines, 3
 
 
+def _truncate_tail(lines):
+    # _seed writes 4 records; drop the last one. The same instance knows its head is seq 4.
+    return lines[:3], 4
+
+
 @pytest.mark.parametrize(
     "tamper",
-    [_edit_detail, _delete_line_2, _swap_2_and_3, _forged_insert, _garbled_line_3, _seq_gap],
-    ids=["edit", "delete", "reorder", "forged-insert", "garbled", "seq-gap"],
+    [
+        _edit_detail,
+        _delete_line_2,
+        _swap_2_and_3,
+        _forged_insert,
+        _garbled_line_3,
+        _seq_gap,
+        _truncate_tail,
+    ],
+    ids=["edit", "delete", "reorder", "forged-insert", "garbled", "seq-gap", "truncate-tail"],
 )
 def test_verify_detects_edit_delete_reorder(tmp_path, tamper):
     path = tmp_path / "audit.jsonl"
@@ -143,6 +156,59 @@ def test_reopen_tampered_log_does_not_heal(tmp_path):
     reopened = AuditLog(path)
     reopened.append("a", "case.view", "case-1", {})
     assert reopened.verify() == (False, bad)
+
+
+def test_head_tracks_last_record(tmp_path):
+    log = AuditLog(tmp_path / "audit.jsonl")
+    assert log.head() == (0, GENESIS_HASH)
+    rec = log.append("a", "case.view", "case-1", {})
+    assert log.head() == (1, rec["hash"])
+    assert AuditLog(tmp_path / "audit.jsonl").head() == (1, rec["hash"])
+    assert log.verify(expected_head=(1, rec["hash"])) == (True, None)
+
+
+def test_fresh_instance_truncation_detected_with_expected_head(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    log = _seed(path, n=5)
+    anchor = log.head()  # published to WORM storage in production
+    assert anchor[0] == 5
+    _write_lines(path, _lines(path)[:3])
+
+    fresh = AuditLog(path)
+    assert fresh.verify(expected_head=anchor) == (False, 5)
+
+    # After a restart and new appends, the shortened chain must not become canonical.
+    fresh.append("a", "case.view", "case-x", {})
+    fresh.append("a", "case.view", "case-y", {})
+    assert fresh.verify(expected_head=anchor) == (False, 5)
+
+
+def test_fresh_instance_without_anchor_cannot_detect_truncation(tmp_path):
+    # Documents the limit: tail truncation before this instance existed is only
+    # detectable against an external anchor.
+    path = tmp_path / "audit.jsonl"
+    _seed(path, n=5)
+    _write_lines(path, _lines(path)[:3])
+    assert AuditLog(path).verify() == (True, None)
+
+
+def test_partial_last_line_does_not_swallow_next_record(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    _seed(path, n=3)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write('{"seq":4,"ts":"2026-')  # crash mid-write: no trailing newline
+
+    reopened = AuditLog(path)
+    rec = reopened.append("a", "case.view", "case-1", {"after": "crash"})
+
+    lines = _lines(path)
+    assert len(lines) == 5
+    assert lines[3] == '{"seq":4,"ts":"2026-'
+    stored = json.loads(lines[4])
+    assert stored == rec
+    body = {k: v for k, v in stored.items() if k != "hash"}
+    assert stored["hash"] == hashlib.sha256(canonical_json(body)).hexdigest()
+    assert reopened.verify() == (False, 4)
 
 
 def test_unicode_line_separator_in_detail_verifies(tmp_path):
