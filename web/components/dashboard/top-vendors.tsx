@@ -9,7 +9,17 @@ const config = { v: { label: "Exposure", color: "var(--chart-1)" } } satisfies C
 
 export type ExposureItem = { id: string; label: string; amount: string };
 
-const clip = (s: string, n = 16) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const clip = (s: string, n = 22) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+function LabelTick({ x, y, payload }: { x?: number; y?: number; payload?: { value: string } }) {
+  const v = payload?.value ?? "";
+  return (
+    <text x={x} y={y} dy={4} textAnchor="end" className="fill-muted-foreground text-xs">
+      <title>{v}</title>
+      {clip(v)}
+    </text>
+  );
+}
 
 /** Horizontal exposure bars, largest first (used for vendors and for rules). */
 export function ExposureBars({ items, rowHeight = 28, noun = "Exposure" }: { items: ExposureItem[]; rowHeight?: number; noun?: string }) {
@@ -25,7 +35,7 @@ export function ExposureBars({ items, rowHeight = 28, noun = "Exposure" }: { ite
     >
       <BarChart data={data} layout="vertical" margin={{ top: 0, right: 72, bottom: 0, left: 0 }} barCategoryGap={6}>
         <XAxis type="number" hide />
-        <YAxis type="category" dataKey="label" width={96} tickLine={false} axisLine={false} tickFormatter={(v: string) => clip(v)} />
+        <YAxis type="category" dataKey="label" width={150} tickLine={false} axisLine={false} interval={0} tick={<LabelTick />} />
         <Tooltip
           cursor={false}
           content={({ active, payload }) =>

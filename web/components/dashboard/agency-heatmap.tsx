@@ -20,19 +20,19 @@ export function AgencyHeatmap({ rows, maxAgencies = 8 }: { rows: Stats["agency_r
     <div className="space-y-1">
       <div
         className="grid items-center gap-0.5 text-xs text-muted-foreground"
-        style={{ gridTemplateColumns: `minmax(3.5rem, auto) repeat(${rules.length}, minmax(0, 1fr))` }}
+        style={{ gridTemplateColumns: `4.5rem repeat(${rules.length}, minmax(0, 1fr))` }}
         role="table"
         aria-label="Flagged exposure by agency and rule"
       >
         <div role="row" className="contents">
-          <span role="columnheader" className="sr-only">Agency</span>
+          <span role="columnheader" aria-label="Agency" />
           {rules.map((r) => (
-            <span key={r} role="columnheader" className="truncate text-center" title={r}>{r}</span>
+            <span key={r} role="columnheader" className="text-center leading-tight [overflow-wrap:break-word]" title={r}>{r.replace(/_/g, "_\u200b")}</span>
           ))}
         </div>
         {shown.map((a) => (
           <div key={a} role="row" className="contents">
-            <span role="rowheader" className="truncate pr-1" title={a}>{a}</span>
+            <span role="rowheader" className="truncate pr-1" title={a} data-agency={a}>{a}</span>
             {rules.map((r) => {
               const cell = cells[cellKey(a, r)];
               const level = cell?.level ?? 0;
@@ -40,6 +40,8 @@ export function AgencyHeatmap({ rows, maxAgencies = 8 }: { rows: Stats["agency_r
                 <span
                   key={r}
                   role="cell"
+                  data-agency={a}
+                  data-rule={r}
                   title={cell ? `${a} / ${r}: ${safeMoney(cell.amount)}` : `${a} / ${r}: none`}
                   className={cn("h-5 rounded-sm", LEVEL_CLASS[level])}
                 >
