@@ -32,7 +32,9 @@ export function PendingProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const flush = () => void store.flushAll();
     const guard = (e: BeforeUnloadEvent) => {
-      if (store.hasPending()) e.preventDefault();
+      if (!store.hasPending()) return;
+      e.preventDefault();
+      e.returnValue = ""; // older browsers need this to show the prompt
     };
     window.addEventListener(NAVIGATION_START, flush);
     window.addEventListener("beforeunload", guard);

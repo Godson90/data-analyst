@@ -43,6 +43,42 @@ describe("createPendingStore", () => {
     expect(commit).not.toHaveBeenCalled();
   });
 
+  it("undo after flushAll returns false and the commit is still sent", async () => {
+    const commit = vi.fn(async () => okResult);
+    const store = createPendingStore({ commit });
+    const token = store.schedule("c1", CONFIRM);
+    await store.flushAll();
+    expect(store.undo(token)).toBe(false);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(commit).toHaveBeenCalledWith("c1", CONFIRM);
+  });
+
+  it("undo inside the window returns true", () => {
+    const store = createPendingStore({ commit: async () => okResult });
+    expect(store.undo(store.schedule("c1", CONFIRM))).toBe(true);
+  });
+
+  it("fires the on-send hook when the timer sends the action", async () => {
+    const onSend = vi.fn();
+    const store = createPendingStore({ commit: async () => okResult });
+    store.schedule("c1", CONFIRM, { onSend });
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(onSend).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("fires the on-send hook when flushAll sends the action, and not after undo", async () => {
+    const sent = vi.fn();
+    const undone = vi.fn();
+    const store = createPendingStore({ commit: async () => okResult });
+    store.schedule("c1", CONFIRM, { onSend: sent });
+    store.undo(store.schedule("c2", CONFIRM, { onSend: undone }));
+    await store.flushAll();
+    expect(sent).toHaveBeenCalledTimes(1);
+    expect(undone).not.toHaveBeenCalled();
+  });
+
   it("flushAll commits immediately", async () => {
     const commit = vi.fn(async () => okResult);
     const store = createPendingStore({ commit });

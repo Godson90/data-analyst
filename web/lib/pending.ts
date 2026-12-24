@@ -11,14 +11,20 @@ export type CommitResult = { ok: true; case: CaseDetail } | ({ ok: false } & Com
 
 export const SAVE_FAILED = "The change could not be saved.";
 
-type Entry = { token: number; caseId: string; action: PendingAction; timer: ReturnType<typeof setTimeout> | null };
+type Entry = {
+  token: number;
+  caseId: string;
+  action: PendingAction;
+  timer: ReturnType<typeof setTimeout> | null;
+  onSend?: () => void;
+};
 
 export type PendingStore = ReturnType<typeof createPendingStore>;
 
 /**
  * Optimistic case actions with an undo window. `schedule` shows the action at once
  * (via `pendingFor`) and sends it after `delayMs`; `undo` drops it unsent; `flushAll`
- * sends everything now. A failed send drops the optimistic state and calls `onError`.
+ * sends everything now. `onSend` fires when the undo window closes (timer or flush). A failed send drops the optimistic state and calls `onError`.
  * Actions on one case are sent in the order they were taken.
  */
 export function createPendingStore({
@@ -48,6 +54,7 @@ export function createPendingStore({
     if (entry.timer !== null) {
       clearTimeout(entry.timer);
       entry.timer = null;
+      entry.onSend?.();
     }
     const prior = chains.get(entry.caseId) ?? Promise.resolve();
     const run = prior.then(async () => {
@@ -71,19 +78,21 @@ export function createPendingStore({
     entries.filter((e) => e.caseId === caseId).map((e) => e.action);
 
   return {
-    schedule(caseId: string, action: PendingAction): number {
-      const entry: Entry = { token: nextToken++, caseId, action, timer: null };
+    schedule(caseId: string, action: PendingAction, hooks: { onSend?: () => void } = {}): number {
+      const entry: Entry = { token: nextToken++, caseId, action, timer: null, onSend: hooks.onSend };
       entry.timer = setTimeout(() => void send(entry), delayMs);
       entries = [...entries, entry];
       notify();
       return entry.token;
     },
 
-    undo(token: number): void {
+    /** Drops the action unsent. False when it was already sent (or is unknown). */
+    undo(token: number): boolean {
       const entry = entries.find((e) => e.token === token);
-      if (!entry || entry.timer === null) return; // unknown, or already being sent
+      if (!entry || entry.timer === null) return false;
       clearTimeout(entry.timer);
       remove(token);
+      return true;
     },
 
     async flushAll(): Promise<void> {

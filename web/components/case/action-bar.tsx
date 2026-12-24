@@ -69,6 +69,7 @@ export function ActionBar({
     function onKeyDown(e: KeyboardEvent) {
       const k = keys.current;
       if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || k.dismissing || isTyping(e.target)) return;
+      if (e.target instanceof Element && e.target.closest('[role="menu"]')) return; // e.g. the Reassign menu
       const pressed = e.key.toLowerCase();
       if (pressed === "c" && k.canConfirm) k.onAction(CONFIRM);
       else if (pressed === "f" && k.canFollowUp) k.onAction(FOLLOW_UP);

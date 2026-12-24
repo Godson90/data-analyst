@@ -19,6 +19,8 @@ const RULE_TITLE: Record<string, string> = {
   EXCL_MATCH: "Potential excluded-party payment",
 };
 
+let undoToastSeq = 0;
+
 export function caseTitle(c: Pick<CaseDetail, "rule_id" | "entity_key">): string {
   return `${RULE_TITLE[c.rule_id] ?? "Potential exception"} · Vendor ${c.entity_key}`;
 }
@@ -61,10 +63,19 @@ export function CaseHeader({ case: fetched, me, users }: { case: CaseDetail; me:
   const shortId = shortIds([c.case_id]).get(c.case_id);
 
   function act(action: PendingAction) {
-    const token = store.schedule(c.case_id, action);
+    // The toast lives only as long as the undo window: sonner pauses its own timer on
+    // hover or a hidden tab, so the store closes it when the action is actually sent.
+    const toastId = `undo-${++undoToastSeq}`;
+    const token = store.schedule(c.case_id, action, { onSend: () => toast.dismiss(toastId) });
     toast(action.label, {
+      id: toastId,
       duration: 5000,
-      action: { label: "Undo", onClick: () => store.undo(token) },
+      action: {
+        label: "Undo",
+        onClick: () => {
+          if (!store.undo(token)) toast("Already saved");
+        },
+      },
     });
   }
 
