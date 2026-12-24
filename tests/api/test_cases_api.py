@@ -1,0 +1,352 @@
+import json
+from collections import Counter
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+
+from api.cases import Case, CaseState, CaseStore, InvalidTransition
+from api.main import create_app, dev_app
+
+# --- CaseStore unit tests ---------------------------------------------------------------
+
+
+def test_store_builds_cases_from_findings(store, findings, case_ids):
+    case = store.get(case_ids["a1"])
+    assert isinstance(case, Case)
+    assert case.finding == findings[0]
+    assert case.state is CaseState.open and case.confirmed_by is None
+    assert case.assignees == {"auditor-1"}
+
+
+def test_store_rejects_assignment_for_unknown_case(findings):
+    with pytest.raises(ValueError):
+        CaseStore.from_findings(findings, {"no-such-case": {"auditor-1"}})
+
+
+def test_store_get_returns_copy(store, case_ids):
+    store.get(case_ids["a1"]).assignees.add("intruder")
+    assert store.get(case_ids["a1"]).assignees == {"auditor-1"}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        [CaseState.confirmed],
+        [CaseState.not_an_exception],
+        [CaseState.needs_follow_up],
+        [CaseState.needs_follow_up, CaseState.confirmed],
+        [CaseState.needs_follow_up, CaseState.not_an_exception],
+    ],
+)
+def test_allowed_transitions(store, case_ids, path):
+    for state in path:
+        store.disposition(case_ids["a1"], state, "auditor-1", "checked")
+    assert store.get(case_ids["a1"]).state is path[-1]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        [CaseState.open],
+        [CaseState.referral_approved],
+        [CaseState.confirmed, CaseState.not_an_exception],
+        [CaseState.not_an_exception, CaseState.confirmed],
+        [CaseState.needs_follow_up, CaseState.needs_follow_up],
+    ],
+)
+def test_invalid_transitions(store, case_ids, path):
+    with pytest.raises(InvalidTransition):
+        for state in path:
+            store.disposition(case_ids["a1"], state, "auditor-1", "checked")
+
+
+def test_store_two_person_rule(store, case_ids):
+    store.disposition(case_ids["a1"], CaseState.confirmed, "sup-1", "ok")
+    assert store.get(case_ids["a1"]).confirmed_by == "sup-1"
+    with pytest.raises(InvalidTransition):
+        store.approve_referral(case_ids["a1"], "sup-1")
+    case = store.approve_referral(case_ids["a1"], "sup-2")
+    assert case.state is CaseState.referral_approved and case.referred_by == "sup-2"
+    assert [h["to_state"] for h in case.history] == ["confirmed", "referral_approved"]
+
+
+# --- API: visibility ----------------------------------------------------------------------
+
+
+def test_auditor_sees_only_assigned(client, auth, case_ids):
+    r = client.get("/cases", headers=auth("auditor-1", "auditor"))
+    assert r.status_code == 200
+    assert {c["case_id"] for c in r.json()} == {case_ids["a1"], case_ids["both"]}
+
+
+@pytest.mark.parametrize("role", ["supervisor", "oversight"])
+def test_supervisor_and_oversight_see_all(client, auth, case_ids, role):
+    r = client.get("/cases", headers=auth("x", role))
+    assert r.status_code == 200
+    assert {c["case_id"] for c in r.json()} == set(case_ids.values())
+
+
+def test_case_json_shape_money_as_string(client, auth, case_ids):
+    r = client.get(f"/cases/{case_ids['a1']}", headers=auth("auditor-1", "auditor"))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["case_id"] == case_ids["a1"]
+    assert body["amount_at_risk"] == "2600.00"
+    assert body["evidence_ids"] == ["pay-1a", "pay-1b"]
+    assert body["state"] == "open" and body["history"] == []
+    for key in ("rule_id", "rule_version", "entity_key", "score", "reason"):
+        assert key in body
+    listed = client.get("/cases", headers=auth("auditor-1", "auditor")).json()
+    assert all(isinstance(c["amount_at_risk"], str) for c in listed)
+
+
+def test_unassigned_case_returns_404(client, auth, case_ids):
+    hidden = client.get(f"/cases/{case_ids['a2']}", headers=auth("auditor-1", "auditor"))
+    missing = client.get("/cases/does-not-exist", headers=auth("auditor-1", "auditor"))
+    assert hidden.status_code == missing.status_code == 404
+    assert hidden.json() == missing.json()
+
+
+@pytest.mark.parametrize("role", ["data_steward", "admin"])
+def test_steward_forbidden_403(client, auth, case_ids, role):
+    h = auth("steward-1", role)
+    assert client.get("/cases", headers=h).status_code == 403
+    assert client.get(f"/cases/{case_ids['a1']}", headers=h).status_code == 403
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=h,
+                    json={"state": "confirmed", "reason": "x"})
+    assert r.status_code == 403
+    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h).status_code == 403
+
+
+def test_no_roles_forbidden_403(client, auth):
+    assert client.get("/cases", headers=auth("nobody")).status_code == 403
+
+
+# --- API: disposition ---------------------------------------------------------------------
+
+
+def test_auditor_dispositions_assigned_case(client, auth, case_ids, store):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "confirmed", "reason": "Matched invoices"})
+    assert r.status_code == 200
+    assert r.json()["state"] == "confirmed"
+    assert r.json()["history"][0]["actor"] == "auditor-1"
+    assert store.get(case_ids["a1"]).confirmed_by == "auditor-1"
+
+
+def test_auditor_cannot_disposition_unassigned_404(client, auth, case_ids):
+    r = client.post(f"/cases/{case_ids['a2']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "confirmed", "reason": "x"})
+    assert r.status_code == 404
+
+
+def test_oversight_is_read_only_403(client, auth, case_ids):
+    h = auth("ov-1", "oversight")
+    assert client.get(f"/cases/{case_ids['a1']}", headers=h).status_code == 200
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=h,
+                    json={"state": "confirmed", "reason": "x"})
+    assert r.status_code == 403
+    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h).status_code == 403
+
+
+def test_auditor_plus_oversight_cannot_disposition_unassigned_403(client, auth, case_ids):
+    h = auth("auditor-1", "auditor", "oversight")
+    assert client.get(f"/cases/{case_ids['a2']}", headers=h).status_code == 200
+    r = client.post(f"/cases/{case_ids['a2']}/disposition", headers=h,
+                    json={"state": "confirmed", "reason": "x"})
+    assert r.status_code == 403
+
+
+@pytest.mark.parametrize("reason", ["", "   ", "\n\t"])
+def test_dismiss_requires_reason_422(client, auth, case_ids, reason, store):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "not_an_exception", "reason": reason})
+    assert r.status_code == 422
+    assert store.get(case_ids["a1"]).state is CaseState.open
+
+
+def test_reason_too_long_422(client, auth, case_ids):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "confirmed", "reason": "x" * 2001})
+    assert r.status_code == 422
+
+
+def test_auditor_reason_not_language_guarded(client, auth, case_ids):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "not_an_exception", "reason": "No fraud indicated; valid."})
+    assert r.status_code == 200
+
+
+def test_invalid_transition_409(client, auth, case_ids):
+    h = auth("auditor-1", "auditor")
+    url = f"/cases/{case_ids['a1']}/disposition"
+    assert client.post(url, headers=h, json={"state": "confirmed", "reason": "ok"}).status_code == 200
+    assert client.post(url, headers=h, json={"state": "not_an_exception",
+                                             "reason": "changed mind"}).status_code == 409
+    r = client.post(url, headers=h, json={"state": "referral_approved", "reason": "x"})
+    assert r.status_code == 409
+
+
+# --- API: referral ------------------------------------------------------------------------
+
+
+def test_auditor_cannot_refer_403(client, auth, case_ids):
+    client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                json={"state": "confirmed", "reason": "ok"})
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("auditor-1", "auditor"))
+    assert r.status_code == 403
+
+
+def test_same_person_cannot_confirm_and_refer(client, auth, case_ids, store):
+    h = auth("sup-1", "supervisor")
+    r = client.post(f"/cases/{case_ids['a2']}/disposition", headers=h,
+                    json={"state": "confirmed", "reason": "verified"})
+    assert r.status_code == 200
+    assert client.post(f"/cases/{case_ids['a2']}/referral", headers=h).status_code == 409
+    assert store.get(case_ids["a2"]).state is CaseState.confirmed
+
+
+def test_two_person_referral_succeeds(client, auth, case_ids):
+    client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                json={"state": "confirmed", "reason": "verified"})
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    assert r.status_code == 200
+    assert r.json()["state"] == "referral_approved"
+    assert r.json()["history"][-1]["actor"] == "sup-1"
+
+
+def test_referral_from_open_state_409(client, auth, case_ids):
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    assert r.status_code == 409
+
+
+def test_referral_unknown_case_404(client, auth):
+    assert client.post("/cases/nope/referral", headers=auth("sup-1", "supervisor")).status_code == 404
+
+
+# --- API: audit, headers, CORS ------------------------------------------------------------
+
+
+def _records(audit):
+    return [json.loads(line) for line in audit.path.read_text().splitlines()]
+
+
+def test_every_action_audited_and_chain_valid(client, auth, case_ids, audit):
+    a1, sup1, sup2, steward = (auth("auditor-1", "auditor"), auth("sup-1", "supervisor"),
+                               auth("sup-2", "supervisor"), auth("st-1", "data_steward"))
+    c = case_ids["a1"]
+    client.get("/cases", headers=a1)                                         # 200
+    client.get("/cases", headers=steward)                                    # 403
+    client.get(f"/cases/{c}", headers=a1)                                    # 200
+    client.get(f"/cases/{case_ids['a2']}", headers=a1)                       # 404
+    client.post(f"/cases/{c}/disposition", headers=a1,
+                json={"state": "not_an_exception", "reason": " "})           # 422
+    client.post(f"/cases/{c}/disposition", headers=a1,
+                json={"state": "confirmed", "reason": "verified"})           # 200
+    client.post(f"/cases/{c}/referral", headers=a1)                          # 403
+    client.post(f"/cases/{case_ids['a2']}/referral", headers=sup1)           # 409
+    client.post(f"/cases/{c}/referral", headers=sup2)                        # 200
+
+    assert audit.verify() == (True, None)
+    recs = _records(audit)
+    assert Counter(r["action"] for r in recs) == {
+        "list_cases": 2, "read_case": 2, "disposition": 2, "referral": 3,
+    }
+    outcomes = [(r["action"], r["detail"]["outcome"]) for r in recs]
+    assert outcomes == [
+        ("list_cases", 200), ("list_cases", 403), ("read_case", 200), ("read_case", 404),
+        ("disposition", 422), ("disposition", 200), ("referral", 403), ("referral", 409),
+        ("referral", 200),
+    ]
+    assert recs[0]["target"] == "cases" and recs[2]["target"] == c
+    assert recs[0]["actor"] == "auditor-1" and recs[-1]["actor"] == "sup-2"
+    assert "Bearer" not in audit.path.read_text()
+
+
+def test_schema_invalid_body_is_audited(client, auth, case_ids, audit):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "bogus", "reason": "x"})
+    assert r.status_code == 422
+    rec = _records(audit)[-1]
+    assert (rec["actor"], rec["action"], rec["detail"]["outcome"]) == ("auditor-1",
+                                                                       "disposition", 422)
+
+
+def test_security_headers(client, auth):
+    for r in (client.get("/cases", headers=auth("sup-1", "supervisor")), client.get("/cases")):
+        assert r.headers["cache-control"] == "no-store"
+        assert r.headers["x-content-type-options"] == "nosniff"
+
+
+def test_no_cors_when_web_origin_unset(client):
+    r = client.options("/cases", headers={"Origin": "https://evil.example",
+                                          "Access-Control-Request-Method": "GET"})
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_cors_only_for_web_origin(store, audit, verifier, monkeypatch):
+    monkeypatch.setenv("WEB_ORIGIN", "https://audit.example.gov")
+    c = TestClient(create_app(store, audit, verifier))
+    ok = c.options("/cases", headers={"Origin": "https://audit.example.gov",
+                                      "Access-Control-Request-Method": "GET"})
+    assert ok.headers["access-control-allow-origin"] == "https://audit.example.gov"
+    bad = c.options("/cases", headers={"Origin": "https://evil.example",
+                                       "Access-Control-Request-Method": "GET"})
+    assert "access-control-allow-origin" not in bad.headers
+
+
+def test_wildcard_web_origin_refused(store, audit, verifier, monkeypatch):
+    monkeypatch.setenv("WEB_ORIGIN", "*")
+    with pytest.raises(ValueError):
+        create_app(store, audit, verifier)
+
+
+# --- dev_app ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("env", [None, "prod", "DEV"])
+def test_dev_app_refuses_outside_dev(monkeypatch, env):
+    if env is None:
+        monkeypatch.delenv("APP_ENV", raising=False)
+    else:
+        monkeypatch.setenv("APP_ENV", env)
+    with pytest.raises(RuntimeError):
+        dev_app()
+
+
+def test_dev_app_loads_newest_run_round_robin(monkeypatch, tmp_path, rsa_keys, findings,
+                                              make_token):
+    from api.main import _assign_round_robin
+    from detection.run import RunResult, write_run
+
+    runs = tmp_path / "out" / "runs"
+    old = RunResult(findings=findings[:1], manifest={"run_id": "old", "started_at":
+                                                     "2026-01-01T00:00:00+00:00"})
+    new = RunResult(findings=findings, manifest={"run_id": "new", "started_at":
+                                                 "2026-06-01T00:00:00+00:00"})
+    write_run(new, runs)
+    write_run(old, runs)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("DEV_JWT_PUBLIC_KEY", rsa_keys[1].decode())
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    from conftest import AUDIENCE, ISSUER
+
+    monkeypatch.setenv("DEV_JWT_AUDIENCE", AUDIENCE)
+    monkeypatch.setenv("DEV_JWT_ISSUER", ISSUER)
+    c = TestClient(dev_app())
+    tok = make_token("sup-1", "supervisor")
+    r = c.get("/cases", headers={"Authorization": f"Bearer {tok}"})
+    assert r.status_code == 200 and len(r.json()) == 3
+    assert Decimal(r.json()[0]["amount_at_risk"]) > 0
+
+    ids = [f.finding_id for f in findings]
+    assert _assign_round_robin(ids) == {ids[0]: {"auditor-1"}, ids[1]: {"auditor-2"},
+                                        ids[2]: {"auditor-1"}}
+
+
+def test_auth_checked_before_body_validation(client, case_ids, audit):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", json={"state": "bogus"})
+    assert r.status_code == 401
+    assert [rec["action"] for rec in _records(audit)] == ["auth_failed"]

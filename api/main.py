@@ -1,0 +1,236 @@
+"""Case API: role-gated access to findings, dispositions and two-person referral.
+
+Access rules (a principal with several roles gets the union):
+- auditor: reads and dispositions only the cases assigned to them;
+- supervisor: reads and dispositions all cases; approves referrals, but never for a
+  case they confirmed themselves (two-person rule);
+- oversight: reads all cases, changes nothing;
+- data_steward / admin: no access to case data (403).
+
+A case that exists but is not visible to the caller gets the same 404 as an unknown
+id, so ids cannot be probed. Every request that reaches a handler is written to the
+hash-chained audit log with ``detail.outcome`` = the HTTP status; token failures are
+logged as ``anonymous`` / ``auth_failed``. Tokens and headers are never logged.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from api.audit import AuditLog
+from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
+from api.cases import Case, CaseState, CaseStore, InvalidTransition
+
+READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
+READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
+DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
+NOT_FOUND = {"detail": "Case not found"}
+SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+class DispositionBody(BaseModel):
+    state: CaseState
+    reason: str = Field(max_length=2000)
+
+
+def case_json(case: Case, *, detail: bool = False) -> dict:
+    f = case.finding
+    body = {
+        "case_id": case.case_id,
+        "rule_id": f.rule_id,
+        "rule_version": f.rule_version,
+        "domain": f.domain,
+        "entity_key": f.entity_key,
+        "evidence_ids": list(f.evidence_ids),
+        "amount_at_risk": str(f.amount_at_risk),  # Decimal as string; never float money
+        "score": f.score,
+        "reason": f.reason,
+        "state": case.state.value,
+        "assignees": sorted(case.assignees),
+        "confirmed_by": case.confirmed_by,
+        "referred_by": case.referred_by,
+    }
+    if detail:
+        body["history"] = case.history
+    return body
+
+
+def _can_read(p: Principal, case: Case) -> bool:
+    if p.roles & READ_ALL_ROLES:
+        return True
+    return Role.auditor in p.roles and p.user_id in case.assignees
+
+
+def _can_disposition(p: Principal, case: Case) -> bool:
+    if Role.supervisor in p.roles:
+        return True
+    return Role.auditor in p.roles and p.user_id in case.assignees
+
+
+def _principal(request: Request) -> Principal:
+    """Authenticate the bearer token; on failure audit ``auth_failed`` and answer 401."""
+    verifier: TokenVerifier = request.app.state.verifier
+    audit: AuditLog = request.app.state.audit
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    try:
+        if scheme.lower() != "bearer" or not token.strip():
+            raise AuthError("missing token")
+        p = verifier.verify(token.strip())
+    except AuthError:
+        target = request.path_params.get("case_id", "cases")
+        audit.append("anonymous", "auth_failed", target, {"outcome": 401})
+        raise HTTPException(
+            status_code=401,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+    request.state.principal = p
+    return p
+
+
+Caller = Annotated[Principal, Depends(_principal)]
+
+
+def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> FastAPI:
+    app = FastAPI(title="State Audit Case API", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.verifier = verifier
+    app.state.audit = audit
+
+    web_origin = os.environ.get("WEB_ORIGIN", "").strip()
+    if web_origin:
+        if "*" in web_origin:
+            raise ValueError("WEB_ORIGIN must be one explicit origin, not a wildcard")
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=[web_origin],
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type"],
+            allow_credentials=False,
+        )
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        for name, value in SECURITY_HEADERS.items():
+            response.headers[name] = value
+        return response
+
+    def respond(p: Principal, action: str, target: str, status: int, body, **extra):
+        audit.append(p.user_id, action, target, {"outcome": status, **extra})
+        return JSONResponse(status_code=status, content=body)
+
+    def forbidden(p: Principal, action: str, target: str):
+        return respond(p, action, target, 403, {"detail": "Forbidden"})
+
+    @app.exception_handler(RequestValidationError)
+    async def audited_validation_error(request: Request, exc: RequestValidationError):
+        # Body/params failed schema validation after authentication: still audit it.
+        p = getattr(request.state, "principal", None)
+        endpoint = request.scope.get("endpoint")
+        if p is not None and endpoint is not None:
+            target = request.path_params.get("case_id", "cases")
+            audit.append(p.user_id, endpoint.__name__, target, {"outcome": 422})
+        return await request_validation_exception_handler(request, exc)
+
+    @app.get("/cases")
+    def list_cases(p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "list_cases", "cases")
+        visible = [case_json(c) for c in store.list() if _can_read(p, c)]
+        return respond(p, "list_cases", "cases", 200, visible, count=len(visible))
+
+    @app.get("/cases/{case_id}")
+    def read_case(case_id: str, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_case", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "read_case", case_id, 404, NOT_FOUND)
+        return respond(p, "read_case", case_id, 200, case_json(case, detail=True))
+
+    @app.post("/cases/{case_id}/disposition")
+    def disposition(case_id: str, body: DispositionBody, p: Caller):
+        if not p.roles & DISPOSITION_ROLES:
+            return forbidden(p, "disposition", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "disposition", case_id, 404, NOT_FOUND)
+        if not _can_disposition(p, case):
+            return forbidden(p, "disposition", case_id)
+        moves = {"from_state": case.state.value, "to_state": body.state.value}
+        if body.state is CaseState.not_an_exception and not body.reason.strip():
+            return respond(p, "disposition", case_id, 422,
+                           {"detail": "A reason is required to mark a case not_an_exception"},
+                           **moves)
+        try:
+            updated = store.disposition(case_id, body.state, p.user_id, body.reason)
+        except InvalidTransition:
+            return respond(p, "disposition", case_id, 409,
+                           {"detail": "Transition not allowed from the current state"}, **moves)
+        return respond(p, "disposition", case_id, 200, case_json(updated, detail=True), **moves)
+
+    @app.post("/cases/{case_id}/referral")
+    def referral(case_id: str, p: Caller):
+        if Role.supervisor not in p.roles:
+            return forbidden(p, "referral", case_id)
+        if store.get(case_id) is None:
+            return respond(p, "referral", case_id, 404, NOT_FOUND)
+        try:
+            updated = store.approve_referral(case_id, p.user_id)
+        except InvalidTransition:
+            return respond(p, "referral", case_id, 409, {
+                "detail": "Referral needs a confirmed case and an approver other than "
+                          "the person who confirmed it"})
+        return respond(p, "referral", case_id, 200, case_json(updated, detail=True))
+
+    return app
+
+
+def _assign_round_robin(case_ids: list[str]) -> dict[str, set[str]]:
+    auditors = ("auditor-1", "auditor-2")
+    return {cid: {auditors[i % len(auditors)]} for i, cid in enumerate(case_ids)}
+
+
+def _newest_run(runs_dir: Path) -> Path:
+    runs = [d for d in runs_dir.iterdir() if (d / "manifest.json").is_file()]
+    if not runs:
+        raise RuntimeError(f"no detection runs under {runs_dir}")
+    return max(runs, key=lambda d: json.loads((d / "manifest.json").read_text())["started_at"])
+
+
+def dev_app() -> FastAPI:
+    """Local development app: ``APP_ENV=dev uvicorn api.main:dev_app --factory``.
+
+    Loads the newest run under ``out/runs``, assigns cases round-robin to
+    ``auditor-1`` / ``auditor-2`` and verifies tokens with the PEM in
+    ``DEV_JWT_PUBLIC_KEY``. Refuses to start in any other environment.
+    """
+    if os.environ.get("APP_ENV") != "dev":
+        raise RuntimeError("dev_app() runs only with APP_ENV=dev")
+    from detection.run import read_findings
+
+    public_key = os.environ.get("DEV_JWT_PUBLIC_KEY")
+    if not public_key:
+        raise RuntimeError("DEV_JWT_PUBLIC_KEY must hold the dev RSA public key (PEM)")
+    out = Path("out")
+    findings = read_findings(_newest_run(out / "runs"))
+    store = CaseStore.from_findings(
+        findings, _assign_round_robin([f.finding_id for f in findings])
+    )
+    verifier = JwtVerifier(
+        public_key,
+        audience=os.environ.get("DEV_JWT_AUDIENCE", "api://state-audit-dev"),
+        issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
+    )
+    return create_app(store, AuditLog(out / "audit.jsonl"), verifier)
