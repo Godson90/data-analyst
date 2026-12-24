@@ -67,4 +67,10 @@ jobs:
       - run: npm run build
       - run: npm audit --audit-level=high
 
-  # infra: added in Task 10 (az bicep build)
+  infra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: az bicep install
+      - run: az bicep build --file infra/main.bicep --stdout > /dev/null
+      - run: az bicep lint --file infra/main.bicep
