@@ -67,6 +67,7 @@ class Case:
     confirmed_by: str | None = None
     referred_by: str | None = None
     history: list[dict] = field(default_factory=list)
+    notes: list[dict] = field(default_factory=list)
 
 
 class CaseStore:
@@ -149,4 +150,18 @@ class CaseStore:
                 audit(copy.deepcopy(case))
             self._record(case, approver, CaseState.referral_approved, "")
             case.referred_by = approver
+            return copy.deepcopy(case)
+
+    def add_note(
+        self, case_id: str, author: str, text: str, audit: AuditHook | None = None
+    ) -> Case:
+        with self._lock:
+            case = self._cases.get(case_id)
+            if case is None:
+                raise CaseNotFound(case_id)
+            if audit is not None:
+                audit(copy.deepcopy(case))
+            case.notes.append(
+                {"author": author, "created_at": datetime.now(UTC).isoformat(), "text": text}
+            )
             return copy.deepcopy(case)

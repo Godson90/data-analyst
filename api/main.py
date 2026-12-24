@@ -33,6 +33,8 @@ from pydantic import BaseModel, Field
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
 from api.cases import Case, CaseState, CaseStore, InvalidTransition
+from api.evidence import EvidenceIndex
+from api.users import UserDirectory
 
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
@@ -62,6 +64,10 @@ class DispositionBody(BaseModel):
     reason: str = Field(max_length=2000)
 
 
+class NoteBody(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
 def case_json(case: Case, *, detail: bool = False) -> dict:
     f = case.finding
     body = {
@@ -81,6 +87,7 @@ def case_json(case: Case, *, detail: bool = False) -> dict:
     }
     if detail:
         body["history"] = case.history
+        body["notes"] = case.notes
     return body
 
 
@@ -125,7 +132,15 @@ def _principal(request: Request) -> Principal:
 Caller = Annotated[Principal, Depends(_principal)]
 
 
-def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> FastAPI:
+def create_app(
+    store: CaseStore,
+    audit: AuditLog,
+    verifier: TokenVerifier,
+    *,
+    evidence: EvidenceIndex | None = None,
+    users: UserDirectory | None = None,
+) -> FastAPI:
+    users = users if users is not None else UserDirectory({})
     app = FastAPI(title="State Audit Case API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.verifier = verifier
     app.state.audit = audit
@@ -230,6 +245,63 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
         except InvalidTransition:
             return respond(p, "disposition", case_id, 409,
                            {"detail": "Transition not allowed from the current state"}, **moves)
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
+
+    @app.get("/me")
+    def read_me(p: Caller):
+        return respond(p, "read_me", p.user_id, 200, {
+            "user_id": p.user_id,
+            "display_name": users.display_name(p.user_id),
+            "roles": sorted(str(r) for r in p.roles),
+        })
+
+    @app.get("/users")
+    def list_users(p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "list_users", "users")
+        body = [{"user_id": u.user_id, "display_name": u.display_name,
+                 "roles": sorted(u.roles)} for u in users.all()]
+        return respond(p, "list_users", "users", 200, body, count=len(body))
+
+    @app.get("/cases/{case_id}/evidence")
+    def read_evidence(case_id: str, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_evidence", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "read_evidence", case_id, 404, NOT_FOUND)
+        if evidence is None:
+            return respond(p, "read_evidence", case_id, 503,
+                           {"detail": "Evidence source not configured"})
+        return respond(p, "read_evidence", case_id, 200, evidence.evidence(case.finding))
+
+    @app.get("/cases/{case_id}/notes")
+    def read_notes(case_id: str, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_notes", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "read_notes", case_id, 404, NOT_FOUND)
+        return respond(p, "read_notes", case_id, 200, case.notes, count=len(case.notes))
+
+    @app.post("/cases/{case_id}/notes")
+    def add_note(case_id: str, body: NoteBody, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "add_note", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "add_note", case_id, 404, NOT_FOUND)
+        if not _can_disposition(p, case):
+            return forbidden(p, "add_note", case_id)
+        text = body.text.strip()
+        if not text:
+            return respond(p, "add_note", case_id, 422, {"detail": "Note text is required"})
+        try:
+            updated = store.add_note(
+                case_id, p.user_id, text, audit=audit_change(p, "add_note", case_id, note=text)
+            )
         except AuditWriteError:
             return internal_error()
         return JSONResponse(status_code=200, content=case_json(updated, detail=True))
