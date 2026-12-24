@@ -80,15 +80,17 @@ export function CaseHeader({ case: fetched, me, users }: { case: CaseDetail; me:
   }
 
   return (
-    <header className="space-y-3">
+    // Below sm the header and its title row dissolve (contents) so the action bar becomes a
+    // direct child of <main>; that lets it sit last and stick to the bottom of the viewport.
+    <header className="contents sm:block sm:space-y-3">
       <nav aria-label="Breadcrumb" className="text-sm text-muted-foreground">
         <Link href="/queue" className="hover:text-foreground hover:underline">
           My queue
         </Link>{" "}
         / <span aria-current="page">{shortId}</span>
       </nav>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 basis-md space-y-1.5">
+      <div className="contents sm:flex sm:flex-wrap sm:items-start sm:justify-between sm:gap-3">
+        <div className="min-w-0 space-y-1.5 sm:flex-1 sm:basis-md">
           <h1 className="text-xl font-semibold tracking-tight text-balance">{caseTitle(c)}</h1>
           <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm text-muted-foreground tabular-nums">
             <StateBadge state={c.state} />

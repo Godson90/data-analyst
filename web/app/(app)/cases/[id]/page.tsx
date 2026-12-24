@@ -46,7 +46,7 @@ export default async function CasePage({ params }: PageProps<"/cases/[id]">) {
   const payments = evidence?.payments.length ?? 0;
 
   return (
-    <main className="mx-auto w-full max-w-7xl space-y-4 p-4 md:p-6">
+    <main className="mx-auto flex w-full max-w-7xl flex-col gap-4 p-4 sm:block sm:space-y-4 md:p-6">
       <CaseHeader case={c} me={me} users={users} />
       <FlagBanner />
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">

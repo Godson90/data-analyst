@@ -25,6 +25,9 @@ const FOLLOW_UP: PendingAction = {
   label: "Marked for follow-up",
 };
 
+/** Touch targets: at least 44px tall below sm. */
+const TOUCH = "max-sm:min-h-11 max-sm:flex-1";
+
 function Kbd({ children }: { children: string }) {
   return (
     <kbd aria-hidden className="ml-0.5 font-sans text-xs opacity-60">
@@ -85,7 +88,8 @@ export function ActionBar({
   if (!canWork && !supervisor) return null;
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    // Pinned to the bottom of the viewport below sm (last in <main>'s column); inline from sm up.
+    <div className="sticky bottom-0 z-20 order-last -mx-4 flex flex-wrap items-center gap-2 border-t bg-background px-4 py-2 sm:static sm:order-none sm:mx-0 sm:border-0 sm:bg-transparent sm:p-0">
       {supervisor && (
         <ReassignMenu
           users={users}
@@ -94,17 +98,17 @@ export function ActionBar({
         />
       )}
       {canFollowUp && (
-        <Button variant="outline" onClick={() => onAction(FOLLOW_UP)} aria-keyshortcuts="F">
+        <Button variant="outline" className={TOUCH} onClick={() => onAction(FOLLOW_UP)} aria-keyshortcuts="F">
           Follow-up <Kbd>F</Kbd>
         </Button>
       )}
       {canDismiss && (
-        <Button variant="outline" onClick={() => setDismissing(true)} aria-keyshortcuts="D">
+        <Button variant="outline" className={TOUCH} onClick={() => setDismissing(true)} aria-keyshortcuts="D">
           Not an exception <Kbd>D</Kbd>
         </Button>
       )}
       {canConfirm && (
-        <Button onClick={() => onAction(CONFIRM)} aria-keyshortcuts="C">
+        <Button className={TOUCH} onClick={() => onAction(CONFIRM)} aria-keyshortcuts="C">
           Confirm <Kbd>C</Kbd>
         </Button>
       )}
@@ -113,7 +117,7 @@ export function ActionBar({
           <Tooltip>
             {/* A disabled button gets no pointer events, so the wrapper carries the tooltip. */}
             <TooltipTrigger render={<span tabIndex={0} className="inline-flex rounded-lg" />}>
-              <Button disabled aria-describedby={blockedId}>
+              <Button disabled className={TOUCH} aria-describedby={blockedId}>
                 Approve referral
               </Button>
             </TooltipTrigger>
@@ -123,7 +127,7 @@ export function ActionBar({
             </span>
           </Tooltip>
         ) : (
-          <Button onClick={() => onAction({ kind: "referral", label: "Referral approved" })}>Approve referral</Button>
+          <Button className={TOUCH} onClick={() => onAction({ kind: "referral", label: "Referral approved" })}>Approve referral</Button>
         ))}
       {canDismiss && (
         <DismissDialog

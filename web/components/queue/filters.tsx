@@ -1,6 +1,9 @@
 "use client";
 
+import { SlidersHorizontalIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { stateLabel } from "@/lib/format";
 import type { QueueFilter } from "@/lib/queue";
 import { cn } from "@/lib/utils";
@@ -29,18 +32,53 @@ function Chip({ on, onClick, children }: { on: boolean; onClick: () => void; chi
   );
 }
 
-export function Filters({
-  filter,
-  onChange,
-  rules,
-  assignees,
-}: {
+function activeCount(f: QueueFilter): number {
+  return [f.q, f.minScore, f.minAmount, f.assignee, f.vendor, f.states, f.rules].filter((v) => v !== undefined && v !== "").length;
+}
+
+/** The filter controls inline from sm up; below it, behind a "Filters" button that opens a sheet. */
+export function Filters(props: FiltersProps) {
+  const active = activeCount(props.filter);
+  return (
+    <>
+      <div className="hidden sm:block">
+        <FilterControls {...props} />
+      </div>
+      <div className="sm:hidden">
+        <Sheet>
+          <SheetTrigger render={<Button variant="outline" className="h-11 px-3" />}>
+            <SlidersHorizontalIcon aria-hidden />
+            Filters{active > 0 ? ` (${active})` : ""}
+          </SheetTrigger>
+          <SheetContent side="bottom" className="max-h-[85svh] overflow-y-auto">
+            <SheetHeader>
+              <SheetTitle>Filters</SheetTitle>
+              <SheetDescription>Narrow the list; results update as you change a field.</SheetDescription>
+            </SheetHeader>
+            <div className="px-4 pb-4">
+              <FilterControls {...props} />
+            </div>
+          </SheetContent>
+        </Sheet>
+      </div>
+    </>
+  );
+}
+
+type FiltersProps = {
   filter: QueueFilter;
   onChange: (f: QueueFilter) => void;
   rules: string[];
   /** Assignee options (user id and label); the control is hidden when absent. */
   assignees?: { id: string; label: string }[];
-}) {
+};
+
+function FilterControls({
+  filter,
+  onChange,
+  rules,
+  assignees,
+}: FiltersProps) {
   const set = (patch: Partial<QueueFilter>) => onChange({ ...filter, ...patch });
   const num = "h-7 w-24 text-sm tabular-nums";
   return (
@@ -50,7 +88,7 @@ export function Filters({
           type="search"
           aria-label="Search cases"
           placeholder="Search id, vendor or rule"
-          className="h-7 w-64 text-sm"
+          className="h-7 w-full text-sm sm:w-64"
           value={filter.q ?? ""}
           onChange={(e) => set({ q: e.target.value || undefined })}
         />

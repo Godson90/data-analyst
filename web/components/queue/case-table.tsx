@@ -22,6 +22,7 @@ import {
 } from "@/lib/queue";
 import { useListKeys } from "@/lib/use-list-keys";
 import { cn } from "@/lib/utils";
+import { CaseCardList } from "./case-cards";
 import { Filters } from "./filters";
 import { SavedViewsMenu } from "./saved-views";
 
@@ -89,6 +90,7 @@ export function CaseTable({
   const onSort = (by: SortKey) =>
     update({ ...params, sort: by, dir: params.sort === by && params.dir === "desc" ? "asc" : "desc", page: 1 });
 
+  // One J/K handler for both layouts; the table and the cards register the same rows.
   const { rowProps } = useListKeys({
     count: rows.length,
     onOpen: (i) => router.push(casePath(rows[i].case_id)),
@@ -103,7 +105,20 @@ export function CaseTable({
     <div className="space-y-3">
       <SavedViewsMenu filter={params.filter} onApply={setFilter} />
       <Filters filter={params.filter} onChange={setFilter} rules={rules} assignees={assigneeOptions} />
-      <div className="overflow-x-auto rounded-lg border">
+      <CaseCardList
+        className="sm:hidden"
+        cases={rows}
+        ids={ids}
+        rowProps={rowProps}
+        userNames={userNames}
+        showAssignee={showAssignee}
+      />
+      {rows.length === 0 && (
+        <p className="rounded-lg border px-2 py-8 text-center text-sm text-muted-foreground sm:hidden">
+          No cases match these filters.
+        </p>
+      )}
+      <div className="hidden overflow-x-auto rounded-lg border sm:block">
         <table className="w-full text-sm">
           <caption className="sr-only">Machine-flagged cases. Press J and K to move, Enter to open.</caption>
           <thead className="border-b text-left text-xs text-muted-foreground">

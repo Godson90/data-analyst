@@ -1,13 +1,16 @@
 import Link from "next/link";
 import type { CaseSummary } from "@/lib/api";
 import { safeMoney, shortIds } from "@/lib/format";
+import { CaseCards } from "@/components/queue/case-cards";
 import { cn } from "@/lib/utils";
 
 export function AttentionList({ items }: { items: CaseSummary[] }) {
   if (items.length === 0) return <p className="text-sm text-muted-foreground">Nothing needs attention right now.</p>;
   const ids = shortIds(items.map((c) => c.case_id));
   return (
-    <ul className="divide-y text-sm">
+    <>
+      <CaseCards cases={items} className="sm:hidden" />
+      <ul className="hidden divide-y text-sm sm:block">
       {items.map((c) => (
         <li key={c.case_id}>
           <Link
@@ -27,6 +30,7 @@ export function AttentionList({ items }: { items: CaseSummary[] }) {
           </Link>
         </li>
       ))}
-    </ul>
+      </ul>
+    </>
   );
 }

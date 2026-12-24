@@ -112,10 +112,10 @@ export function CommandPalette() {
         type="button"
         onClick={() => setOpen(true)}
         aria-label="Search cases, vendors and pages"
-        className="flex h-8 items-center gap-2 rounded-md border border-border px-3 text-xs text-muted-foreground hover:text-foreground"
+        className="flex size-11 items-center justify-center gap-2 rounded-md border border-border text-xs text-muted-foreground hover:text-foreground sm:h-8 sm:w-auto sm:px-3"
       >
         <SearchIcon className="size-3.5" aria-hidden />
-        <kbd className="font-sans">⌘K</kbd>
+        <kbd className="hidden font-sans sm:inline">⌘K</kbd>
         <span className="hidden sm:inline">Search cases, vendors…</span>
       </button>
       <CommandDialog open={open} onOpenChange={onOpenChange} title="Search" description="Search cases, vendors and pages">

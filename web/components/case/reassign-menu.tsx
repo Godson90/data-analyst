@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { UserInfo } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 /** Supervisor menu: hand the case to one auditor (replaces the current assignees). */
 export function ReassignMenu({
@@ -26,7 +27,7 @@ export function ReassignMenu({
   const sole = assignees.length === 1 ? assignees[0] : null;
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger className={buttonVariants({ variant: "outline" })} disabled={auditors.length === 0}>
+      <DropdownMenuTrigger className={cn(buttonVariants({ variant: "outline" }), "max-sm:min-h-11 max-sm:flex-1")} disabled={auditors.length === 0}>
         Reassign
         <ChevronDownIcon aria-hidden />
       </DropdownMenuTrigger>
