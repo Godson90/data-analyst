@@ -42,8 +42,7 @@ jobs:
       security-events: write
     strategy:
       matrix:
-        # Task 9 adds javascript-typescript
-        language: [python]
+        language: [python, javascript-typescript]
     steps:
       - uses: actions/checkout@v4
       - uses: github/codeql-action/init@v3
@@ -51,5 +50,21 @@ jobs:
           languages: ${{ matrix.language }}
       - uses: github/codeql-action/analyze@v3
 
-  # web: added in Task 9 (npm ci, lint, test, npm audit)
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --audit-level=high
+
   # infra: added in Task 10 (az bicep build)
