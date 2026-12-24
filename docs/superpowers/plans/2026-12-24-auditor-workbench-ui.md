@@ -47,7 +47,7 @@ These are copied from the spec and the Phase 0/1 constraints, which still apply:
   - Never stage the repo-root `package.json`, `package-lock.json` or `.mcp.json`, or anything in `.playwright-mcp/`.
   - Stage by explicit path.
   - Never push or switch branches. Work on `feat/workbench-ui`.
-- **Layout:** desktop-first, and it must not break at a 1280 px width. WCAG AA contrast in both themes. Keyboard shortcuts never fire while focus is in an input, textarea or contenteditable element.
+- **Layout:** desktop-first, and it must not break at a 1280 px width. Below 640 px it gets the mobile layout from Task 10, with no horizontal page scroll at 390 px. WCAG AA contrast in both themes. Keyboard shortcuts never fire while focus is in an input, textarea or contenteditable element.
 
 ## Review Focus
 
@@ -591,7 +591,44 @@ Evidence id forms, from the rules:
 
 ---
 
-### Task 10: End-to-end walkthrough and final verification
+### Task 10: Mobile layout (added 2026-12-24 at the user's request)
+
+**Files:**
+- Create: `web/components/shell/mobile-menu.tsx`, `web/components/queue/case-cards.tsx`, `web/components/queue/case-cards.test.tsx`
+- Modify: `web/components/shell/header.tsx`, `web/components/queue/case-table.tsx`, `web/app/(app)/cases/[id]/page.tsx` and `web/components/case/*` (layout classes only), `web/components/dashboard/attention-list.tsx`, `web/app/globals.css` if needed
+
+**Interfaces:**
+- Consumes: the shell (Task 5), dashboard (Task 6), queues (Task 7), case workspace (Task 8) and ⌘K (Task 9). No API changes.
+- Produces: one breakpoint, Tailwind `sm` (640 px). Below it:
+  - **Header:**
+    - Search collapses to an icon button that opens the ⌘K palette.
+    - The theme toggle and the dev user switcher move into `<MobileMenu>`, a dropdown behind a "⋯" button.
+    - The header must never overflow: `document.documentElement.scrollWidth <= window.innerWidth` at 390 px.
+  - **Attention list and queue tables:** they render `<CaseCards>` instead of table rows. Each card shows the full short id (`AUD-XXXXXX`), vendor, rule, amount, score and state pill, and the whole card is a link. Short ids are never truncated at any width ≥ 320 px. J/K/Enter still work on cards.
+  - **Filters:** they collapse into a "Filters" button that opens a sheet.
+  - **Case workspace:**
+    - A single column, in this order: header, evidence, why flagged, notes, timeline.
+    - The evidence table scrolls horizontally inside its own panel; the page itself does not scroll sideways.
+    - The action bar is pinned to the bottom of the viewport (`sticky bottom-0`), with buttons at least 44 px tall.
+  - **Charts:** they stay one per row, and the heatmap keeps its left label column.
+  - At or above 640 px, nothing changes from the approved desktop design.
+
+- [ ] **Step 1: Write failing tests.** `case-cards.test.tsx`:
+  - The card shows the full `AUD-CDBB69`, `$8,043.92` and the state label.
+  - The card is a single link to `/cases/{id}`.
+  - J/K move the highlight between cards.
+- [ ] **Step 2: Run** `cd web && npm test`. Expected: FAIL.
+- [ ] **Step 3: Implement** with responsive Tailwind classes (`hidden sm:table`, `sm:hidden`) so the server renders both layouts and CSS picks one. Do not detect the device in JS for layout; `use-mobile` stays for the sidebar only.
+- [ ] **Step 4: Run** `npm test && npm run lint && npm run build`. Then use the live stack at 390×844, and again at 1280×900, to check every page: Dashboard, My queue, All cases (as a supervisor), Referrals, Analytics, Vendors, Case workspace and Audit log.
+  - At 390 there must be no horizontal page scroll, no truncated short ids, and the action bar must be reachable.
+  - At 1280 nothing changes.
+- [ ] **Step 5: Commit** with the message `feat(web): mobile layout for shell, queues and case workspace`.
+
+Task 11's e2e suite adds a mobile project; see the step there.
+
+---
+
+### Task 11: End-to-end walkthrough and final verification
 
 **Files:**
 - Create: `web/playwright.config.ts`, `web/e2e/workbench.spec.ts`, `web/e2e/global-setup.ts`
@@ -619,6 +656,7 @@ Evidence id forms, from the rules:
   - `note is saved and shown in timeline`.
   - `command palette jumps to a case`.
   - `audit log shows chain verified for supervisor`.
+  - Mobile project: a Playwright project with viewport 390×844 that runs `mobile: no horizontal scroll on every page` (asserting `scrollWidth <= innerWidth` on each page in Task 10's list) and `mobile: auditor confirms a case from the pinned action bar`.
 - [ ] **Step 2: Run** `cd web && npx playwright install chromium && npm run e2e`. Expected: all specs pass. If one fails, fix the app code and not the test, unless the test contradicts the spec.
 - [ ] **Step 3: Final verification.**
   - Run `.venv/bin/pytest -q`, `.venv/bin/ruff check .`, `.venv/bin/pip-audit`, `cd web && npm test && npm run lint && npm run build && npm audit --audit-level=high`. Expected: all clean.

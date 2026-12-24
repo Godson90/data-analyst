@@ -25,7 +25,7 @@ Supervisors also need oversight. The tool should look and feel like a modern, in
 ## Non-goals (this project)
 - Real sign-in (Entra/MSAL), a persistent database, document attachments, workpaper drafting, LLM agents. These are Phase 2.
 - New detection rules, or changes to rule logic.
-- Mobile layouts. Desktop-first; it must not break at 1280px wide.
+- ~~Mobile layouts.~~ **Changed 2026-12-24 by the user:** a mobile layout is in scope, as plan Task 10. The app is still desktop-first and must not break at 1280 px wide; below 640 px it adapts, with no horizontal scroll at 390 px.
 
 ## Anti-goals (failure even if it "works")
 - **The browser ever holds a bearer token.** Tokens stay server-side (Next.js server actions or route handlers only).
