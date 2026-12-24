@@ -1,8 +1,9 @@
 """Bearer-token authentication: Entra ID (Azure AD) JWTs verified with RS256 only.
 
 Roles come from the token's ``roles`` claim (Entra app roles). Unknown roles are
-ignored. The user id is the ``oid`` claim when present (stable per tenant),
-otherwise ``sub``.
+ignored. Only delegated (user) tokens are accepted: ``oid`` (the user id, stable per
+tenant) and ``scp`` must be present and ``idtyp`` must not be ``app``, so an app-only
+token carrying app roles can never act as a person.
 """
 
 from __future__ import annotations
@@ -80,7 +81,10 @@ class JwtVerifier:
             )
         except (jwt.PyJWTError, ValueError, TypeError):
             raise AuthError("invalid token") from None
-        user_id = claims.get("oid") or claims.get("sub")
-        if not isinstance(user_id, str) or not user_id.strip():
+        user_id = claims.get("oid")
+        scp = claims.get("scp")
+        if (not isinstance(user_id, str) or not user_id.strip()
+                or not isinstance(scp, str) or not scp.strip()
+                or claims.get("idtyp") == "app"):
             raise AuthError("invalid token")
         return Principal(user_id=user_id, roles=_roles(claims.get("roles")))

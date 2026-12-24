@@ -34,9 +34,30 @@ def test_valid_token_gives_principal(verifier, make_token):
     assert p == Principal(user_id="auditor-1", roles=frozenset({Role.auditor}))
 
 
-def test_oid_claim_preferred_over_sub(verifier, make_token):
+def test_oid_claim_is_identity_not_sub(verifier, make_token):
     p = verifier.verify(make_token("sub-x", "supervisor", oid="oid-123"))
     assert p.user_id == "oid-123"
+
+
+def test_app_only_token_rejected(verifier, make_token):
+    with pytest.raises(AuthError):
+        verifier.verify(make_token("app-1", "supervisor", idtyp="app"))
+
+
+def test_token_without_scp_rejected(verifier, make_token):
+    with pytest.raises(AuthError):
+        verifier.verify(make_token("u", "supervisor", drop=("scp",)))
+
+
+def test_token_without_oid_rejected(verifier, make_token):
+    with pytest.raises(AuthError):
+        verifier.verify(make_token("u", "supervisor", drop=("oid",)))
+
+
+def test_same_oid_different_sub_is_same_person(verifier, make_token):
+    a = verifier.verify(make_token("sub-a", "supervisor", oid="oid-1"))
+    b = verifier.verify(make_token("sub-b", "supervisor", oid="oid-1"))
+    assert a.user_id == b.user_id == "oid-1"
 
 
 def test_multiple_roles(verifier, make_token):
