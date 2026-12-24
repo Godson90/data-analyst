@@ -350,3 +350,100 @@ def test_auth_checked_before_body_validation(client, case_ids, audit):
     r = client.post(f"/cases/{case_ids['a1']}/disposition", json={"state": "bogus"})
     assert r.status_code == 401
     assert [rec["action"] for rec in _records(audit)] == ["auth_failed"]
+
+
+# --- fix round 1: audit atomicity and malformed bodies -------------------------------------
+
+
+class _FailingAudit:
+    """Wraps the real AuditLog; raises on append for the given action."""
+
+    def __init__(self, inner, fail_action):
+        self.inner, self.fail_action, self.path = inner, fail_action, inner.path
+
+    def append(self, actor, action, target, detail):
+        if action == self.fail_action:
+            raise OSError("disk full")
+        return self.inner.append(actor, action, target, detail)
+
+
+def test_audit_failure_leaves_state_unchanged(store, audit, verifier, auth, case_ids,
+                                              monkeypatch):
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    c = TestClient(create_app(store, _FailingAudit(audit, "disposition"), verifier),
+                   raise_server_exceptions=False)
+    r = c.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+               json={"state": "confirmed", "reason": "ok"})
+    assert r.status_code == 500
+    assert store.get(case_ids["a1"]).state is CaseState.open
+    assert store.get(case_ids["a1"]).confirmed_by is None and store.get(case_ids["a1"]).history == []
+
+    store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "ok")
+    c = TestClient(create_app(store, _FailingAudit(audit, "referral"), verifier),
+                   raise_server_exceptions=False)
+    r = c.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    assert r.status_code == 500
+    case = store.get(case_ids["a1"])
+    assert case.state is CaseState.confirmed and case.referred_by is None
+    assert len(case.history) == 1
+
+
+def test_store_audit_callback_runs_before_apply_and_can_veto(store, case_ids):
+    seen = []
+
+    def cb(case):
+        seen.append(case.state)
+        raise RuntimeError("veto")
+
+    with pytest.raises(RuntimeError):
+        store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "ok", audit=cb)
+    assert seen == [CaseState.open]
+    assert store.get(case_ids["a1"]).state is CaseState.open
+
+
+def test_successful_changes_audited_in_apply_order(client, auth, case_ids, audit, store):
+    a1 = auth("auditor-1", "auditor")
+    client.post(f"/cases/{case_ids['both']}/disposition", headers=a1,
+                json={"state": "needs_follow_up", "reason": "need docs"})
+    client.post(f"/cases/{case_ids['a1']}/disposition", headers=a1,
+                json={"state": "confirmed", "reason": "ok"})
+    client.post(f"/cases/{case_ids['both']}/disposition", headers=a1,
+                json={"state": "confirmed", "reason": "docs ok"})
+    client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    recs = [r for r in _records(audit) if r["detail"]["outcome"] == 200]
+    assert [r["seq"] for r in recs] == sorted(r["seq"] for r in recs)
+    assert [(r["target"], r["detail"].get("to_state")) for r in recs] == [
+        (case_ids["both"], "needs_follow_up"), (case_ids["a1"], "confirmed"),
+        (case_ids["both"], "confirmed"), (case_ids["a1"], None),
+    ]
+    assert recs[1]["detail"]["from_state"] == "open"
+    assert recs[2]["detail"]["from_state"] == "needs_follow_up"
+
+
+def test_malformed_json_without_token_is_401_and_audited(client, case_ids, audit):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", content=b"{not json",
+                    headers={"Content-Type": "application/json"})
+    assert r.status_code == 401
+    assert r.headers.get("www-authenticate") == "Bearer"
+    recs = _records(audit)
+    assert [(x["actor"], x["action"], x["detail"]) for x in recs] == [
+        ("anonymous", "auth_failed", {"outcome": 401})]
+
+
+def test_malformed_json_with_bad_token_is_401(client, case_ids, audit, make_token):
+    tok = make_token("auditor-1", "auditor", aud="wrong")
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", content=b"{not json",
+                    headers={"Content-Type": "application/json",
+                             "Authorization": f"Bearer {tok}"})
+    assert r.status_code == 401
+    assert [x["action"] for x in _records(audit)] == ["auth_failed"]
+
+
+def test_malformed_json_with_valid_token_is_422_and_audited(client, auth, case_ids, audit):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", content=b"{not json",
+                    headers={"Content-Type": "application/json",
+                             **auth("auditor-1", "auditor")})
+    assert r.status_code == 422
+    recs = _records(audit)
+    assert [(x["actor"], x["action"], x["target"], x["detail"]["outcome"]) for x in recs] == [
+        ("auditor-1", "disposition", case_ids["a1"], 422)]

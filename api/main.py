@@ -16,6 +16,7 @@ logged as ``anonymous`` / ``auth_failed``. Tokens and headers are never logged.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Annotated
@@ -35,7 +36,12 @@ READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
 DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
 NOT_FOUND = {"detail": "Case not found"}
+LOG = logging.getLogger(__name__)
 SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+class AuditWriteError(RuntimeError):
+    """The audit record for a state change could not be written; the change was vetoed."""
 
 
 class DispositionBody(BaseModel):
@@ -78,7 +84,11 @@ def _can_disposition(p: Principal, case: Case) -> bool:
 
 
 def _principal(request: Request) -> Principal:
-    """Authenticate the bearer token; on failure audit ``auth_failed`` and answer 401."""
+    """Authenticate the bearer token; on failure audit ``auth_failed`` and answer 401.
+
+    Also called from the validation-error handler, because FastAPI parses a malformed
+    JSON body before dependencies run: an unauthenticated caller must still get 401.
+    """
     verifier: TokenVerifier = request.app.state.verifier
     audit: AuditLog = request.app.state.audit
     header = request.headers.get("authorization", "")
@@ -133,14 +143,38 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
     def forbidden(p: Principal, action: str, target: str):
         return respond(p, action, target, 403, {"detail": "Forbidden"})
 
+    def internal_error():
+        # The audit write (or the store) failed: no state was changed. Nothing is audited
+        # here because the audit log is what failed.
+        LOG.exception("case change aborted; no state was changed")
+        return JSONResponse(status_code=500,
+                            content={"detail": "Internal error; no change was made"})
+
+    def audit_change(p: Principal, action: str, target: str, **extra):
+        """Store hook: writes the 200 record under the store lock, before the change applies."""
+        def hook(case: Case) -> None:
+            try:
+                audit.append(p.user_id, action, target,
+                             {"outcome": 200, "from_state": case.state.value, **extra})
+            except Exception as exc:  # any audit failure must veto the change
+                raise AuditWriteError("audit write failed") from exc
+        return hook
+
     @app.exception_handler(RequestValidationError)
     async def audited_validation_error(request: Request, exc: RequestValidationError):
-        # Body/params failed schema validation after authentication: still audit it.
+        # FastAPI may reject a body (e.g. malformed JSON) before the auth dependency ran,
+        # so authenticate here: no valid token -> 401 + auth_failed, regardless of body.
         p = getattr(request.state, "principal", None)
+        if p is None:
+            try:
+                p = _principal(request)
+            except HTTPException as e:
+                return JSONResponse(status_code=e.status_code, content={"detail": e.detail},
+                                    headers=e.headers)
         endpoint = request.scope.get("endpoint")
-        if p is not None and endpoint is not None:
-            target = request.path_params.get("case_id", "cases")
-            audit.append(p.user_id, endpoint.__name__, target, {"outcome": 422})
+        action = endpoint.__name__ if endpoint is not None else "invalid_request"
+        target = request.path_params.get("case_id", "cases")
+        audit.append(p.user_id, action, target, {"outcome": 422})
         return await request_validation_exception_handler(request, exc)
 
     @app.get("/cases")
@@ -174,11 +208,16 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
                            {"detail": "A reason is required to mark a case not_an_exception"},
                            **moves)
         try:
-            updated = store.disposition(case_id, body.state, p.user_id, body.reason)
+            updated = store.disposition(
+                case_id, body.state, p.user_id, body.reason,
+                audit=audit_change(p, "disposition", case_id, to_state=body.state.value),
+            )
         except InvalidTransition:
             return respond(p, "disposition", case_id, 409,
                            {"detail": "Transition not allowed from the current state"}, **moves)
-        return respond(p, "disposition", case_id, 200, case_json(updated, detail=True), **moves)
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
 
     @app.post("/cases/{case_id}/referral")
     def referral(case_id: str, p: Caller):
@@ -187,12 +226,16 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
         if store.get(case_id) is None:
             return respond(p, "referral", case_id, 404, NOT_FOUND)
         try:
-            updated = store.approve_referral(case_id, p.user_id)
+            updated = store.approve_referral(
+                case_id, p.user_id, audit=audit_change(p, "referral", case_id)
+            )
         except InvalidTransition:
             return respond(p, "referral", case_id, 409, {
                 "detail": "Referral needs a confirmed case and an approver other than "
                           "the person who confirmed it"})
-        return respond(p, "referral", case_id, 200, case_json(updated, detail=True))
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
 
     return app
 

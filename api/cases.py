@@ -11,13 +11,19 @@ Everything else raises :class:`InvalidTransition`. Who may call what (roles,
 assignment) is enforced by the API layer; this module enforces the state machine
 and the two-person rule. All reads return copies and all mutations happen under
 one lock, so the store is safe to share between request threads.
+
+Mutations take an optional ``audit`` callback. It is called under the lock after the
+transition is validated and before anything changes, with a copy of the case as it
+is now. If it raises, the case is left untouched and the exception propagates, so a
+state change never happens without its audit record, and records of successful
+changes are written in the order the changes are applied.
 """
 
 from __future__ import annotations
 
 import copy
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -39,6 +45,9 @@ DISPOSITION_TRANSITIONS: dict[CaseState, frozenset[CaseState]] = {
     ),
     CaseState.needs_follow_up: frozenset({CaseState.confirmed, CaseState.not_an_exception}),
 }
+
+
+AuditHook = Callable[["Case"], None]
 
 
 class InvalidTransition(Exception):
@@ -102,19 +111,30 @@ class CaseStore:
         )
         case.state = new
 
-    def disposition(self, case_id: str, state: CaseState, actor: str, reason: str) -> Case:
+    def disposition(
+        self,
+        case_id: str,
+        state: CaseState,
+        actor: str,
+        reason: str,
+        audit: AuditHook | None = None,
+    ) -> Case:
         with self._lock:
             case = self._cases.get(case_id)
             if case is None:
                 raise CaseNotFound(case_id)
             if state not in DISPOSITION_TRANSITIONS.get(case.state, frozenset()):
                 raise InvalidTransition(f"cannot move case from {case.state} to {state}")
+            if audit is not None:
+                audit(copy.deepcopy(case))
             self._record(case, actor, state, reason)
             if state is CaseState.confirmed:
                 case.confirmed_by = actor
             return copy.deepcopy(case)
 
-    def approve_referral(self, case_id: str, approver: str) -> Case:
+    def approve_referral(
+        self, case_id: str, approver: str, audit: AuditHook | None = None
+    ) -> Case:
         with self._lock:
             case = self._cases.get(case_id)
             if case is None:
@@ -125,6 +145,8 @@ class CaseStore:
                 raise InvalidTransition(
                     "referral must be approved by someone other than the confirming auditor"
                 )
+            if audit is not None:
+                audit(copy.deepcopy(case))
             self._record(case, approver, CaseState.referral_approved, "")
             case.referred_by = approver
             return copy.deepcopy(case)
