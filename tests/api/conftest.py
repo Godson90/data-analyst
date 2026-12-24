@@ -44,6 +44,8 @@ def make_token(rsa_keys):
         now = int(time.time())
         claims = {
             "sub": user,
+            "oid": user,
+            "scp": "access_as_user",
             "iss": ISSUER,
             "aud": AUDIENCE,
             "iat": now,

@@ -447,3 +447,49 @@ def test_malformed_json_with_valid_token_is_422_and_audited(client, auth, case_i
     recs = _records(audit)
     assert [(x["actor"], x["action"], x["target"], x["detail"]["outcome"]) for x in recs] == [
         ("auditor-1", "disposition", case_ids["a1"], 422)]
+
+
+# --- final review fixes ---------------------------------------------------------------------
+
+
+def test_disposition_reason_in_audit_detail(client, auth, case_ids, audit):
+    reason = "Verified against contract 77; not an exception."
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "not_an_exception", "reason": reason})
+    assert r.status_code == 200
+    rec = _records(audit)[-1]
+    assert rec["action"] == "disposition" and rec["detail"]["outcome"] == 200
+    assert rec["detail"]["reason"] == reason
+
+
+def test_disposition_reason_in_audit_on_409_and_422(client, auth, case_ids, audit):
+    h = auth("auditor-1", "auditor")
+    url = f"/cases/{case_ids['a1']}/disposition"
+    client.post(url, headers=h, json={"state": "not_an_exception", "reason": "  "})
+    assert _records(audit)[-1]["detail"]["outcome"] == 422
+    assert _records(audit)[-1]["detail"]["reason"] == "  "
+    client.post(url, headers=h, json={"state": "confirmed", "reason": "ok"})
+    client.post(url, headers=h, json={"state": "not_an_exception", "reason": "changed mind"})
+    rec = _records(audit)[-1]
+    assert rec["detail"]["outcome"] == 409 and rec["detail"]["reason"] == "changed mind"
+
+
+def test_unauthenticated_junk_id_target_is_hashed_and_bounded(client, audit):
+    junk = "A" * 5000
+    assert client.get(f"/cases/{junk}").status_code == 401
+    rec = _records(audit)[-1]
+    assert rec["action"] == "auth_failed"
+    assert rec["target"].startswith("invalid-id:") and len(rec["target"]) == len("invalid-id:") + 16
+    assert junk not in audit.path.read_text()
+
+
+def test_authenticated_invalid_id_same_404_hashed_target(client, auth, audit):
+    r = client.get("/cases/not-a-case-id", headers=auth("sup-1", "supervisor"))
+    assert r.status_code == 404 and r.json() == {"detail": "Case not found"}
+    assert _records(audit)[-1]["target"].startswith("invalid-id:")
+
+
+def test_valid_format_id_target_is_raw(client, auth, audit):
+    cid = "ab" * 32
+    assert client.get(f"/cases/{cid}", headers=auth("sup-1", "supervisor")).status_code == 404
+    assert _records(audit)[-1]["target"] == cid

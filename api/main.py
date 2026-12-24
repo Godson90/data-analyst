@@ -15,9 +15,11 @@ logged as ``anonymous`` / ``auth_failed``. Tokens and headers are never logged.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Annotated
 
@@ -37,7 +39,18 @@ READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
 DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
 NOT_FOUND = {"detail": "Case not found"}
 LOG = logging.getLogger(__name__)
+CASE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+def audit_target(case_id: str) -> str:
+    """Audit target for a path id: the id itself only if it has the case-id format.
+
+    Anything else (attacker-controlled, possibly unbounded) is recorded as a short hash.
+    """
+    if case_id == "cases" or CASE_ID_RE.fullmatch(case_id):  # "cases" = the list target
+        return case_id
+    return "invalid-id:" + hashlib.sha256(case_id.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 class AuditWriteError(RuntimeError):
@@ -98,7 +111,7 @@ def _principal(request: Request) -> Principal:
             raise AuthError("missing token")
         p = verifier.verify(token.strip())
     except AuthError:
-        target = request.path_params.get("case_id", "cases")
+        target = audit_target(request.path_params.get("case_id", "cases"))
         audit.append("anonymous", "auth_failed", target, {"outcome": 401})
         raise HTTPException(
             status_code=401,
@@ -137,7 +150,7 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
         return response
 
     def respond(p: Principal, action: str, target: str, status: int, body, **extra):
-        audit.append(p.user_id, action, target, {"outcome": status, **extra})
+        audit.append(p.user_id, action, audit_target(target), {"outcome": status, **extra})
         return JSONResponse(status_code=status, content=body)
 
     def forbidden(p: Principal, action: str, target: str):
@@ -154,7 +167,7 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
         """Store hook: writes the 200 record under the store lock, before the change applies."""
         def hook(case: Case) -> None:
             try:
-                audit.append(p.user_id, action, target,
+                audit.append(p.user_id, action, audit_target(target),
                              {"outcome": 200, "from_state": case.state.value, **extra})
             except Exception as exc:  # any audit failure must veto the change
                 raise AuditWriteError("audit write failed") from exc
@@ -173,7 +186,7 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
                                     headers=e.headers)
         endpoint = request.scope.get("endpoint")
         action = endpoint.__name__ if endpoint is not None else "invalid_request"
-        target = request.path_params.get("case_id", "cases")
+        target = audit_target(request.path_params.get("case_id", "cases"))
         audit.append(p.user_id, action, target, {"outcome": 422})
         return await request_validation_exception_handler(request, exc)
 
@@ -202,7 +215,8 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
             return respond(p, "disposition", case_id, 404, NOT_FOUND)
         if not _can_disposition(p, case):
             return forbidden(p, "disposition", case_id)
-        moves = {"from_state": case.state.value, "to_state": body.state.value}
+        moves = {"from_state": case.state.value, "to_state": body.state.value,
+                 "reason": body.reason}
         if body.state is CaseState.not_an_exception and not body.reason.strip():
             return respond(p, "disposition", case_id, 422,
                            {"detail": "A reason is required to mark a case not_an_exception"},
@@ -210,7 +224,8 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
         try:
             updated = store.disposition(
                 case_id, body.state, p.user_id, body.reason,
-                audit=audit_change(p, "disposition", case_id, to_state=body.state.value),
+                audit=audit_change(p, "disposition", case_id, to_state=body.state.value,
+                                   reason=body.reason),
             )
         except InvalidTransition:
             return respond(p, "disposition", case_id, 409,
