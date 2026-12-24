@@ -57,7 +57,7 @@ def exclusion_match(data: dict[str, pd.DataFrame]) -> list[Finding]:
                 evidence_ids=(f"vendor:{vid}", f"exclusion:{x['source']}:{i}",
                               *(p for p, _, _ in counted)),
                 amount_at_risk=money(total),
-                reason=(f"Vendor matches exclusion list {x['source']} ({how}); "
+                reason=(f"Vendor matches an exclusion list entry ({how}); "
                         f"qualifying payments total {money(total)}; "
                         f"requires verification"),
                 score=score,

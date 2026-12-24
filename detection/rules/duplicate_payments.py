@@ -13,14 +13,21 @@ RULE_ID = "DUP_PAY"
 RULE_VERSION = "1.0.0"
 RULE_FUNC = "duplicate_payments"
 
+NEAR_WINDOW_DAYS = 14
+
 
 def _edit_distance_le1(a: str, b: str) -> bool:
+    """One edit apart, except a digit-for-digit substitution (sequential invoice numbers).
+
+    Letter/digit confusions (O/0, I/1, ...), insertions and deletions still match.
+    """
     if a == b:
         return True
     if abs(len(a) - len(b)) > 1:
         return False
     if len(a) == len(b):
-        return sum(x != y for x, y in zip(a, b, strict=True)) <= 1
+        diff = [(x, y) for x, y in zip(a, b, strict=True) if x != y]
+        return len(diff) == 1 and not (diff[0][0].isdigit() and diff[0][1].isdigit())
     short, long_ = sorted((a, b), key=len)
     return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
 
@@ -40,13 +47,12 @@ def _clusters(sub: pd.DataFrame, window_days: int) -> list[pd.DataFrame]:
 def _finding(vendor: str, grp: pd.DataFrame, score: float, near: bool) -> Finding:
     amounts = list(grp["amount"])
     risk = money(sum(amounts, Decimal(0)) - max(amounts))
-    invs = ", ".join(sorted({str(x) for x in grp["invoice_no"]}))
-    what = "similar invoice numbers" if near else "invoice"
+    what = "similar invoice numbers" if near else "the same invoice number"
     return Finding(
         rule_id=RULE_ID, rule_version=RULE_VERSION, domain="ap", entity_key=vendor,
         evidence_ids=tuple(grp["payment_id"]), amount_at_risk=risk,
         reason=(f"Potential duplicate payment: {len(grp)} payments to vendor {vendor} share "
-                f"{what} {invs} and amount {amounts[0]}; requires verification"),
+                f"{what} and amount {amounts[0]}; requires verification"),
         score=score,
     )
 
@@ -68,7 +74,8 @@ def duplicate_payments(data: dict[str, pd.DataFrame], window_days: int = 90) -> 
             if cands:
                 drop.add(cands.pop(0))
                 drop.add(r.payment_id)
-    pos = df[(df["amount"] > 0) & ~df["payment_id"].isin(drop)]
+    # Rows without a pay date cannot be placed in a window: skip them rather than mis-cluster.
+    pos = df[(df["amount"] > 0) & ~df["payment_id"].isin(drop) & df["pay_date"].notna()]
 
     findings: list[Finding] = []
     used: set[str] = set()
@@ -78,7 +85,8 @@ def duplicate_payments(data: dict[str, pd.DataFrame], window_days: int = 90) -> 
                 findings.append(_finding(vendor, grp, 0.95, near=False))
                 used.update(grp["payment_id"])
 
-    # Second pass: same vendor and amount, invoice numbers one edit apart.
+    # Second pass: same vendor and amount, invoice numbers one edit apart, paid within
+    # NEAR_WINDOW_DAYS of the anchor.
     # Anchor-based, non-transitive grouping is intentional (keeps every member near the anchor).
     rest = pos[~pos["payment_id"].isin(used)]
     for (vendor, _amt), sub in rest.groupby(["vendor_id", "amount"], sort=True):
@@ -93,7 +101,7 @@ def duplicate_payments(data: dict[str, pd.DataFrame], window_days: int = 90) -> 
             for b in rows[i + 1:]:
                 if (b.payment_id not in seen and b.inv != a.inv
                         and _edit_distance_le1(a.inv, b.inv)
-                        and abs((b.pay_date - a.pay_date).days) <= window_days):
+                        and abs((b.pay_date - a.pay_date).days) <= NEAR_WINDOW_DAYS):
                     members.append(b)
             if len(members) > 1:
                 seen.update(m.payment_id for m in members)
