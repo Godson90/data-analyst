@@ -325,12 +325,10 @@ def test_stale_good_forced_scan_cannot_erase_bad_result(log, clean_db):
     assert log.verify() == (True, None)
     started = log._generation
     head = log.head()
-    stale_good = log._scan()  # the forced scan read the rows before the edit
+    stale_good = log._scan()  # a forced scan read rows 1..3 before the edit
     assert stale_good[0]
-    log.append("a", "x", "t", {})
-    _tamper(clean_db, 4)
-    log.append("a", "x", "t", {})
-    assert log.verify() == (False, 4)  # a request's incremental scan caches the bad result
+    _tamper(clean_db, 2)  # inside the stale scan's coverage
+    assert log.verify(force=True) == (False, 2)  # a newer scan caches the bad result
     log._swap_forced(head, stale_good, started)
-    assert log.verify() == (False, 4)
-    assert log._cache[1][0] is False
+    assert log._cache[1][0] is False and log._cache[1][1] == 2  # not erased by the swap
+    assert log.verify() == (False, 2)
