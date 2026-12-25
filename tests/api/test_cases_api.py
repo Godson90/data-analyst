@@ -1,4 +1,5 @@
 import json
+import threading
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -6,7 +7,15 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from api.cases import Case, CaseState, CaseStore, InvalidTransition
+from api.audit import AuditLog
+from api.cases import (
+    Case,
+    CaseState,
+    CaseStore,
+    InvalidTransition,
+    finding_from_json,
+    finding_to_json,
+)
 from api.main import create_app, dev_app
 
 # --- CaseStore unit tests ---------------------------------------------------------------
@@ -20,9 +29,86 @@ def test_store_builds_cases_from_findings(store, findings, case_ids):
     assert case.assignees == {"auditor-1"}
 
 
-def test_store_rejects_assignment_for_unknown_case(findings):
+def test_store_rejects_assignment_for_unknown_case(clean_db, findings):
     with pytest.raises(ValueError):
-        CaseStore.from_findings(findings, {"no-such-case": {"auditor-1"}})
+        CaseStore.from_findings(clean_db, findings, {"no-such-case": {"auditor-1"}})
+
+
+def test_finding_json_round_trip_preserves_id(findings):
+    for f in findings:
+        back = finding_from_json(finding_to_json(f))
+        assert back == f and back.finding_id == f.finding_id
+
+
+def test_seed_skips_existing_cases(clean_db, findings, case_ids):
+    store = CaseStore(clean_db)
+    assignments = {case_ids["a1"]: {"auditor-1"}}
+    assert store.seed(findings, assignments) == 3
+    store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "ok")
+    assert store.seed(findings, assignments) == 0
+    case = store.get(case_ids["a1"])
+    assert case.state is CaseState.confirmed and len(case.history) == 1
+    assert case.assignees == {"auditor-1"}
+
+
+def test_concurrent_dispositions_one_wins(store, audit, case_ids):
+    barrier = threading.Barrier(2)
+    outcomes: list = []
+
+    def hook(c):
+        audit.append("auditor-1", "disposition", c.case_id, {"outcome": 200})
+
+    def run(state, reason):
+        barrier.wait()
+        try:
+            store.disposition(case_ids["a1"], state, "auditor-1", reason, audit=hook)
+            outcomes.append("ok")
+        except InvalidTransition:
+            outcomes.append("invalid")
+
+    threads = [
+        threading.Thread(target=run, args=(CaseState.confirmed, "ok")),
+        threading.Thread(target=run, args=(CaseState.not_an_exception, "dup")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(outcomes) == ["invalid", "ok"]
+    assert len(audit.read(kind="all")) == 1
+    assert len(store.get(case_ids["a1"]).history) == 1
+
+
+def test_audit_failure_rolls_back_change(store, audit, verifier, auth, case_ids, monkeypatch):
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    real = AuditLog.append
+
+    def flaky(self, actor, action, target, detail):
+        if action == "disposition":
+            raise OSError("disk full")
+        return real(self, actor, action, target, detail)
+
+    monkeypatch.setattr(AuditLog, "append", flaky)
+    c = TestClient(create_app(store, audit, verifier), raise_server_exceptions=False)
+    r = c.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+               json={"state": "confirmed", "reason": "ok"})
+    assert r.status_code == 500
+    assert r.json() == {"detail": "Internal error; no change was made"}
+    case = store.get(case_ids["a1"])
+    assert case.state is CaseState.open and case.history == []
+    assert [x for x in audit.read(kind="all") if x["action"] == "disposition"] == []
+
+
+def test_nul_in_body_is_422(client, auth, case_ids):
+    h = auth("auditor-1", "auditor")
+    r = client.post(f"/cases/{case_ids['a1']}/notes", json={"text": "a\u0000b"}, headers=h)
+    assert r.status_code == 422
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=h,
+                    json={"state": "confirmed", "reason": "x\u0000"})
+    assert r.status_code == 422
+    r = client.post(f"/cases/{case_ids['a1']}/assignment", headers=auth("sup-1", "supervisor"),
+                    json={"assignee": "u\u0000"})
+    assert r.status_code == 422
 
 
 def test_store_get_returns_copy(store, case_ids):
@@ -327,7 +413,7 @@ def synth_dir(tmp_path_factory):
 
 
 @pytest.fixture
-def dev_env(monkeypatch, tmp_path, synth_dir):
+def dev_env(monkeypatch, tmp_path, synth_dir, clean_db):
     """cwd = tmp_path with out/synth copied in, a detection run and dev tokens written."""
     import shutil
 

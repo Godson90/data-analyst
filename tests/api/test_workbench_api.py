@@ -254,7 +254,7 @@ def _vendor_case_app(audit, verifier, evidence):
                 amount_at_risk=Decimal("10.00"), reason="r", score=0.9)
     from api.cases import CaseStore
 
-    store = CaseStore.from_findings([f], {f.finding_id: {"auditor-1"}})
+    store = CaseStore.from_findings(audit._pool, [f], {f.finding_id: {"auditor-1"}})
     return TestClient(create_app(store, audit, verifier, evidence=evidence)), f.finding_id
 
 

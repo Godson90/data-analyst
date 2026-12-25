@@ -77,6 +77,22 @@ def _check_no_secrets(value: Any) -> None:
             _check_no_secrets(inner)
 
 
+def _check_storable(value: Any) -> None:
+    """Refuse values jsonb would reject (NUL) or normalise (floats), which breaks the chain."""
+    if isinstance(value, float):
+        raise ValueError("audit detail must not contain floats; use strings or integers")  # noqa: TRY004
+    if isinstance(value, str):
+        if "\x00" in value:
+            raise ValueError("audit detail must not contain NUL characters")
+    elif isinstance(value, dict):
+        for key, inner in value.items():
+            _check_storable(str(key))
+            _check_storable(inner)
+    elif isinstance(value, (list, tuple)):
+        for inner in value:
+            _check_storable(inner)
+
+
 CHANGE_ACTIONS = frozenset(
     {
         "disposition",
@@ -121,6 +137,10 @@ class AuditLog:
 
     def append(self, actor: str, action: str, target: str, detail: dict) -> dict:
         _check_no_secrets(detail)
+        _check_storable(detail)
+        _check_storable(actor)
+        _check_storable(action)
+        _check_storable(target)
         # Normalise detail to its stored (JSON round-tripped) form.
         stored_detail = json.loads(canonical_json(detail))
         kind = audit_kind(actor, action, stored_detail)

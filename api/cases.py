@@ -9,25 +9,29 @@ transitions::
 
 Everything else raises :class:`InvalidTransition`. Who may call what (roles,
 assignment) is enforced by the API layer; this module enforces the state machine
-and the two-person rule. All reads return copies and all mutations happen under
-one lock, so the store is safe to share between request threads.
+and the two-person rule. Cases live in Postgres. Every mutation is one transaction
+that locks the case row (``SELECT ... FOR UPDATE``), so concurrent changes to a case
+(from any number of workers) are serialised and the loser re-validates against the
+winner's state. All reads return fresh copies.
 
-Mutations take an optional ``audit`` callback. It is called under the lock after the
-transition is validated and before anything changes, with a copy of the case as it
-is now. If it raises, the case is left untouched and the exception propagates, so a
-state change never happens without its audit record, and records of successful
-changes are written in the order the changes are applied.
+Mutations take an optional ``audit`` callback. It is called inside the transaction,
+with the connection bound (``db.tx.bound``) so ``AuditLog.append`` joins it, after
+the transition is validated and before the change is applied, with a copy of the case
+as it is now. If it raises, everything rolls back and the exception propagates, so a
+state change and its audit record commit together or not at all.
 """
 
 from __future__ import annotations
 
-import copy
-import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 
+from psycopg.types.json import Jsonb
+
+from db.tx import bound
 from detection.models import Finding
 
 
@@ -70,47 +74,174 @@ class Case:
     notes: list[dict] = field(default_factory=list)
 
 
+def finding_to_json(f: Finding) -> dict:
+    return {
+        "rule_id": f.rule_id,
+        "rule_version": f.rule_version,
+        "domain": f.domain,
+        "entity_key": f.entity_key,
+        "evidence_ids": list(f.evidence_ids),
+        "amount_at_risk": str(f.amount_at_risk),
+        "reason": f.reason,
+        "score": f.score,
+    }
+
+
+def finding_from_json(d: dict) -> Finding:
+    return Finding(
+        rule_id=d["rule_id"],
+        rule_version=d["rule_version"],
+        domain=d["domain"],
+        entity_key=d["entity_key"],
+        evidence_ids=tuple(d["evidence_ids"]),
+        amount_at_risk=Decimal(d["amount_at_risk"]),
+        reason=d["reason"],
+        score=d["score"],
+    )
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _note_json(row: dict) -> dict:
+    return {
+        "author": row["author"],
+        "created_at": row["created_at"].astimezone(UTC).isoformat(),
+        "text": row["text"],
+    }
+
+
+def _case_from_rows(row: dict, assignees, history, notes) -> Case:
+    return Case(
+        case_id=row["case_id"],
+        finding=finding_from_json(row["finding"]),
+        assignees=set(assignees),
+        state=CaseState(row["state"]),
+        confirmed_by=row["confirmed_by"],
+        referred_by=row["referred_by"],
+        history=list(history),
+        notes=list(notes),
+    )
+
+
 class CaseStore:
-    def __init__(self, cases: dict[str, Case]) -> None:
-        self._cases = cases
-        self._lock = threading.Lock()
+    def __init__(self, pool) -> None:
+        self._pool = pool
+
+    def seed(self, findings: Iterable[Finding], assignments: dict[str, set[str]]) -> int:
+        """Insert cases whose id is absent; return how many were inserted."""
+        by_id: dict[str, Finding] = {}
+        for f in findings:
+            if f.finding_id in by_id:
+                raise ValueError(f"duplicate finding id {f.finding_id}")
+            by_id[f.finding_id] = f
+        unknown = set(assignments) - set(by_id)
+        if unknown:
+            raise ValueError(f"assignments reference unknown case ids: {sorted(unknown)}")
+        inserted = 0
+        with self._pool.connection() as conn:
+            for case_id, f in by_id.items():
+                row = conn.execute(
+                    "INSERT INTO cases (case_id, finding, state) VALUES (%s, %s, %s)"
+                    " ON CONFLICT (case_id) DO NOTHING RETURNING case_id",
+                    (case_id, Jsonb(finding_to_json(f)), CaseState.open.value),
+                ).fetchone()
+                if row is None:
+                    continue
+                inserted += 1
+                for user in sorted(assignments.get(case_id, ())):
+                    conn.execute(
+                        "INSERT INTO case_assignees (case_id, user_id) VALUES (%s, %s)",
+                        (case_id, user),
+                    )
+        return inserted
 
     @classmethod
     def from_findings(
-        cls, findings: Iterable[Finding], assignments: dict[str, set[str]]
+        cls, pool, findings: Iterable[Finding], assignments: dict[str, set[str]]
     ) -> CaseStore:
-        cases: dict[str, Case] = {}
-        for f in findings:
-            if f.finding_id in cases:
-                raise ValueError(f"duplicate finding id {f.finding_id}")
-            cases[f.finding_id] = Case(case_id=f.finding_id, finding=f, assignees=set())
-        unknown = set(assignments) - set(cases)
-        if unknown:
-            raise ValueError(f"assignments reference unknown case ids: {sorted(unknown)}")
-        for case_id, users in assignments.items():
-            cases[case_id].assignees = set(users)
-        return cls(cases)
+        store = cls(pool)
+        store.seed(findings, assignments)
+        return store
+
+    @staticmethod
+    def _load(conn, case_id: str | None = None, *, lock: bool = False) -> list[Case]:
+        """Load one case (or all) with assignees, history and notes in four queries."""
+        where, params = ("WHERE case_id = %s", (case_id,)) if case_id is not None else ("", ())
+        suffix = " FOR UPDATE" if lock else ""
+        rows = conn.execute(
+            f"SELECT case_id, finding, state, confirmed_by, referred_by FROM cases {where}"
+            f" ORDER BY case_id{suffix}",
+            params,
+        ).fetchall()
+        if not rows:
+            return []
+        scope = "WHERE case_id = %s" if case_id is not None else ""
+        assignees: dict[str, list[str]] = {}
+        for r in conn.execute(
+            f"SELECT case_id, user_id FROM case_assignees {scope} ORDER BY case_id, user_id", params
+        ):
+            assignees.setdefault(r["case_id"], []).append(r["user_id"])
+        history: dict[str, list[dict]] = {}
+        for r in conn.execute(
+            f"SELECT case_id, entry FROM case_history {scope} ORDER BY id", params
+        ):
+            history.setdefault(r["case_id"], []).append(r["entry"])
+        notes: dict[str, list[dict]] = {}
+        for r in conn.execute(
+            f"SELECT case_id, author, created_at, text FROM case_notes {scope} ORDER BY id", params
+        ):
+            notes.setdefault(r["case_id"], []).append(_note_json(r))
+        return [
+            _case_from_rows(
+                r, assignees.get(r["case_id"], ()), history.get(r["case_id"], ()),
+                notes.get(r["case_id"], ()),
+            )
+            for r in rows
+        ]
 
     def get(self, case_id: str) -> Case | None:
-        with self._lock:
-            case = self._cases.get(case_id)
-            return copy.deepcopy(case) if case is not None else None
+        with self._pool.connection() as conn:
+            found = self._load(conn, case_id)
+        return found[0] if found else None
 
     def list(self) -> list[Case]:
-        with self._lock:
-            return [copy.deepcopy(c) for c in self._cases.values()]
+        with self._pool.connection() as conn:
+            return self._load(conn)
 
-    def _record(self, case: Case, actor: str, new: CaseState, reason: str) -> None:
-        case.history.append(
-            {
-                "ts": datetime.now(UTC).isoformat(),
-                "actor": actor,
-                "from_state": case.state.value,
-                "to_state": new.value,
-                "reason": reason,
-            }
+    def _mutate(self, case_id: str, audit: AuditHook | None, validate, apply) -> Case:
+        """One transaction: lock, validate, audit (joined), apply, reload, commit."""
+        with self._pool.connection() as conn:
+            found = self._load(conn, case_id, lock=True)
+            if not found:
+                raise CaseNotFound(case_id)
+            case = found[0]
+            validate(case)
+            if audit is not None:
+                with bound(conn):
+                    audit(case)
+            apply(conn, case)
+            return self._load(conn, case_id)[0]
+
+    @staticmethod
+    def _record(conn, case: Case, actor: str, new: CaseState, reason: str, **cols) -> None:
+        entry = {
+            "ts": _now().isoformat(),
+            "actor": actor,
+            "from_state": case.state.value,
+            "to_state": new.value,
+            "reason": reason,
+        }
+        conn.execute(
+            "INSERT INTO case_history (case_id, entry) VALUES (%s, %s)",
+            (case.case_id, Jsonb(entry)),
         )
-        case.state = new
+        conn.execute(
+            "UPDATE cases SET state = %s, confirmed_by = COALESCE(%s, confirmed_by),"
+            " referred_by = COALESCE(%s, referred_by) WHERE case_id = %s",
+            (new.value, cols.get("confirmed_by"), cols.get("referred_by"), case.case_id),
+        )
 
     def disposition(
         self,
@@ -120,69 +251,67 @@ class CaseStore:
         reason: str,
         audit: AuditHook | None = None,
     ) -> Case:
-        with self._lock:
-            case = self._cases.get(case_id)
-            if case is None:
-                raise CaseNotFound(case_id)
+        def validate(case: Case) -> None:
             if state not in DISPOSITION_TRANSITIONS.get(case.state, frozenset()):
                 raise InvalidTransition(f"cannot move case from {case.state} to {state}")
-            if audit is not None:
-                audit(copy.deepcopy(case))
-            self._record(case, actor, state, reason)
-            if state is CaseState.confirmed:
-                case.confirmed_by = actor
-            return copy.deepcopy(case)
+
+        def apply(conn, case: Case) -> None:
+            self._record(
+                conn, case, actor, state, reason,
+                confirmed_by=actor if state is CaseState.confirmed else None,
+            )
+
+        return self._mutate(case_id, audit, validate, apply)
 
     def approve_referral(
         self, case_id: str, approver: str, audit: AuditHook | None = None
     ) -> Case:
-        with self._lock:
-            case = self._cases.get(case_id)
-            if case is None:
-                raise CaseNotFound(case_id)
+        def validate(case: Case) -> None:
             if case.state is not CaseState.confirmed:
                 raise InvalidTransition("only confirmed cases can be referred")
             if case.confirmed_by is None or approver == case.confirmed_by:
                 raise InvalidTransition(
                     "referral must be approved by someone other than the confirming auditor"
                 )
-            if audit is not None:
-                audit(copy.deepcopy(case))
-            self._record(case, approver, CaseState.referral_approved, "")
-            case.referred_by = approver
-            return copy.deepcopy(case)
+
+        def apply(conn, case: Case) -> None:
+            self._record(
+                conn, case, approver, CaseState.referral_approved, "", referred_by=approver
+            )
+
+        return self._mutate(case_id, audit, validate, apply)
 
     def add_note(
         self, case_id: str, author: str, text: str, audit: AuditHook | None = None
     ) -> Case:
-        with self._lock:
-            case = self._cases.get(case_id)
-            if case is None:
-                raise CaseNotFound(case_id)
-            if audit is not None:
-                audit(copy.deepcopy(case))
-            case.notes.append(
-                {"author": author, "created_at": datetime.now(UTC).isoformat(), "text": text}
+        def apply(conn, case: Case) -> None:
+            conn.execute(
+                "INSERT INTO case_notes (case_id, author, created_at, text)"
+                " VALUES (%s, %s, %s, %s)",
+                (case_id, author, _now(), text),
             )
-            return copy.deepcopy(case)
+
+        return self._mutate(case_id, audit, lambda case: None, apply)
 
     def reassign(
         self, case_id: str, assignee: str, actor: str, audit: AuditHook | None = None
     ) -> Case:
-        with self._lock:
-            case = self._cases.get(case_id)
-            if case is None:
-                raise CaseNotFound(case_id)
-            if audit is not None:
-                audit(copy.deepcopy(case))
-            case.history.append(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "actor": actor,
-                    "event": "assignment",
-                    "from": sorted(case.assignees),
-                    "to": assignee,
-                }
+        def apply(conn, case: Case) -> None:
+            entry = {
+                "ts": _now().isoformat(),
+                "actor": actor,
+                "event": "assignment",
+                "from": sorted(case.assignees),
+                "to": assignee,
+            }
+            conn.execute(
+                "INSERT INTO case_history (case_id, entry) VALUES (%s, %s)",
+                (case_id, Jsonb(entry)),
             )
-            case.assignees = {assignee}
-            return copy.deepcopy(case)
+            conn.execute("DELETE FROM case_assignees WHERE case_id = %s", (case_id,))
+            conn.execute(
+                "INSERT INTO case_assignees (case_id, user_id) VALUES (%s, %s)",
+                (case_id, assignee),
+            )
+
+        return self._mutate(case_id, audit, lambda case: None, apply)

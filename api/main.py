@@ -28,7 +28,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
@@ -62,17 +62,30 @@ class AuditWriteError(RuntimeError):
     """The audit record for a state change could not be written; the change was vetoed."""
 
 
+def _reject_nul(value: str) -> str:
+    # Postgres jsonb/text cannot store NUL; refuse it at the edge (422).
+    if "\x00" in value:
+        raise ValueError("must not contain NUL characters")
+    return value
+
+
 class DispositionBody(BaseModel):
     state: CaseState
     reason: str = Field(max_length=2000)
+
+    _no_nul = field_validator("reason")(_reject_nul)
 
 
 class AssignBody(BaseModel):
     assignee: str = Field(max_length=200)
 
+    _no_nul = field_validator("assignee")(_reject_nul)
+
 
 class NoteBody(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
+
+    _no_nul = field_validator("text")(_reject_nul)
 
 
 def case_json(case: Case, *, detail: bool = False, evidence: EvidenceIndex | None = None) -> dict:
@@ -427,8 +440,9 @@ def dev_app() -> FastAPI:
         raise RuntimeError(f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
     users = UserDirectory.from_json(os.environ.get("DEV_USERS") or json.dumps(DEV_USERS))
     findings = read_findings(run_dir)
+    pool = make_pool(os.environ["DATABASE_URL"])
     store = CaseStore.from_findings(
-        findings, _assign_round_robin([f.finding_id for f in findings], users.auditors())
+        pool, findings, _assign_round_robin([f.finding_id for f in findings], users.auditors())
     )
     verifier = JwtVerifier(
         public_key,
@@ -436,6 +450,6 @@ def dev_app() -> FastAPI:
         issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
     )
     return create_app(
-        store, AuditLog(make_pool(os.environ["DATABASE_URL"])), verifier,
+        store, AuditLog(pool), verifier,
         evidence=EvidenceIndex(inputs), users=users,
     )

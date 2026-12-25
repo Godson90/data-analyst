@@ -51,7 +51,7 @@ def test_empty_log_verifies(log):
 
 
 def test_jsonb_roundtrip_rehashes_identically(log):
-    detail = {"z": [1, 2.5, None, True], "a": {"nested": "é\u2028x"}, "m": "t", "outcome": 200}
+    detail = {"z": [1, 25, None, True], "a": {"nested": "é\u2028x"}, "m": "t", "outcome": 200}
     rec = log.append("a1", "read_case", "t", detail)
     stored = log.read()[0]
     assert stored == rec
@@ -220,3 +220,12 @@ def test_export_writes_canonical_jsonl(log, database_url, tmp_path):
         rec = json.loads(line)
         assert rec["prev_hash"] == prev and rec["hash"] == _hash_of(rec)
         prev = rec["hash"]
+
+
+def test_append_rejects_float_and_nul(log):
+    for bad in ({"score": 0.5}, {"a": {"b": [1, 2.0]}}, {"note": "a\x00b"},
+                {"a": {"k\x00": "v"}}, {"a": ["ok", {"b": "x\x00"}]}):
+        with pytest.raises(ValueError):
+            log.append("a", "x", "t", bad)
+    assert log.read() == []
+    assert log.head() == (0, GENESIS_HASH)
