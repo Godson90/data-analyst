@@ -1,9 +1,10 @@
 import Link from "next/link";
 import { connection } from "next/server";
+import { KindFilter, AUDIT_KINDS } from "@/components/audit/kind-filter";
 import { Forbidden } from "@/components/forbidden";
 import { Notice } from "@/components/notice";
 import { loadUserNames } from "@/components/queue/load";
-import { ApiError, getAudit, listCases, type AuditPage } from "@/lib/api";
+import { ApiError, getAudit, listCases, type AuditKind, type AuditPage } from "@/lib/api";
 import { outcomeLabel } from "@/lib/audit";
 import { shortIds, stateLabel } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -17,9 +18,12 @@ export default async function AuditPage({ searchParams }: PageProps<"/audit">) {
   const raw = Array.isArray(sp.before) ? sp.before[0] : sp.before;
   const before = raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : undefined;
 
+  const rawKind = Array.isArray(sp.kind) ? sp.kind[0] : sp.kind;
+  const kind: AuditKind = AUDIT_KINDS.find((k) => k.kind === rawKind)?.kind ?? "changes";
+
   let page: AuditPage;
   try {
-    page = await getAudit(before);
+    page = await getAudit(before, kind);
   } catch (e) {
     if (e instanceof ApiError && e.status === 403) return <Forbidden what="the audit log" />;
     const expired = e instanceof ApiError && e.status === 401;
@@ -56,6 +60,7 @@ export default async function AuditPage({ searchParams }: PageProps<"/audit">) {
           {page.verified ? "Chain verified ✓" : "Chain verification failed ✗"}
         </span>
       </div>
+      <KindFilter value={kind} />
       <div className="overflow-x-auto rounded-lg border">
         <table className="w-full text-sm">
           <caption className="sr-only">Audit log, newest first</caption>
@@ -72,7 +77,7 @@ export default async function AuditPage({ searchParams }: PageProps<"/audit">) {
           <tbody>
             {page.records.length === 0 && (
               <tr>
-                <td colSpan={6} className="px-2 py-8 text-center text-muted-foreground">No audit records.</td>
+                <td colSpan={6} className="px-2 py-8 text-center text-muted-foreground">No records of this kind yet.</td>
               </tr>
             )}
             {page.records.map((r) => (
@@ -95,7 +100,7 @@ export default async function AuditPage({ searchParams }: PageProps<"/audit">) {
       </div>
       {last && page.records.length >= PAGE_SIZE && (
         <Link
-          href={`/audit?before=${last.seq}`}
+          href={`/audit?kind=${kind}&before=${last.seq}`}
           className="inline-flex h-8 items-center rounded-lg border px-3 text-sm hover:bg-muted"
         >
           Load older

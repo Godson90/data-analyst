@@ -194,14 +194,15 @@ def generate(seed: int = 7, n_payments: int = 5000) -> dict[str, pd.DataFrame]:
     }
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data/synth")
     ap.add_argument("--seed", type=int, default=7)
-    args = ap.parse_args()
+    ap.add_argument("--payments", type=int, default=5000, help="background payment rows")
+    args = ap.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    for name, df in generate(args.seed).items():
+    for name, df in generate(args.seed, args.payments).items():
         df.to_csv(out / f"{name}.csv", index=False)
 
 

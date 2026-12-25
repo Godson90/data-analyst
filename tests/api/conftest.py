@@ -99,8 +99,9 @@ def case_ids(findings) -> dict[str, str]:
 
 
 @pytest.fixture
-def store(findings, case_ids) -> CaseStore:
+def store(clean_db, findings, case_ids) -> CaseStore:
     return CaseStore.from_findings(
+        clean_db,
         findings,
         {
             case_ids["a1"]: {"auditor-1"},
@@ -111,8 +112,8 @@ def store(findings, case_ids) -> CaseStore:
 
 
 @pytest.fixture
-def audit(tmp_path) -> AuditLog:
-    return AuditLog(tmp_path / "audit.jsonl")
+def audit(clean_db) -> AuditLog:
+    return AuditLog(clean_db)
 
 
 @pytest.fixture

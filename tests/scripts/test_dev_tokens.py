@@ -26,3 +26,33 @@ def test_dev_tokens_never_writes_private_key(tmp_path, capsys):
     for f in out.iterdir():
         assert "PRIVATE KEY" not in f.read_text()
     assert "PRIVATE KEY" not in capsys.readouterr().out
+
+
+def test_make_users_default_is_dev_users():
+    from scripts.dev_tokens import make_users
+
+    assert make_users(4) == DEV_USERS
+
+
+def test_make_users_300_split():
+    from collections import Counter
+
+    from scripts.dev_tokens import make_users
+
+    users = make_users(300)
+    assert len(users) == 300
+    roles = Counter(u["roles"][0] for u in users.values())
+    assert roles == {"auditor": 240, "supervisor": 39, "oversight": 21}
+    for user_id, info in users.items():
+        assert user_id.startswith(info["roles"][0] + "-")
+        assert len(info["roles"]) == 1
+        assert info["display_name"]
+    assert "auditor-001" in users and "auditor-240" in users
+    assert "supervisor-039" in users and "oversight-021" in users
+    assert make_users(300) == users  # deterministic
+
+
+def test_dev_tokens_users_flag(tmp_path):
+    out = tmp_path / "dev"
+    assert main(["--out", str(out), "--users", "50"]) == 0
+    assert len(json.loads((out / "tokens.json").read_text())) == 50

@@ -28,10 +28,39 @@ DEV_USERS = {
 }
 
 
+_FIRST = ("Alex", "Blake", "Casey", "Drew", "Emery", "Finley", "Gray", "Harper", "Indigo", "Jules")
+_LAST = ("Adler", "Brooks", "Cole", "Dunn", "Ellis", "Frost", "Grant", "Hayes", "Ivers", "Joyce")
+
+
+def make_users(n: int = 4) -> dict[str, dict]:
+    """The dev users: ``DEV_USERS`` for ``n == 4``, else ``n`` generated users.
+
+    ``round(0.8n)`` auditors, ``round(0.13n)`` supervisors, the rest oversight; ids are
+    ``auditor-001``, ``supervisor-001``, ``oversight-001`` ...; names are deterministic.
+    """
+    if n == 4:
+        return DEV_USERS
+    if n < 1:
+        raise ValueError("n must be at least 1")
+    n_aud = round(0.8 * n)
+    n_sup = min(round(0.13 * n), n - n_aud)
+    plan = [("auditor", n_aud), ("supervisor", n_sup), ("oversight", n - n_aud - n_sup)]
+    users: dict[str, dict] = {}
+    i = 0
+    for role, count in plan:
+        for k in range(1, count + 1):
+            name = f"{_FIRST[i % len(_FIRST)]} {_LAST[(i // len(_FIRST)) % len(_LAST)]}-{i + 1}"
+            users[f"{role}-{k:03d}"] = {"display_name": name, "roles": [role]}
+            i += 1
+    return users
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Write dev tokens, public key and users.")
     ap.add_argument("--out", default="out/dev")
+    ap.add_argument("--users", type=int, default=4, help="number of dev users (default 4)")
     args = ap.parse_args(argv)
+    users = make_users(args.users)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -56,11 +85,11 @@ def main(argv: list[str] | None = None) -> int:
             key,
             algorithm="RS256",
         )
-        for user_id, info in DEV_USERS.items()
+        for user_id, info in users.items()
     }
     (out / "dev_public.txt").write_bytes(public_pem)
     (out / "tokens.json").write_text(json.dumps(tokens, indent=2) + "\n")
-    (out / "users.json").write_text(json.dumps(DEV_USERS, indent=2) + "\n")
+    (out / "users.json").write_text(json.dumps(users, indent=2) + "\n")
     print(f"wrote dev_public.txt, tokens.json and users.json to {out}")
     return 0
 

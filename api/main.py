@@ -20,27 +20,33 @@ import json
 import logging
 import os
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
-from api.cases import Case, CaseState, CaseStore, InvalidTransition
+from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitted
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
 from api.users import UserDirectory
+from db.migrate import migrate
+from db.pool import make_pool
+from db.source import load_inputs_to_db, read_manifest
 
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
 DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
 NOT_FOUND = {"detail": "Case not found"}
+SOURCE_LOAD_LOCK_ID = 7262002  # serializes first-start source load + case seeding
 LOG = logging.getLogger(__name__)
 CASE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 FIXED_TARGETS = frozenset({"cases", "users", "stats", "audit", "me"})  # non-case audit targets
@@ -61,17 +67,30 @@ class AuditWriteError(RuntimeError):
     """The audit record for a state change could not be written; the change was vetoed."""
 
 
+def _reject_nul(value: str) -> str:
+    # Postgres jsonb/text cannot store NUL; refuse it at the edge (422).
+    if "\x00" in value:
+        raise ValueError("must not contain NUL characters")
+    return value
+
+
 class DispositionBody(BaseModel):
     state: CaseState
     reason: str = Field(max_length=2000)
+
+    _no_nul = field_validator("reason")(_reject_nul)
 
 
 class AssignBody(BaseModel):
     assignee: str = Field(max_length=200)
 
+    _no_nul = field_validator("assignee")(_reject_nul)
+
 
 class NoteBody(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
+
+    _no_nul = field_validator("text")(_reject_nul)
 
 
 def case_json(case: Case, *, detail: bool = False, evidence: EvidenceIndex | None = None) -> dict:
@@ -152,9 +171,29 @@ def create_app(
     *,
     evidence: EvidenceIndex | None = None,
     users: UserDirectory | None = None,
+    pool=None,
+    full_verify_seconds: float | None = None,
 ) -> FastAPI:
+    """Build the API. When the app starts (its ASGI lifespan, so every uvicorn worker, or a
+    ``with TestClient(app)`` block) it runs ``audit.start_periodic_verify`` every
+    ``full_verify_seconds`` (default: ``AUDIT_FULL_VERIFY_SECONDS``, 300), and on shutdown
+    stops it and closes ``pool`` if one was given."""
+    if full_verify_seconds is None:
+        full_verify_seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS", "300"))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        stop_verify = audit.start_periodic_verify(full_verify_seconds)
+        try:
+            yield
+        finally:
+            stop_verify()
+            if pool is not None:
+                pool.close()
+
     users = users if users is not None else UserDirectory({})
-    app = FastAPI(title="State Audit Case API", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="State Audit Case API", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)
     app.state.verifier = verifier
     app.state.audit = audit
 
@@ -190,6 +229,18 @@ def create_app(
         LOG.exception("case change aborted; no state was changed")
         return JSONResponse(status_code=500,
                             content={"detail": "Internal error; no change was made"})
+
+    def authorize_disposition(case: Case, p: Principal) -> None:
+        """Re-run the read / disposition checks on the locked case (404, then 403)."""
+        if not _can_read(p, case):
+            raise NotPermitted(404)
+        if not _can_disposition(p, case):
+            raise NotPermitted(403)
+
+    def denied(p: Principal, action: str, case_id: str, exc: NotPermitted):
+        if exc.status == 404:
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        return forbidden(p, action, case_id)
 
     def audit_change(p: Principal, action: str, target: str, **extra):
         """Store hook: writes the 200 record under the store lock, before the change applies.
@@ -258,7 +309,10 @@ def create_app(
                 case_id, body.state, p.user_id, body.reason,
                 audit=audit_change(p, "disposition", case_id, to_state=body.state.value,
                                    reason=body.reason),
+                authorize=lambda locked: authorize_disposition(locked, p),
             )
+        except NotPermitted as exc:
+            return denied(p, "disposition", case_id, exc)
         except InvalidTransition:
             return respond(p, "disposition", case_id, 409,
                            {"detail": "Transition not allowed from the current state"}, **moves)
@@ -314,10 +368,11 @@ def create_app(
         p: Caller,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
         before: Annotated[int | None, Query(ge=1)] = None,
+        kind: Literal["all", "changes", "denied", "agent"] = "all",
     ):
         if not p.roles & READ_ALL_ROLES:
             return forbidden(p, "read_audit", "audit")
-        records = audit.read(limit=limit, before=before)
+        records = audit.read(limit=limit, before=before, kind=kind)
         verified = audit.verify()[0]
         return respond(p, "read_audit", "audit", 200,
                        {"records": records, "verified": verified}, count=len(records))
@@ -357,8 +412,11 @@ def create_app(
             return respond(p, "add_note", case_id, 422, {"detail": "Note text is required"})
         try:
             updated = store.add_note(
-                case_id, p.user_id, text, audit=audit_change(p, "add_note", case_id, note=text)
+                case_id, p.user_id, text, audit=audit_change(p, "add_note", case_id, note=text),
+                authorize=lambda locked: authorize_disposition(locked, p),
             )
+        except NotPermitted as exc:
+            return denied(p, "add_note", case_id, exc)
         except AuditWriteError:
             return internal_error()
         return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
@@ -400,41 +458,67 @@ def _newest_run(runs_dir: Path) -> Path:
 def dev_app() -> FastAPI:
     """Local development app: ``APP_ENV=dev uvicorn api.main:dev_app --factory``.
 
-    Needs ``DEV_INPUT_DIR`` (the CSVs the run was computed from; verified against the
-    newest run's manifest) and ``DEV_JWT_PUBLIC_KEY`` (PEM). ``DEV_USERS`` (JSON user
-    directory) defaults to the four dev users from ``scripts.dev_tokens``. Cases are
-    assigned round-robin to the directory's auditors. Refuses to start outside dev.
+    Needs ``DATABASE_URL`` (dev Postgres) and ``DEV_JWT_PUBLIC_KEY`` (PEM). Startup
+    migrates the database, then, under an advisory lock so several workers can start at
+    once, loads ``DEV_INPUT_DIR`` (verified against the newest run's manifest) into the
+    ``src_*`` tables if they are empty and seeds the cases that are absent, assigned
+    round-robin to the auditors in ``DEV_USERS`` (JSON user directory; defaults to the
+    four dev users from ``scripts.dev_tokens``). Refuses to start outside dev.
     """
     if os.environ.get("APP_ENV") != "dev":
         raise RuntimeError("dev_app() runs only with APP_ENV=dev")
-    from api.evidence import InputMismatch, verify_inputs
-    from detection.run import load_inputs, read_findings
+    from api.evidence import InputMismatch
+    from detection.run import read_findings
     from scripts.dev_tokens import DEV_USERS
 
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL must point at the dev Postgres database")
     public_key = os.environ.get("DEV_JWT_PUBLIC_KEY")
     if not public_key:
         raise RuntimeError("DEV_JWT_PUBLIC_KEY must hold the dev RSA public key (PEM)")
-    input_dir = os.environ.get("DEV_INPUT_DIR")
-    if not input_dir:
-        raise RuntimeError("DEV_INPUT_DIR must point at the CSVs the detection run used")
-    out = Path("out")
-    run_dir = _newest_run(out / "runs")
-    inputs = load_inputs(Path(input_dir))
-    try:
-        verify_inputs(inputs, json.loads((run_dir / "manifest.json").read_text()))
-    except InputMismatch as exc:
-        raise RuntimeError(f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
     users = UserDirectory.from_json(os.environ.get("DEV_USERS") or json.dumps(DEV_USERS))
+    run_dir = _newest_run(Path("out") / "runs")
     findings = read_findings(run_dir)
-    store = CaseStore.from_findings(
-        findings, _assign_round_robin([f.finding_id for f in findings], users.auditors())
-    )
-    verifier = JwtVerifier(
-        public_key,
-        audience=os.environ.get("DEV_JWT_AUDIENCE", "api://state-audit-dev"),
-        issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
-    )
-    return create_app(
-        store, AuditLog(out / "audit.jsonl"), verifier,
-        evidence=EvidenceIndex(inputs), users=users,
-    )
+
+    pool = make_pool(database_url)
+    try:
+        migrate(pool)
+        with pool.connection() as lock_conn:
+            lock_conn.execute("SELECT pg_advisory_lock(%s)", (SOURCE_LOAD_LOCK_ID,))
+            try:
+                stored = read_manifest(pool)
+                run_manifest = json.loads((run_dir / "manifest.json").read_text())
+                if stored is not None and stored.get("input_sha256") != run_manifest.get(
+                        "input_sha256"):
+                    raise RuntimeError(
+                        "stored source data does not match the newest detection run: "
+                        "run python -m db.reset (dev) or python -m db.load_inputs")
+                if stored is None:
+                    input_dir = os.environ.get("DEV_INPUT_DIR")
+                    if not input_dir:
+                        raise RuntimeError(
+                            "DEV_INPUT_DIR must point at the CSVs the detection run used")
+                    try:
+                        load_inputs_to_db(pool, Path(input_dir), run_manifest)
+                    except InputMismatch as exc:
+                        raise RuntimeError(
+                            f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
+                store = CaseStore.from_findings(
+                    pool, findings,
+                    _assign_round_robin([f.finding_id for f in findings], users.auditors()))
+            finally:
+                lock_conn.execute("SELECT pg_advisory_unlock(%s)", (SOURCE_LOAD_LOCK_ID,))
+                lock_conn.commit()
+        evidence = EvidenceIndex.from_db(pool)
+        verifier = JwtVerifier(
+            public_key,
+            audience=os.environ.get("DEV_JWT_AUDIENCE", "api://state-audit-dev"),
+            issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
+        )
+    except BaseException:
+        pool.close()
+        raise
+
+    audit = AuditLog(pool)
+    return create_app(store, audit, verifier, evidence=evidence, users=users, pool=pool)

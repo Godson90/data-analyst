@@ -89,7 +89,7 @@ def test_add_note_by_assignee_then_listed(client_ev, auth, audit, case_ids):
     assert notes[0]["author"] == "auditor-1"
     assert notes[0]["text"] == "Called vendor"
     assert "created_at" in notes[0]
-    records = [json.loads(line) for line in audit.path.read_text().splitlines()]
+    records = list(reversed(audit.read(limit=200)))
     add = [r for r in records if r["action"] == "add_note"][-1]
     assert add["detail"]["note"] == "Called vendor"
 
@@ -246,6 +246,31 @@ def test_audit_read_does_not_include_its_own_record(client_ev, auth, audit):
     assert [rec["seq"] for rec in page.json()["records"]] == [1]
 
 
+def test_audit_kind_filter(client_ev, auth, case_ids):
+    body = {"state": "confirmed", "reason": "checked"}
+    ok = client_ev.post(f"/cases/{case_ids['a1']}/disposition", json=body,
+                        headers=auth("auditor-1", "auditor"))
+    assert ok.status_code == 200
+    denied = client_ev.post(f"/cases/{case_ids['a1']}/disposition", json=body,
+                            headers=auth("ov-1", "oversight"))
+    assert denied.status_code == 403
+    client_ev.get("/me", headers=auth("auditor-1", "auditor"))
+    h = auth("sup-1", "supervisor")
+
+    def actions(query):
+        r = client_ev.get(f"/audit{query}", headers=h)
+        assert r.status_code == 200
+        return [(x["action"], x["detail"].get("outcome")) for x in r.json()["records"]]
+
+    assert actions("?kind=changes") == [("disposition", 200)]
+    assert actions("?kind=denied") == [("disposition", 403)]
+    everything = actions("")
+    assert {("disposition", 200), ("disposition", 403), ("read_me", 200)} <= set(everything)
+    assert ("read_audit", 200) in everything  # earlier reads of the log are audited too
+    assert set(actions("?kind=all")) == set(everything)
+    assert client_ev.get("/audit?kind=bogus", headers=h).status_code == 422
+
+
 def _vendor_case_app(audit, verifier, evidence):
     from detection.models import Finding
 
@@ -254,7 +279,7 @@ def _vendor_case_app(audit, verifier, evidence):
                 amount_at_risk=Decimal("10.00"), reason="r", score=0.9)
     from api.cases import CaseStore
 
-    store = CaseStore.from_findings([f], {f.finding_id: {"auditor-1"}})
+    store = CaseStore.from_findings(audit._pool, [f], {f.finding_id: {"auditor-1"}})
     return TestClient(create_app(store, audit, verifier, evidence=evidence)), f.finding_id
 
 

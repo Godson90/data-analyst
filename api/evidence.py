@@ -50,6 +50,12 @@ class EvidenceIndex:
         # Position in the frame: exclusion_match emits enumerate() positions, not index labels.
         self._exclusions = inputs["exclusions"].to_dict("records")
 
+    @classmethod
+    def from_db(cls, pool) -> EvidenceIndex:
+        from db.source import read_inputs
+
+        return cls(read_inputs(pool))
+
     def _payment_rows(self, finding: Finding) -> list[dict]:
         rows = [self._payments[e] for e in finding.evidence_ids if e in self._payments]
         return sorted(rows, key=lambda r: (pd.Timestamp(r["pay_date"]), r["payment_id"]))

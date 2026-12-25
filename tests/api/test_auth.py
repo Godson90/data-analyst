@@ -102,8 +102,7 @@ def test_missing_token_401(client, audit):
     r = client.get("/cases")
     assert r.status_code == 401
     assert r.headers.get("www-authenticate") == "Bearer"
-    rec = audit.path.read_text().splitlines()[-1]
-    rec = json.loads(rec)
+    rec = audit.read(limit=1)[0]
     assert rec["actor"] == "anonymous" and rec["action"] == "auth_failed"
     assert rec["detail"] == {"outcome": 401}
 
@@ -156,4 +155,4 @@ def test_token_signed_by_other_key_401(client):
 def test_401_audit_never_contains_token(client, make_token, audit):
     tok = make_token("sup-1", "supervisor", aud="wrong")
     client.get("/cases", headers={"Authorization": f"Bearer {tok}"})
-    assert tok not in audit.path.read_text()
+    assert tok not in json.dumps(audit.read(limit=200))

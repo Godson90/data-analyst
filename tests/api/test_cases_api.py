@@ -1,4 +1,5 @@
 import json
+import threading
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -6,7 +7,15 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from api.cases import Case, CaseState, CaseStore, InvalidTransition
+from api.audit import AuditLog
+from api.cases import (
+    Case,
+    CaseState,
+    CaseStore,
+    InvalidTransition,
+    finding_from_json,
+    finding_to_json,
+)
 from api.main import create_app, dev_app
 
 # --- CaseStore unit tests ---------------------------------------------------------------
@@ -20,9 +29,97 @@ def test_store_builds_cases_from_findings(store, findings, case_ids):
     assert case.assignees == {"auditor-1"}
 
 
-def test_store_rejects_assignment_for_unknown_case(findings):
+def test_store_rejects_assignment_for_unknown_case(clean_db, findings):
     with pytest.raises(ValueError):
-        CaseStore.from_findings(findings, {"no-such-case": {"auditor-1"}})
+        CaseStore.from_findings(clean_db, findings, {"no-such-case": {"auditor-1"}})
+
+
+def test_finding_json_round_trip_preserves_id(findings):
+    for f in findings:
+        back = finding_from_json(finding_to_json(f))
+        assert back == f and back.finding_id == f.finding_id
+
+
+def test_seed_skips_existing_cases(clean_db, findings, case_ids):
+    store = CaseStore(clean_db)
+    assignments = {case_ids["a1"]: {"auditor-1"}}
+    assert store.seed(findings, assignments) == 3
+    store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "ok")
+    assert store.seed(findings, assignments) == 0
+    case = store.get(case_ids["a1"])
+    assert case.state is CaseState.confirmed and len(case.history) == 1
+    assert case.assignees == {"auditor-1"}
+
+
+def test_concurrent_dispositions_one_wins(store, audit, case_ids):
+    barrier = threading.Barrier(2)
+    outcomes: list = []
+
+    def hook(c):
+        audit.append("auditor-1", "disposition", c.case_id, {"outcome": 200})
+
+    def run(state, reason):
+        barrier.wait()
+        try:
+            store.disposition(case_ids["a1"], state, "auditor-1", reason, audit=hook)
+            outcomes.append("ok")
+        except InvalidTransition:
+            outcomes.append("invalid")
+
+    threads = [
+        threading.Thread(target=run, args=(CaseState.confirmed, "ok")),
+        threading.Thread(target=run, args=(CaseState.not_an_exception, "dup")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(outcomes) == ["invalid", "ok"]
+    assert len(audit.read(kind="all")) == 1
+    assert len(store.get(case_ids["a1"]).history) == 1
+
+
+def test_audit_failure_rolls_back_change(store, audit, verifier, auth, case_ids, monkeypatch):
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    real = AuditLog.append
+
+    def flaky(self, actor, action, target, detail):
+        if action == "disposition":
+            raise OSError("disk full")
+        return real(self, actor, action, target, detail)
+
+    monkeypatch.setattr(AuditLog, "append", flaky)
+    c = TestClient(create_app(store, audit, verifier), raise_server_exceptions=False)
+    r = c.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+               json={"state": "confirmed", "reason": "ok"})
+    assert r.status_code == 500
+    assert r.json() == {"detail": "Internal error; no change was made"}
+    case = store.get(case_ids["a1"])
+    assert case.state is CaseState.open and case.history == []
+    assert [x for x in audit.read(kind="all") if x["action"] == "disposition"] == []
+
+
+def test_nul_in_body_is_422(client, auth, case_ids):
+    h = auth("auditor-1", "auditor")
+    r = client.post(f"/cases/{case_ids['a1']}/notes", json={"text": "a\u0000b"}, headers=h)
+    assert r.status_code == 422
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=h,
+                    json={"state": "confirmed", "reason": "x\u0000"})
+    assert r.status_code == 422
+    r = client.post(f"/cases/{case_ids['a1']}/assignment", headers=auth("sup-1", "supervisor"),
+                    json={"assignee": "u\u0000"})
+    assert r.status_code == 422
+
+
+def test_list_preserves_seed_order(clean_db, findings, auth, verifier, audit, monkeypatch):
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    rev = list(reversed(findings))
+    store = CaseStore.from_findings(clean_db, rev, {})
+    expected = [f.finding_id for f in rev]
+    assert [c.case_id for c in store.list()] == expected
+    c = TestClient(create_app(store, audit, verifier))
+    r = c.get("/cases", headers=auth("sup-1", "supervisor"))
+    assert [x["case_id"] for x in r.json()] == expected
 
 
 def test_store_get_returns_copy(store, case_ids):
@@ -230,7 +327,7 @@ def test_referral_unknown_case_404(client, auth):
 
 
 def _records(audit):
-    return [json.loads(line) for line in audit.path.read_text().splitlines()]
+    return list(reversed(audit.read(limit=200)))
 
 
 def test_every_action_audited_and_chain_valid(client, auth, case_ids, audit):
@@ -262,7 +359,7 @@ def test_every_action_audited_and_chain_valid(client, auth, case_ids, audit):
     ]
     assert recs[0]["target"] == "cases" and recs[2]["target"] == c
     assert recs[0]["actor"] == "auditor-1" and recs[-1]["actor"] == "sup-2"
-    assert "Bearer" not in audit.path.read_text()
+    assert "Bearer" not in json.dumps(audit.read(limit=200))
 
 
 def test_schema_invalid_body_is_audited(client, auth, case_ids, audit):
@@ -327,7 +424,7 @@ def synth_dir(tmp_path_factory):
 
 
 @pytest.fixture
-def dev_env(monkeypatch, tmp_path, synth_dir):
+def dev_env(monkeypatch, tmp_path, synth_dir, clean_db, database_url):
     """cwd = tmp_path with out/synth copied in, a detection run and dev tokens written."""
     import shutil
 
@@ -340,6 +437,7 @@ def dev_env(monkeypatch, tmp_path, synth_dir):
     write_run(result, Path("out/runs"))
     dev_tokens(["--out", "out/dev"])
     monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("DATABASE_URL", database_url)
     monkeypatch.setenv("DEV_INPUT_DIR", "out/synth")
     monkeypatch.setenv("DEV_JWT_PUBLIC_KEY", Path("out/dev/dev_public.txt").read_text())
     monkeypatch.setenv("DEV_USERS", Path("out/dev/users.json").read_text())
@@ -363,6 +461,15 @@ def test_dev_app_loads_newest_run_round_robin(dev_env):
 
     assert _assign_round_robin(["x", "y", "z"], ["auditor-1", "auditor-2"]) == {
         "x": {"auditor-1"}, "y": {"auditor-2"}, "z": {"auditor-1"}}
+
+
+def test_dev_app_stops_periodic_verify_on_shutdown(dev_env, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "0.05")
+    with TestClient(dev_app()):
+        assert any(t.name == "audit-full-verify" for t in threading.enumerate())
+    assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
 
 
 def test_dev_app_assigns_cases_to_directory_auditors(dev_env):
@@ -391,6 +498,67 @@ def test_dev_app_requires_input_dir(dev_env, monkeypatch):
         dev_app()
 
 
+def test_dev_app_requires_database_url(dev_env, monkeypatch):
+    monkeypatch.delenv("DATABASE_URL")
+    with pytest.raises(RuntimeError, match="DATABASE_URL must point at the dev Postgres database"):
+        dev_app()
+
+
+def test_seed_is_idempotent_under_concurrent_start(dev_env, clean_db):
+    barrier = threading.Barrier(2)
+    apps, errors = [], []
+
+    def start():
+        try:
+            barrier.wait()
+            apps.append(dev_app())
+        except Exception as exc:  # noqa: BLE001 - surfaced by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=start) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and len(apps) == 2
+
+    def count():
+        with clean_db.connection() as conn:
+            return conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"]
+
+    assert count() == len(dev_env.findings)
+    tokens = json.loads(Path("out/dev/tokens.json").read_text())
+    h = {"Authorization": f"Bearer {tokens['supervisor-1']}"}
+    with TestClient(apps[0]) as c:
+        case_id = c.get("/cases", headers=h).json()[0]["case_id"]
+        r = c.post(f"/cases/{case_id}/disposition", headers=h,
+                   json={"state": "confirmed", "reason": "ok"})
+        assert r.status_code == 200
+    with TestClient(apps[1]):
+        pass
+    with TestClient(dev_app()) as c3:
+        assert c3.get(f"/cases/{case_id}", headers=h).json()["state"] == "confirmed"
+    assert count() == len(dev_env.findings)
+
+
+def test_dev_app_refuses_stale_source_data(dev_env):
+    from detection.run import load_inputs, run_detection, write_run
+    from scripts.synth import generate
+
+    with TestClient(dev_app()):
+        pass
+    other = Path("out/synth2")
+    other.mkdir()
+    for name, df in generate(8).items():
+        df.to_csv(other / f"{name}.csv", index=False)
+    newer = run_detection(load_inputs(other))
+    newer.manifest["started_at"] = "2999-01-01T00:00:00+00:00"
+    assert newer.manifest["input_sha256"] != dev_env.manifest["input_sha256"]
+    write_run(newer, Path("out/runs"))
+    with pytest.raises(RuntimeError, match="stored source data does not match"):
+        dev_app()
+
+
 def test_dev_app_serves_evidence(dev_env):
     c = TestClient(dev_app())
     tokens = json.loads(Path("out/dev/tokens.json").read_text())
@@ -413,7 +581,7 @@ class _FailingAudit:
     """Wraps the real AuditLog; raises on append for the given action."""
 
     def __init__(self, inner, fail_action):
-        self.inner, self.fail_action, self.path = inner, fail_action, inner.path
+        self.inner, self.fail_action = inner, fail_action
 
     def append(self, actor, action, target, detail):
         if action == self.fail_action:
@@ -534,7 +702,7 @@ def test_unauthenticated_junk_id_target_is_hashed_and_bounded(client, audit):
     rec = _records(audit)[-1]
     assert rec["action"] == "auth_failed"
     assert rec["target"].startswith("invalid-id:") and len(rec["target"]) == len("invalid-id:") + 16
-    assert junk not in audit.path.read_text()
+    assert junk not in json.dumps(audit.read(limit=200))
 
 
 def test_authenticated_invalid_id_same_404_hashed_target(client, auth, audit):
@@ -547,3 +715,26 @@ def test_valid_format_id_target_is_raw(client, auth, audit):
     cid = "ab" * 32
     assert client.get(f"/cases/{cid}", headers=auth("sup-1", "supervisor")).status_code == 404
     assert _records(audit)[-1]["target"] == cid
+
+
+def test_create_app_runs_periodic_verify_and_closes_pool(store, audit, verifier, monkeypatch):
+    import threading
+
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+
+    class Pool:
+        closed = 0
+
+        def close(self):
+            Pool.closed += 1
+
+    def running():
+        return [t for t in threading.enumerate() if t.name == "audit-full-verify"]
+
+    before = len(running())
+    app = create_app(store, audit, verifier, pool=Pool(), full_verify_seconds=60)
+    assert len(running()) == before  # nothing starts until the app starts
+    with TestClient(app):
+        assert len(running()) == before + 1
+    assert len(running()) == before
+    assert Pool.closed == 1

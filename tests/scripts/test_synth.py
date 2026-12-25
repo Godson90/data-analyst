@@ -118,3 +118,15 @@ def test_csv_roundtrip_nulls_normalize_to_none(tmp_path):
     assert v["address"].map(norm_text).isna().sum() == d["vendors"]["address"].isna().sum()
     assert v["phone"].map(norm_digits).isna().sum() == d["vendors"]["phone"].isna().sum()
     assert not (v["address"].map(norm_text) == "nan").any()
+
+
+def test_synth_payments_flag():
+    d = generate(7, n_payments=20000)
+    assert len(d["payments"]) >= 20000
+
+
+def test_synth_cli_payments_flag(tmp_path):
+    from scripts.synth import main
+
+    main(["--out", str(tmp_path), "--payments", "300"])
+    assert len(pd.read_csv(tmp_path / "payments.csv")) < 5000

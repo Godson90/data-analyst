@@ -2,6 +2,8 @@
 // until ATO. Subscription-scope deployment is not used; deploy into an existing resource group.
 targetScope = 'resourceGroup'
 
+import { cmkConfig } from 'modules/postgres.bicep'
+
 @allowed(['usgovvirginia', 'usgovarizona', 'usgovtexas'])
 param location string
 
@@ -14,6 +16,21 @@ param prefix string
 
 @description('Audit container WORM retention in days. Confirm against the State records-retention schedule.')
 param retentionDays int = 2555
+
+@description('Entra administrator for Postgres (object ID of a user, group or service principal). No passwords are used.')
+param postgresAdminObjectId string
+
+@description('Entra administrator display name.')
+param postgresAdminName string
+
+@allowed(['User', 'Group', 'ServicePrincipal'])
+param postgresAdminType string = 'Group'
+
+param postgresSkuName string = 'Standard_D2ds_v5'
+param postgresStorageGB int = 128
+
+@description('Postgres customer-managed key (all four fields required); null uses the service-managed key.')
+param postgresCustomerManagedKey cmkConfig?
 
 var tags = {
   app: 'state-audit-analytics'
@@ -68,7 +85,26 @@ module storage 'modules/storage.bicep' = {
   }
 }
 
+module postgres 'modules/postgres.bicep' = {
+  name: 'postgres'
+  params: {
+    location: location
+    tags: tags
+    name: take('psql-${prefix}-${env}-${suffix}', 63)
+    peSubnetId: network.outputs.peSubnetId
+    privateDnsZoneId: network.outputs.postgresZoneId
+    workspaceId: monitor.outputs.workspaceId
+    skuName: postgresSkuName
+    storageSizeGB: postgresStorageGB
+    adminObjectId: postgresAdminObjectId
+    adminName: postgresAdminName
+    adminType: postgresAdminType
+    customerManagedKey: postgresCustomerManagedKey
+  }
+}
+
 output vnetId string = network.outputs.vnetId
 output keyVaultId string = keyvault.outputs.keyVaultId
 output storageAccountId string = storage.outputs.storageAccountId
 output workspaceId string = monitor.outputs.workspaceId
+output postgresServerId string = postgres.outputs.serverId

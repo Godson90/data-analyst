@@ -11,6 +11,8 @@ See `docs/architecture.md` for the design and `docs/threat-model.md` for the thr
 ```
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
+docker compose up -d db   # Postgres 17 on 127.0.0.1:5433
+export DATABASE_URL=postgresql://audit:audit@127.0.0.1:5433/audit_test
 .venv/bin/pytest -q
 .venv/bin/ruff check .
 ```
@@ -20,21 +22,26 @@ python3 -m venv .venv
 Dev only. Each step runs from the repo root, in order:
 
 ```
+# 0. Postgres (the API stores cases, audit log and source data there)
+docker compose up -d db
+export DATABASE_URL=postgresql://audit:audit@127.0.0.1:5433/audit
 # 1. synthetic data
 .venv/bin/python -m scripts.synth --out out/synth
 # 2. detection run
 .venv/bin/python -m detection.run --input out/synth --out out/runs
 # 3. dev public key, user tokens and user list (the signing key is never written to disk)
 .venv/bin/python -m scripts.dev_tokens --out out/dev
-# 4. the API (refuses to start if DEV_INPUT_DIR is not the data the run used)
+# 4. the API: migrates, loads DEV_INPUT_DIR into Postgres on first start (refuses if it is not
+#    the data the run used), seeds cases; any number of workers may start together
 APP_ENV=dev DEV_INPUT_DIR=out/synth DEV_JWT_PUBLIC_KEY="$(cat out/dev/dev_public.txt)" \
-  DEV_USERS="$(cat out/dev/users.json)" .venv/bin/uvicorn api.main:dev_app --factory --port 8000
+  DEV_USERS="$(cat out/dev/users.json)" .venv/bin/uvicorn api.main:dev_app --factory --port 8000 --workers 2
 # 5. the web app
 APP_ENV=dev API_BASE_URL=http://127.0.0.1:8000 DEV_TOKENS="$(cat out/dev/tokens.json)" npm run dev
 ```
 
-Tokens last 8 hours; rerun step 3 and restart both servers to refresh them. Cases are
+Tokens last 8 hours; rerun step 3 and restart both servers to refresh them. To start over with empty data:
+`APP_ENV=dev .venv/bin/python -m db.reset --url "$DATABASE_URL"`. Cases are
 assigned round-robin to the auditors in `DEV_USERS`.
 
-End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It builds its own
+End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It needs `DATABASE_URL` (the server; it uses and resets the `audit_e2e` database there), builds its own
 data in a temp dir and starts the API (8765) and web app (3765) itself, so stop other copies on those ports first.

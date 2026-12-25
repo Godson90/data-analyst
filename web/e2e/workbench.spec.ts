@@ -135,3 +135,17 @@ test("audit log shows chain verified for supervisor", async ({ page }) => {
   await page.goto("/audit");
   await expect(page.getByText("Chain verified ✓")).toBeVisible();
 });
+
+test("audit log defaults to Changes and All reveals reads", async ({ page }) => {
+  await switchUser(page, "supervisor-1");
+  await openFirstOpenCase(page, { path: "/cases" });
+  const toast = page.locator("[data-sonner-toast]").first();
+  await pressUntil(page, "c", toast);
+  await reloadAfterUndoWindow(page);
+  await page.goto("/audit");
+  await expect(tableRows(page).filter({ hasText: "Disposition" }).first()).toBeVisible();
+  await expect(tableRows(page).filter({ hasText: "Read case" })).toHaveCount(0);
+  await page.getByRole("link", { name: "All", exact: true }).click();
+  await page.waitForURL(/kind=all/);
+  await expect(tableRows(page).filter({ hasText: "Read case" }).first()).toBeVisible();
+});

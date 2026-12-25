@@ -10,10 +10,12 @@ param addressPrefix string = '10.20.0.0/16'
 var keyVaultZone = 'privatelink${replace(environment().suffixes.keyvaultDns, 'vault', 'vaultcore')}'
 var blobZone = 'privatelink.blob.${environment().suffixes.storage}'
 var dfsZone = 'privatelink.dfs.${environment().suffixes.storage}'
+var postgresZone = 'privatelink.postgres${environment().suffixes.sqlServerHostname}'
 var zoneNames = [
   keyVaultZone
   blobZone
   dfsZone
+  postgresZone
 ]
 
 resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
@@ -102,3 +104,4 @@ output peSubnetId string = '${vnet.id}/subnets/snet-pe'
 output keyVaultZoneId string = zones[0].id
 output blobZoneId string = zones[1].id
 output dfsZoneId string = zones[2].id
+output postgresZoneId string = zones[3].id

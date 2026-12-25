@@ -4,35 +4,31 @@ import threading
 from datetime import datetime
 from decimal import Decimal
 
+import psycopg
 import pytest
 
 from api.audit import GENESIS_HASH, AuditLog, canonical_json
+from db.export_audit import export_audit
+from db.pool import make_pool
+from db.tx import bound
 
 
-def _lines(path):
-    return path.read_text(encoding="utf-8").splitlines()
+@pytest.fixture
+def log(clean_db) -> AuditLog:
+    return AuditLog(clean_db)
 
 
-def _write_lines(path, lines):
-    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
-
-
-def _rehash(record):
-    body = {k: v for k, v in record.items() if k != "hash"}
-    record["hash"] = hashlib.sha256(canonical_json(body)).hexdigest()
-    return record
-
-
-def _seed(path, n=4):
-    log = AuditLog(path)
+def _seed(log, n=4):
     for i in range(n):
         log.append("auditor@state.gov", "case.view", f"case-{i}", {"i": i})
-    return log
 
 
-def test_chain_verifies(tmp_path):
-    path = tmp_path / "audit.jsonl"
-    log = AuditLog(path)
+def _hash_of(record):
+    body = {k: v for k, v in record.items() if k != "hash"}
+    return hashlib.sha256(canonical_json(body)).hexdigest()
+
+
+def test_chain_verifies(log):
     first = log.append("a1", "case.create", "case-1", {"amount": Decimal("12.50")})
     second = log.append("a2", "case.update", "case-1", {"status": "open"})
 
@@ -42,204 +38,351 @@ def test_chain_verifies(tmp_path):
     assert first["detail"] == {"amount": "12.50"}  # non-JSON-native -> str
     assert datetime.fromisoformat(first["ts"]).utcoffset().total_seconds() == 0
     assert set(first) == {"seq", "ts", "actor", "action", "target", "detail", "prev_hash", "hash"}
+    assert first["hash"] == _hash_of(first)
 
-    body = {k: v for k, v in first.items() if k != "hash"}
-    assert first["hash"] == hashlib.sha256(canonical_json(body)).hexdigest()
-    assert json.loads(_lines(path)[0]) == first
+    stored = log.read()[-1]
+    assert stored == first
+    assert _hash_of(stored) == stored["hash"]
     assert log.verify() == (True, None)
 
 
-def test_empty_log_verifies(tmp_path):
-    assert AuditLog(tmp_path / "audit.jsonl").verify() == (True, None)
-
-
-def _edit_detail(lines):
-    rec = json.loads(lines[1])
-    rec["detail"]["i"] = 999
-    lines[1] = json.dumps(rec)
-    return lines, 2
-
-
-def _delete_line_2(lines):
-    del lines[1]
-    return lines, 2
-
-
-def _swap_2_and_3(lines):
-    lines[1], lines[2] = lines[2], lines[1]
-    return lines, 2
-
-
-def _forged_insert(lines):
-    # Forger recomputes the record's own hash but cannot know the right prev_hash.
-    forged = _rehash({**json.loads(lines[1]), "prev_hash": "f" * 64})
-    lines[1] = json.dumps(forged)
-    return lines, 2
-
-
-def _garbled_line_3(lines):
-    lines[2] = lines[2][: len(lines[2]) // 2]
-    return lines, 3
-
-
-def _seq_gap(lines):
-    rec = _rehash({**json.loads(lines[2]), "seq": 7})
-    lines[2] = json.dumps(rec)
-    return lines, 3
-
-
-def _truncate_tail(lines):
-    # _seed writes 4 records; drop the last one. The same instance knows its head is seq 4.
-    return lines[:3], 4
-
-
-@pytest.mark.parametrize(
-    "tamper",
-    [
-        _edit_detail,
-        _delete_line_2,
-        _swap_2_and_3,
-        _forged_insert,
-        _garbled_line_3,
-        _seq_gap,
-        _truncate_tail,
-    ],
-    ids=["edit", "delete", "reorder", "forged-insert", "garbled", "seq-gap", "truncate-tail"],
-)
-def test_verify_detects_edit_delete_reorder(tmp_path, tamper):
-    path = tmp_path / "audit.jsonl"
-    log = _seed(path)
+def test_empty_log_verifies(log):
     assert log.verify() == (True, None)
-
-    lines, expected_bad = tamper(_lines(path))
-    _write_lines(path, lines)
-
-    assert log.verify() == (False, expected_bad)
+    assert log.head() == (0, GENESIS_HASH)
 
 
-def test_concurrent_appends_keep_chain(tmp_path):
-    path = tmp_path / "audit.jsonl"
-    log = AuditLog(path)
+def test_jsonb_roundtrip_rehashes_identically(log):
+    detail = {"z": [1, 25, None, True], "a": {"nested": "é\u2028x"}, "m": "t", "outcome": 200}
+    rec = log.append("a1", "read_case", "t", detail)
+    stored = log.read()[0]
+    assert stored == rec
+    assert _hash_of(stored) == rec["hash"]
+    assert AuditLog(log._pool).verify() == (True, None)
+
+
+def _edit(conn):
+    conn.execute("UPDATE audit_log SET detail = '{\"i\":999}' WHERE seq = 2")
+
+
+def _delete(conn):
+    conn.execute("DELETE FROM audit_log WHERE seq = 2")
+
+
+def _reorder(conn):
+    rows = {r["seq"]: r for r in conn.execute("SELECT * FROM audit_log WHERE seq IN (2, 3)")}
+    for seq, other in ((2, 3), (3, 2)):
+        conn.execute(
+            "UPDATE audit_log SET hash = %s, prev_hash = %s WHERE seq = %s",
+            (rows[other]["hash"], rows[other]["prev_hash"], seq),
+        )
+
+
+@pytest.mark.parametrize("edit", [_edit, _delete, _reorder])
+def test_edit_delete_reorder_detected(log, clean_db, tamper, edit):
+    _seed(log)
+    assert AuditLog(clean_db).verify() == (True, None)
+    with tamper() as conn:
+        edit(conn)
+    assert AuditLog(clean_db).verify() == (False, 2)
+
+
+def test_truncation_detected_only_against_anchor(log, clean_db, tamper):
+    _seed(log)
+    anchor = log.head()
+    assert anchor[0] == 4
+    with tamper() as conn:
+        conn.execute("DELETE FROM audit_log WHERE seq = 4")
+        conn.execute(
+            "UPDATE audit_head SET seq = 3, hash = (SELECT hash FROM audit_log WHERE seq = 3)"
+        )
+    fresh = AuditLog(clean_db)
+    assert fresh.verify() == (True, None)
+    assert fresh.verify(expected_head=anchor) == (False, 4)
+
+
+def test_stale_head_detected(log, clean_db, tamper):
+    _seed(log, 3)
+    with tamper() as conn:
+        conn.execute("DELETE FROM audit_log WHERE seq = 3")
+    assert AuditLog(clean_db).verify() == (False, 3)
+
+
+def test_credential_keys_refused(log):
+    with pytest.raises(ValueError):
+        log.append("a", "x", "t", {"Token": "x"})
+    with pytest.raises(ValueError):
+        log.append("a", "x", "t", {"a": [{"password": 1}]})
+    assert log.read() == []
+    assert log.head() == (0, GENESIS_HASH)
+
+
+def test_read_pagination_and_limits(log):
+    _seed(log, 5)
+    assert [r["seq"] for r in log.read(limit=2)] == [5, 4]
+    assert [r["seq"] for r in log.read(limit=2, before=4)] == [3, 2]
+    for bad in (0, 201):
+        with pytest.raises(ValueError):
+            log.read(limit=bad)
+    with pytest.raises(ValueError):
+        log.read(kind="bogus")
+
+
+def test_kind_classification_and_filter(log):
+    log.append("auditor-1", "read_case", "t", {"outcome": 200})
+    log.append("auditor-1", "disposition", "t", {"outcome": 200})
+    log.append("auditor-2", "disposition", "t", {"outcome": 403})
+    log.append("anonymous", "auth_failed", "t", {"outcome": 401})
+    log.append("agent:triage", "model_call", "t", {"outcome": 200})
+
+    def pick(kind):
+        return [(r["actor"], r["action"], r["detail"]["outcome"]) for r in log.read(kind=kind)]
+
+    assert pick("changes") == [("auditor-1", "disposition", 200)]
+    assert pick("denied") == [("anonymous", "auth_failed", 401), ("auditor-2", "disposition", 403)]
+    assert pick("agent") == [("agent:triage", "model_call", 200)]
+    assert len(log.read(kind="all")) == 5
+    assert "kind" not in log.read()[0]
+
+
+def test_verify_is_cached_until_head_moves(log, monkeypatch):
+    scans = []
+    real = log._scan
+
+    def counting(*args, **kw):
+        scans.append(1)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(log, "_scan", counting)
+    _seed(log, 2)
+    assert log.verify() == (True, None)
+    assert log.verify() == (True, None)
+    assert len(scans) == 1
+    log.append("a", "x", "t", {})
+    assert log.verify() == (True, None)
+    assert len(scans) == 2
+
+
+def test_verify_after_head_moves_scans_only_new_rows(log, clean_db, tamper, monkeypatch):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    starts = []
+    real = log._scan
+
+    def spying(start=0, *rest, **kw):
+        starts.append(start)
+        return real(start, *rest, **kw)
+
+    monkeypatch.setattr(log, "_scan", spying)
+    log.append("a", "x", "t", {})
+    log.append("a", "x", "t", {})
+    assert log.verify() == (True, None)
+    assert starts == [3]  # rows 1..3 were already verified
+    log.append("a", "x", "t", {})
+    with tamper() as conn:  # corrupt a row appended after the cached scan
+        conn.execute("UPDATE audit_log SET detail = '{\"i\":9}' WHERE seq = 6")
+    log.append("a", "x", "t", {})
+    assert log.verify() == (False, 6)
+    assert log.verify(force=True) == (False, 6)
+
+
+def test_force_verify_detects_tamper_after_cached_pass(log, clean_db, tamper):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    with tamper() as conn:
+        conn.execute("UPDATE audit_log SET detail = '{\"i\":999}' WHERE seq = 2")
+    assert log.verify() == (True, None)  # cached: head has not moved
+    assert log.verify(force=True) == (False, 2)
+    assert log.verify() == (False, 2)  # cache refreshed by the forced scan
+
+
+def test_concurrent_appends_from_separate_pools_are_gap_free(clean_db, database_url):
+    errors = []
 
     def worker(n):
-        for i in range(50):
-            log.append(f"actor-{n}", "case.view", f"case-{n}-{i}", {"i": i})
+        pool = make_pool(database_url, max_size=2)
+        try:
+            mine = AuditLog(pool)
+            for i in range(50):
+                mine.append(f"w{n}", "read_case", f"t{i}", {"outcome": 200})
+        except Exception as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+        finally:
+            pool.close()
 
-    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-
-    records = [json.loads(line) for line in _lines(path)]
-    assert len(records) == 400
-    assert [r["seq"] for r in records] == list(range(1, 401))
-    assert log.verify() == (True, None)
-
-
-def test_restart_resumes_chain(tmp_path):
-    path = tmp_path / "audit.jsonl"
-    last = _seed(path, n=3).append("a", "case.close", "case-9", {})
-    reopened = AuditLog(path)
-    nxt = reopened.append("a", "case.view", "case-9", {})
-    assert nxt["seq"] == last["seq"] + 1
-    assert nxt["prev_hash"] == last["hash"]
-    assert reopened.verify() == (True, None)
+    assert errors == []
+    with clean_db.connection() as conn:
+        seqs = conn.execute("SELECT array_agg(seq ORDER BY seq) AS s FROM audit_log").fetchone()["s"]
+    assert seqs == list(range(1, 201))
+    assert AuditLog(clean_db).verify() == (True, None)
 
 
-def test_reopen_tampered_log_does_not_heal(tmp_path):
-    path = tmp_path / "audit.jsonl"
-    _seed(path)
-    lines, bad = _edit_detail(_lines(path))
-    _write_lines(path, lines)
-
-    reopened = AuditLog(path)
-    reopened.append("a", "case.view", "case-1", {})
-    assert reopened.verify() == (False, bad)
-
-
-def test_head_tracks_last_record(tmp_path):
-    log = AuditLog(tmp_path / "audit.jsonl")
+def test_append_joins_bound_transaction(log, clean_db):
+    with clean_db.connection() as conn, bound(conn):
+        log.append("a", "x", "t", {})
+        assert log.head()[0] == 1  # visible inside the transaction
+        conn.rollback()
+    assert log.read() == []
     assert log.head() == (0, GENESIS_HASH)
-    rec = log.append("a", "case.view", "case-1", {})
-    assert log.head() == (1, rec["hash"])
-    assert AuditLog(tmp_path / "audit.jsonl").head() == (1, rec["hash"])
-    assert log.verify(expected_head=(1, rec["hash"])) == (True, None)
 
 
-def test_fresh_instance_truncation_detected_with_expected_head(tmp_path):
-    path = tmp_path / "audit.jsonl"
-    log = _seed(path, n=5)
-    anchor = log.head()  # published to WORM storage in production
-    assert anchor[0] == 5
-    _write_lines(path, _lines(path)[:3])
-
-    fresh = AuditLog(path)
-    assert fresh.verify(expected_head=anchor) == (False, 5)
-
-    # After a restart and new appends, the shortened chain must not become canonical.
-    fresh.append("a", "case.view", "case-x", {})
-    fresh.append("a", "case.view", "case-y", {})
-    assert fresh.verify(expected_head=anchor) == (False, 5)
-
-
-def test_fresh_instance_without_anchor_cannot_detect_truncation(tmp_path):
-    # Documents the limit: tail truncation before this instance existed is only
-    # detectable against an external anchor.
-    path = tmp_path / "audit.jsonl"
-    _seed(path, n=5)
-    _write_lines(path, _lines(path)[:3])
-    assert AuditLog(path).verify() == (True, None)
+def test_export_writes_canonical_jsonl(log, database_url, tmp_path):
+    for i in range(3):
+        log.append("a", "x", f"t{i}", {"amount": Decimal("1.5"), "i": i})
+    out = tmp_path / "audit.jsonl"
+    assert export_audit(database_url, out) == 3
+    lines = out.read_text(encoding="utf-8").split("\n")
+    assert lines.pop() == ""
+    expected = list(reversed(log.read()))
+    assert lines == [canonical_json(r).decode() for r in expected]
+    prev = GENESIS_HASH
+    for line in lines:
+        rec = json.loads(line)
+        assert rec["prev_hash"] == prev and rec["hash"] == _hash_of(rec)
+        prev = rec["hash"]
 
 
-def test_partial_last_line_does_not_swallow_next_record(tmp_path):
-    path = tmp_path / "audit.jsonl"
-    _seed(path, n=3)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write('{"seq":4,"ts":"2026-')  # crash mid-write: no trailing newline
-
-    reopened = AuditLog(path)
-    rec = reopened.append("a", "case.view", "case-1", {"after": "crash"})
-
-    lines = _lines(path)
-    assert len(lines) == 5
-    assert lines[3] == '{"seq":4,"ts":"2026-'
-    stored = json.loads(lines[4])
-    assert stored == rec
-    body = {k: v for k, v in stored.items() if k != "hash"}
-    assert stored["hash"] == hashlib.sha256(canonical_json(body)).hexdigest()
-    assert reopened.verify() == (False, 4)
+def test_append_rejects_float_and_nul(log):
+    for bad in ({"score": 0.5}, {"a": {"b": [1, 2.0]}}, {"note": "a\x00b"},
+                {"a": {"k\x00": "v"}}, {"a": ["ok", {"b": "x\x00"}]}):
+        with pytest.raises(ValueError):
+            log.append("a", "x", "t", bad)
+    assert log.read() == []
+    assert log.head() == (0, GENESIS_HASH)
 
 
-def test_unicode_line_separator_in_detail_verifies(tmp_path):
-    log = AuditLog(tmp_path / "audit.jsonl")
-    log.append("a", "case.note", "case-1", {"note": "line\u2028sep\u2029para é"})
-    log.append("a", "case.note", "case-1", {"note": "ok"})
+def _tamper(tamper, seq):
+    with tamper() as conn:
+        conn.execute("UPDATE audit_log SET detail = '{\"i\":999}' WHERE seq = %s", (seq,))
+
+
+def test_incremental_verify_misses_old_row_edit_until_forced(log, tamper):
+    _seed(log, 3)
     assert log.verify() == (True, None)
+    _tamper(tamper, 2)
+    log.append("a", "x", "t", {})  # head moves: incremental scan covers only seq 4
+    assert log.verify() == (True, None)  # documented limitation
+    assert log.verify(force=True) == (False, 2)
+    log.append("a", "x", "t", {})
+    assert log._cache[1][0] is False and log._cache[1][1] == 2  # cached result is bad
+    assert log.verify() == (False, 2)
 
 
-@pytest.mark.parametrize("key", ["token", "Authorization", "PASSWORD", "Secret"])
-def test_append_rejects_secret_detail_keys(tmp_path, key):
-    path = tmp_path / "audit.jsonl"
-    log = AuditLog(path)
-    with pytest.raises(ValueError):
-        log.append("a", "auth.login", "user-1", {key: "x"})
-    assert not path.exists() or path.read_text() == ""
+def test_bad_result_is_sticky_without_rescanning(log, tamper):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    log.append("a", "x", "t", {})
+    _tamper(tamper, 4)
+    log.append("a", "x", "t", {})  # head moves; the incremental scan sees the bad row 4
+    assert log.verify() == (False, 4)
+    scans = []
+    real = log._scan
+
+    def counting(*args, **kw):
+        scans.append(args)
+        return real(*args, **kw)
+
+    log._scan = counting
+    for _ in range(3):
+        log.append("a", "x", "t", {})
+        assert log.verify() == (False, 4)  # a broken chain cannot heal by appending
+    assert scans == []  # and the request path never rescans
+    assert log.verify(force=True) == (False, 4)
+    assert len(scans) == 1  # only a forced scan does
 
 
-def test_read_newest_first_with_before_and_limit(tmp_path):
-    log = AuditLog(tmp_path / "a.jsonl")
-    for i in range(5):
-        log.append("u", "act", f"t{i}", {})
-    assert [r["seq"] for r in log.read()] == [5, 4, 3, 2, 1]
-    assert [r["seq"] for r in log.read(limit=2)] == [5, 4]
-    assert [r["seq"] for r in log.read(limit=2, before=4)] == [3, 2]
-    assert log.read(before=1) == []
+def test_cache_is_bounded_not_per_row(log):
+    _seed(log, 5)
+    assert log.verify() == (True, None)
+    state = log._cache[1]
+    assert not any(isinstance(x, (list, tuple, dict, set)) for x in state)
+    assert (state[0], state[1]) == (True, None)
+    log.append("a", "x", "t", {})
+    assert log.verify() == (True, None)
+    assert log._cache[1][2:] == (6, log.head()[1])
+    # anchors earlier than the cached count are still checked (against the stored row)
+    first = log.read(limit=200)[-1]
+    assert log.verify(expected_head=(1, first["hash"])) == (True, None)
+    assert log.verify(expected_head=(1, "f" * 64)) == (False, 1)
+    assert log.verify(expected_head=(99, "f" * 64)) == (False, 99)
 
 
-def test_read_limit_bounds(tmp_path):
-    log = AuditLog(tmp_path / "a.jsonl")
-    with pytest.raises(ValueError):
-        log.read(limit=0)
-    with pytest.raises(ValueError):
-        log.read(limit=201)
+def test_periodic_full_verify_detects_old_row_edit(log, tamper):
+    import time
+
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    _tamper(tamper, 2)
+    log.append("a", "x", "t", {})
+    assert log.verify() == (True, None)
+    stop = log.start_periodic_verify(0.05)
+    try:
+        deadline = time.monotonic() + 3
+        while log.verify() != (False, 2) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert log.verify() == (False, 2)
+    finally:
+        stop()
+
+
+def test_periodic_verify_thread_stops_and_survives_errors(log):
+    import threading
+
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    log.verify = boom
+    stop = log.start_periodic_verify(0.01)
+    assert any(t.name == "audit-full-verify" for t in threading.enumerate())
+    stop()
+    assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
+
+
+def test_stale_good_forced_scan_cannot_erase_bad_result(log, tamper):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    started = log._generation
+    head = log.head()
+    stale_good = log._scan()  # a forced scan read rows 1..3 before the edit
+    assert stale_good[0]
+    _tamper(tamper, 2)  # inside the stale scan's coverage
+    assert log.verify(force=True) == (False, 2)  # a newer scan caches the bad result
+    log._swap_forced(head, stale_good, started)
+    assert log._cache[1][0] is False and log._cache[1][1] == 2  # not erased by the swap
+    assert log.verify() == (False, 2)
+
+
+def test_relabeled_kind_fails_verify(log, tamper):
+    _seed(log, 2)
+    log.append("sup", "disposition", "case-x", {"outcome": 200, "to_state": "confirmed"})
+    log.append("sup", "read_case", "case-y", {"outcome": 200})
+    assert log.verify(force=True) == (True, None)
+    with tamper() as conn:  # hide the disposition from the default Changes tab
+        conn.execute("UPDATE audit_log SET kind = 'read' WHERE seq = 3")
+    assert log.verify(force=True) == (False, 3)
+    assert AuditLog(log._pool).verify() == (False, 3)
+
+
+def test_relabeled_kind_on_new_row_fails_incremental_verify(log, tamper):
+    _seed(log, 2)
+    assert log.verify() == (True, None)
+    log.append("sup", "disposition", "case-x", {"outcome": 200, "to_state": "confirmed"})
+    with tamper() as conn:
+        conn.execute("UPDATE audit_log SET kind = 'read' WHERE seq = 3")
+    assert log.verify() == (False, 3)  # incremental scan of the newly appended row
+
+
+def test_audit_log_rejects_update_and_delete(log, clean_db):
+    _seed(log, 2)
+    for statement in ("UPDATE audit_log SET actor = 'x' WHERE seq = 1",
+                      "UPDATE audit_log SET kind = 'read' WHERE seq = 1",
+                      "DELETE FROM audit_log WHERE seq = 2"):
+        with pytest.raises(psycopg.errors.Error, match="append-only"), clean_db.connection() as conn:
+            conn.execute(statement)
+    assert log.verify(force=True) == (True, None)
+    log.append("a", "x", "t", {})  # appends are unaffected
+    assert log.head()[0] == 3

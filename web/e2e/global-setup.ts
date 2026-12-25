@@ -33,8 +33,19 @@ function kill(child: ChildProcess) {
   }
 }
 
+const MISSING_URL = "DATABASE_URL is not set: start Postgres with 'docker compose up -d db'";
+
+/** The server URL with its database name replaced (the e2e suite owns `audit_e2e`). */
+function e2eDatabaseUrl(base: string): string {
+  const url = new URL(base);
+  url.pathname = "/audit_e2e";
+  return url.toString();
+}
+
 /** Builds data in a temp dir, starts both servers, returns the teardown. */
 export default async function globalSetup() {
+  if (!process.env.DATABASE_URL) throw new Error(MISSING_URL);
+  const databaseUrl = e2eDatabaseUrl(process.env.DATABASE_URL);
   for (const url of [`${API}/me`, `${SITE}/`]) {
     const up = await fetch(url, { redirect: "manual" }).then(() => true, () => false);
     if (up) throw new Error(`${url} already answers; stop the other server before running e2e`);
@@ -45,6 +56,10 @@ export default async function globalSetup() {
   py("-m", "scripts.synth", "--out", "out/synth");
   py("-m", "detection.run", "--input", "out/synth", "--out", "out/runs");
   py("-m", "scripts.dev_tokens", "--out", "out/dev");
+  // Fresh database for every run (db.reset creates audit_e2e if absent; dev only).
+  execFileSync(PYTHON, ["-m", "db.reset", "--url", databaseUrl], {
+    cwd: dir, env: { ...env, APP_ENV: "dev" }, stdio: "inherit",
+  });
 
   const read = (f: string) => readFileSync(path.join(dir, "out", "dev", f), "utf8");
   const children: ChildProcess[] = [];
@@ -55,8 +70,9 @@ export default async function globalSetup() {
     children.push(child);
   };
 
-  start("api", UVICORN, ["api.main:dev_app", "--factory", "--host", "127.0.0.1", "--port", "8765"], dir, {
+  start("api", UVICORN, ["api.main:dev_app", "--factory", "--host", "127.0.0.1", "--port", "8765", "--workers", "2"], dir, {
     APP_ENV: "dev",
+    DATABASE_URL: databaseUrl,
     DEV_INPUT_DIR: path.join(dir, "out", "synth"),
     DEV_JWT_PUBLIC_KEY: read("dev_public.txt"),
     DEV_USERS: read("users.json"),
