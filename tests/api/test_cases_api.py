@@ -532,6 +532,24 @@ def test_seed_is_idempotent_under_concurrent_start(dev_env, clean_db):
     assert count() == len(dev_env.findings)
 
 
+def test_dev_app_refuses_stale_source_data(dev_env):
+    from detection.run import load_inputs, run_detection, write_run
+    from scripts.synth import generate
+
+    with TestClient(dev_app()):
+        pass
+    other = Path("out/synth2")
+    other.mkdir()
+    for name, df in generate(8).items():
+        df.to_csv(other / f"{name}.csv", index=False)
+    newer = run_detection(load_inputs(other))
+    newer.manifest["started_at"] = "2999-01-01T00:00:00+00:00"
+    assert newer.manifest["input_sha256"] != dev_env.manifest["input_sha256"]
+    write_run(newer, Path("out/runs"))
+    with pytest.raises(RuntimeError, match="stored source data does not match"):
+        dev_app()
+
+
 def test_dev_app_serves_evidence(dev_env):
     c = TestClient(dev_app())
     tokens = json.loads(Path("out/dev/tokens.json").read_text())

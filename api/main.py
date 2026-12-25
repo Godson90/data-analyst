@@ -450,15 +450,20 @@ def dev_app() -> FastAPI:
         with pool.connection() as lock_conn:
             lock_conn.execute("SELECT pg_advisory_lock(%s)", (SOURCE_LOAD_LOCK_ID,))
             try:
-                if read_manifest(pool) is None:
+                stored = read_manifest(pool)
+                run_manifest = json.loads((run_dir / "manifest.json").read_text())
+                if stored is not None and stored.get("input_sha256") != run_manifest.get(
+                        "input_sha256"):
+                    raise RuntimeError(
+                        "stored source data does not match the newest detection run: "
+                        "run python -m db.reset (dev) or python -m db.load_inputs")
+                if stored is None:
                     input_dir = os.environ.get("DEV_INPUT_DIR")
                     if not input_dir:
                         raise RuntimeError(
                             "DEV_INPUT_DIR must point at the CSVs the detection run used")
                     try:
-                        load_inputs_to_db(
-                            pool, Path(input_dir),
-                            json.loads((run_dir / "manifest.json").read_text()))
+                        load_inputs_to_db(pool, Path(input_dir), run_manifest)
                     except InputMismatch as exc:
                         raise RuntimeError(
                             f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
