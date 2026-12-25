@@ -17,7 +17,7 @@ function pagesFor(roles: readonly string[]): { label: string; href: string }[] {
     { label: "Dashboard", href: "/" },
     ...(has("auditor") || has("supervisor") ? [{ label: "My queue", href: "/queue" }] : []),
     ...(readsAll ? [{ label: "All cases", href: "/cases" }] : []),
-    { label: "Referrals", href: "/referrals" },
+    ...(readsAll ? [{ label: "Referrals", href: "/referrals" }] : []),
     { label: "Analytics", href: "/analytics" },
     { label: "Vendors", href: "/vendors" },
     ...(readsAll ? [{ label: "Audit log", href: "/audit" }] : []),
@@ -43,14 +43,15 @@ export async function GET(request: Request) {
     for (const c of cases) {
       const short = ids.get(c.case_id) ?? c.case_id.slice(0, 8);
       const name = c.vendor_name ?? "";
-      if ([short, name, c.rule_id].some((s) => s.toLowerCase().includes(q))) {
+      if ([short, name, c.rule_id, c.entity_key].some((s) => s.toLowerCase().includes(q))) {
         caseMatches.push({
           type: "case",
           label: `${short} · ${name || c.entity_key} · ${c.rule_id}`,
           href: `/cases/${encodeURIComponent(c.case_id)}`,
         });
       }
-      if (c.vendor_name && !vendors.has(c.entity_key) && name.toLowerCase().includes(q)) {
+      if (c.vendor_name && !vendors.has(c.entity_key) &&
+          [name, c.entity_key].some((s) => s.toLowerCase().includes(q))) {
         vendors.set(c.entity_key, {
           type: "vendor",
           label: `${c.vendor_name} (${c.entity_key})`,

@@ -39,7 +39,7 @@ export function navSections(roles: readonly string[]): NavSection[] {
       ? [{ id: "queue", label: "My queue", href: "/queue", icon: InboxIcon }]
       : []),
     ...(readsAll ? [{ id: "cases", label: "All cases", href: "/cases", icon: FolderIcon }] : []),
-    { id: "referrals", label: "Referrals", href: "/referrals", icon: GavelIcon },
+    ...(readsAll ? [{ id: "referrals", label: "Referrals", href: "/referrals", icon: GavelIcon }] : []),
   ];
   const insight: NavItem[] = [
     { id: "analytics", label: "Analytics", href: "/analytics", icon: BarChart3Icon },

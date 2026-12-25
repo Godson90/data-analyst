@@ -2,19 +2,29 @@ import { expect, test as base, type Locator, type Page } from "@playwright/test"
 
 /** Genuine dev-only noise that may be ignored; each entry must say why. Nothing else is allowed. */
 const ALLOWED: RegExp[] = [
-  // The browser logs this for the 404 document itself; the not-found spec asserts that 404 on purpose.
-  /^console\.error: Failed to load resource: the server responded with a status of 404/,
   // React 19 dev-only warning about next-themes' inline theme script (next-themes 0.4.6 renders a <script>
   // in a client provider). The script is server-rendered and does run (the theme applies before paint),
   // and the warning does not occur in production builds. Remove when next-themes ships the fix.
   /^console\.error: Encountered a script tag while rendering React component/,
 ];
 
+/** Document paths of deliberate 404 navigations in the running test (workers run one test at a time). */
+const expectedNotFound = new Set<string>();
+
 /**
  * `test` with a gate: any uncaught page error, console error, or hydration warning
  * seen during a test fails it.
  */
-export const test = base.extend<{ errorGate: void }>({
+export const test = base.extend<{ errorGate: void; expectNotFound: (path: string) => void }>({
+  /**
+   * Declare a deliberate 404 navigation: the browser's "Failed to load resource ... 404" console error
+   * is allowed only for that document path, in that test.
+   */
+  expectNotFound: async ({}, use) => {
+    // eslint-disable-next-line react-hooks/rules-of-hooks -- Playwright's `use`, not React's
+    await use((path) => expectedNotFound.add(path));
+    expectedNotFound.clear();
+  },
   errorGate: [
     async ({ page }, use) => {
       const seen: string[] = [];
@@ -22,6 +32,7 @@ export const test = base.extend<{ errorGate: void }>({
       page.on("console", (m) => {
         const text = m.text();
         if (m.type() === "error" || (m.type() === "warning" && /hydrat/i.test(text))) {
+          if (/status of 404/.test(text) && expectedNotFound.has(new URL(m.location().url || "http://x").pathname)) return;
           seen.push(`console.${m.type()}: ${text.slice(0, 600)}`);
         }
       });

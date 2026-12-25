@@ -192,11 +192,15 @@ def create_app(
                             content={"detail": "Internal error; no change was made"})
 
     def audit_change(p: Principal, action: str, target: str, **extra):
-        """Store hook: writes the 200 record under the store lock, before the change applies."""
+        """Store hook: writes the 200 record under the store lock, before the change applies.
+
+        A callable extra is resolved against the locked case, so values that depend on
+        current state are read inside the lock."""
         def hook(case: Case) -> None:
             try:
+                resolved = {k: v(case) if callable(v) else v for k, v in extra.items()}
                 audit.append(p.user_id, action, audit_target(target),
-                             {"outcome": 200, "from_state": case.state.value, **extra})
+                             {"outcome": 200, "from_state": case.state.value, **resolved})
             except Exception as exc:  # any audit failure must veto the change
                 raise AuditWriteError("audit write failed") from exc
         return hook
@@ -291,7 +295,7 @@ def create_app(
             updated = store.reassign(
                 case_id, body.assignee, p.user_id,
                 audit=audit_change(p, "assignment", case_id,
-                                   **{"from": sorted(case.assignees), "to": body.assignee}),
+                                   **{"from": lambda c: sorted(c.assignees), "to": body.assignee}),
             )
         except AuditWriteError:
             return internal_error()

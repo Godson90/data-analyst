@@ -72,7 +72,9 @@ export function ActionBar({
     function onKeyDown(e: KeyboardEvent) {
       const k = keys.current;
       if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || k.dismissing || isTyping(e.target)) return;
-      if (e.target instanceof Element && e.target.closest('[role="menu"]')) return; // e.g. the Reassign menu
+      // Not while a menu (e.g. Reassign) or a dialog (e.g. the "?" help) has the keys. The dismiss
+      // dialog is covered by `dismissing` above and keeps its own typing.
+      if (e.target instanceof Element && e.target.closest('[role="menu"], [role="dialog"], [role="alertdialog"]')) return;
       const pressed = e.key.toLowerCase();
       if (pressed === "c" && k.canConfirm) k.onAction(CONFIRM);
       else if (pressed === "f" && k.canFollowUp) k.onAction(FOLLOW_UP);

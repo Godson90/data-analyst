@@ -166,6 +166,28 @@ def test_supervisor_reassigns_and_old_assignee_loses_access(client_ev, auth, cas
     assert client_ev.get(url, headers=auth("auditor-2", "auditor")).status_code == 200
 
 
+def test_reassign_audit_records_from_and_to(client_ev, auth, audit, case_ids):
+    r = _assign(client_ev, auth("sup-1", "supervisor"), case_ids["a1"], "auditor-2")
+    assert r.status_code == 200
+    rec = [x for x in audit.read(limit=50) if x["action"] == "assignment"][-1]
+    assert rec["detail"]["from"] == ["auditor-1"]
+    assert rec["detail"]["to"] == "auditor-2"
+
+
+def test_reassign_audit_failure_vetoes_change(client_ev, auth, audit, case_ids, store, monkeypatch):
+    real = AuditLog.append
+
+    def boom(self, actor, action, target, detail):
+        if action == "assignment":
+            raise OSError("disk full")
+        return real(self, actor, action, target, detail)
+
+    monkeypatch.setattr(AuditLog, "append", boom)
+    r = _assign(client_ev, auth("sup-1", "supervisor"), case_ids["a1"], "auditor-2")
+    assert r.status_code == 500
+    assert store.get(case_ids["a1"]).assignees == {"auditor-1"}
+
+
 def test_auditor_cannot_reassign(client_ev, auth, case_ids):
     r = _assign(client_ev, auth("auditor-1", "auditor"), case_ids["a1"], "auditor-2")
     assert r.status_code == 403

@@ -73,10 +73,11 @@ describe("(app) layout", () => {
     ]);
     render(await AppLayout({ children: child }));
     expect(screen.getByText("page body")).toBeTruthy();
-    for (const label of ["Dashboard", "My queue", "Referrals", "Analytics", "Vendors"]) {
+    for (const label of ["Dashboard", "My queue", "Analytics", "Vendors"]) {
       expect(screen.getAllByText(label).length).toBeGreaterThan(0);
     }
     expect(screen.queryByText("All cases")).toBeNull();
+    expect(screen.queryByText("Referrals")).toBeNull();
     expect(screen.queryByText("Audit log")).toBeNull();
     expect(screen.getByText("2")).toBeTruthy();
     expect(screen.getByText(/Dana R\. · Auditor/)).toBeTruthy();

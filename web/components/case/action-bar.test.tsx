@@ -137,4 +137,20 @@ describe("<ActionBar>", () => {
     expect((reason as HTMLTextAreaElement).value).toBe("c");
     expect(onAction).not.toHaveBeenCalled();
   });
+
+  it("ignores C, D and F while another dialog (such as the ? help) has focus", () => {
+    const onAction = vi.fn();
+    render(<ActionBar case={makeCase()} me={auditor1} users={users} onAction={onAction} />);
+    const help = document.createElement("div");
+    help.setAttribute("role", "dialog");
+    const inner = document.createElement("button");
+    help.appendChild(inner);
+    document.body.appendChild(help);
+    for (const key of ["c", "f", "d"]) fireEvent.keyDown(inner, { key });
+    expect(onAction).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: /not an exception/i })).toBeNull();
+    help.remove();
+    fireEvent.keyDown(document.body, { key: "c" });
+    expect(onAction).toHaveBeenCalledTimes(1);
+  });
 });

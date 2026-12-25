@@ -80,9 +80,10 @@ test("two-person rule visible", async ({ page }) => {
   await expect(statePill(page, "Referral approved")).toBeVisible();
 });
 
-test("other auditor cannot open the case", async ({ page }) => {
+test("other auditor cannot open the case", async ({ page, expectNotFound }) => {
   const path = await openFirstOpenCase(page);
   await switchUser(page, "auditor-2");
+  expectNotFound(path);
   const res = await page.goto(path);
   expect(res?.status()).toBe(404);
   await expect(page.getByText("This page could not be found")).toBeVisible();
@@ -107,7 +108,26 @@ test("command palette jumps to a case", async ({ page }) => {
   await search.fill(label);
   await page.getByRole("option").filter({ hasText: label }).first().click();
   await page.waitForURL(/\/cases\/[0-9a-f]{64}/);
-  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: /^Potential / })).toBeVisible();
+});
+
+test("navigating away sends a pending action at once", async ({ page }) => {
+  const dialogs: string[] = [];
+  page.on("dialog", (d) => {
+    dialogs.push(d.message());
+    void d.dismiss();
+  });
+  const path = await openFirstOpenCase(page);
+  const toast = page.locator("[data-sonner-toast]").first();
+  await pressUntil(page, "c", toast);
+  await expect(toast).toContainText("Confirmed");
+  await page.getByRole("link", { name: "Dashboard" }).locator("visible=true").first().click();
+  await page.waitForURL((u) => u.pathname === "/");
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+  await page.reload(); // nothing unsent, so no leave-page prompt
+  await page.goto(path);
+  await expect(statePill(page, "Confirmed")).toBeVisible();
+  expect(dialogs, "leave-page prompts").toEqual([]);
 });
 
 test("audit log shows chain verified for supervisor", async ({ page }) => {

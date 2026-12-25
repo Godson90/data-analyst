@@ -6,6 +6,7 @@ import { Forbidden } from "@/components/forbidden";
 import { Notice } from "@/components/notice";
 import { CaseTable } from "@/components/queue/case-table";
 import { loadCases, loadUserNames } from "@/components/queue/load";
+import { getMe } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const TABS = [
@@ -17,6 +18,9 @@ export default async function ReferralsPage({ searchParams }: PageProps<"/referr
   await connection();
   const sp = await searchParams;
   const tab = TABS.find((t) => t.id === sp.tab) ?? TABS[0];
+  const me = await getMe().catch(() => null);
+  // Referrals are for supervisors and oversight; the API enforces access, this is the polite page.
+  if (me && !me.roles.some((r) => r === "supervisor" || r === "oversight")) return <Forbidden what="referrals" />;
   const [res, names] = await Promise.all([loadCases(), loadUserNames()]);
   if (!res.ok && res.forbidden) return <Forbidden what="referrals" />;
   const counts = res.ok
