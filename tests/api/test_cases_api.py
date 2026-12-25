@@ -424,7 +424,7 @@ def synth_dir(tmp_path_factory):
 
 
 @pytest.fixture
-def dev_env(monkeypatch, tmp_path, synth_dir, clean_db):
+def dev_env(monkeypatch, tmp_path, synth_dir, clean_db, database_url):
     """cwd = tmp_path with out/synth copied in, a detection run and dev tokens written."""
     import shutil
 
@@ -437,6 +437,7 @@ def dev_env(monkeypatch, tmp_path, synth_dir, clean_db):
     write_run(result, Path("out/runs"))
     dev_tokens(["--out", "out/dev"])
     monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("DATABASE_URL", database_url)
     monkeypatch.setenv("DEV_INPUT_DIR", "out/synth")
     monkeypatch.setenv("DEV_JWT_PUBLIC_KEY", Path("out/dev/dev_public.txt").read_text())
     monkeypatch.setenv("DEV_USERS", Path("out/dev/users.json").read_text())
@@ -486,6 +487,49 @@ def test_dev_app_requires_input_dir(dev_env, monkeypatch):
     monkeypatch.delenv("DEV_INPUT_DIR")
     with pytest.raises(RuntimeError, match="DEV_INPUT_DIR"):
         dev_app()
+
+
+def test_dev_app_requires_database_url(dev_env, monkeypatch):
+    monkeypatch.delenv("DATABASE_URL")
+    with pytest.raises(RuntimeError, match="DATABASE_URL must point at the dev Postgres database"):
+        dev_app()
+
+
+def test_seed_is_idempotent_under_concurrent_start(dev_env, clean_db):
+    barrier = threading.Barrier(2)
+    apps, errors = [], []
+
+    def start():
+        try:
+            barrier.wait()
+            apps.append(dev_app())
+        except Exception as exc:  # noqa: BLE001 - surfaced by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=start) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and len(apps) == 2
+
+    def count():
+        with clean_db.connection() as conn:
+            return conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"]
+
+    assert count() == len(dev_env.findings)
+    tokens = json.loads(Path("out/dev/tokens.json").read_text())
+    h = {"Authorization": f"Bearer {tokens['supervisor-1']}"}
+    with TestClient(apps[0]) as c:
+        case_id = c.get("/cases", headers=h).json()[0]["case_id"]
+        r = c.post(f"/cases/{case_id}/disposition", headers=h,
+                   json={"state": "confirmed", "reason": "ok"})
+        assert r.status_code == 200
+    with TestClient(apps[1]):
+        pass
+    with TestClient(dev_app()) as c3:
+        assert c3.get(f"/cases/{case_id}", headers=h).json()["state"] == "confirmed"
+    assert count() == len(dev_env.findings)
 
 
 def test_dev_app_serves_evidence(dev_env):

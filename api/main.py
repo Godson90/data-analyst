@@ -20,6 +20,8 @@ import json
 import logging
 import os
 import re
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -36,12 +38,15 @@ from api.cases import Case, CaseState, CaseStore, InvalidTransition
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
 from api.users import UserDirectory
+from db.migrate import migrate
 from db.pool import make_pool
+from db.source import load_inputs_to_db, read_manifest
 
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
 DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
 NOT_FOUND = {"detail": "Case not found"}
+SOURCE_LOAD_LOCK_ID = 7262002  # serializes first-start source load + case seeding
 LOG = logging.getLogger(__name__)
 CASE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 FIXED_TARGETS = frozenset({"cases", "users", "stats", "audit", "me"})  # non-case audit targets
@@ -166,9 +171,11 @@ def create_app(
     *,
     evidence: EvidenceIndex | None = None,
     users: UserDirectory | None = None,
+    lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     users = users if users is not None else UserDirectory({})
-    app = FastAPI(title="State Audit Case API", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="State Audit Case API", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)
     app.state.verifier = verifier
     app.state.audit = audit
 
@@ -414,42 +421,70 @@ def _newest_run(runs_dir: Path) -> Path:
 def dev_app() -> FastAPI:
     """Local development app: ``APP_ENV=dev uvicorn api.main:dev_app --factory``.
 
-    Needs ``DEV_INPUT_DIR`` (the CSVs the run was computed from; verified against the
-    newest run's manifest) and ``DEV_JWT_PUBLIC_KEY`` (PEM). ``DEV_USERS`` (JSON user
-    directory) defaults to the four dev users from ``scripts.dev_tokens``. Cases are
-    assigned round-robin to the directory's auditors. Refuses to start outside dev.
+    Needs ``DATABASE_URL`` (dev Postgres) and ``DEV_JWT_PUBLIC_KEY`` (PEM). Startup
+    migrates the database, then, under an advisory lock so several workers can start at
+    once, loads ``DEV_INPUT_DIR`` (verified against the newest run's manifest) into the
+    ``src_*`` tables if they are empty and seeds the cases that are absent, assigned
+    round-robin to the auditors in ``DEV_USERS`` (JSON user directory; defaults to the
+    four dev users from ``scripts.dev_tokens``). Refuses to start outside dev.
     """
     if os.environ.get("APP_ENV") != "dev":
         raise RuntimeError("dev_app() runs only with APP_ENV=dev")
-    from api.evidence import InputMismatch, verify_inputs
-    from detection.run import load_inputs, read_findings
+    from api.evidence import InputMismatch
+    from detection.run import read_findings
     from scripts.dev_tokens import DEV_USERS
 
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL must point at the dev Postgres database")
     public_key = os.environ.get("DEV_JWT_PUBLIC_KEY")
     if not public_key:
         raise RuntimeError("DEV_JWT_PUBLIC_KEY must hold the dev RSA public key (PEM)")
-    input_dir = os.environ.get("DEV_INPUT_DIR")
-    if not input_dir:
-        raise RuntimeError("DEV_INPUT_DIR must point at the CSVs the detection run used")
-    out = Path("out")
-    run_dir = _newest_run(out / "runs")
-    inputs = load_inputs(Path(input_dir))
-    try:
-        verify_inputs(inputs, json.loads((run_dir / "manifest.json").read_text()))
-    except InputMismatch as exc:
-        raise RuntimeError(f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
     users = UserDirectory.from_json(os.environ.get("DEV_USERS") or json.dumps(DEV_USERS))
+    run_dir = _newest_run(Path("out") / "runs")
     findings = read_findings(run_dir)
-    pool = make_pool(os.environ["DATABASE_URL"])
-    store = CaseStore.from_findings(
-        pool, findings, _assign_round_robin([f.finding_id for f in findings], users.auditors())
-    )
-    verifier = JwtVerifier(
-        public_key,
-        audience=os.environ.get("DEV_JWT_AUDIENCE", "api://state-audit-dev"),
-        issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
-    )
+
+    pool = make_pool(database_url)
+    try:
+        migrate(pool)
+        with pool.connection() as lock_conn:
+            lock_conn.execute("SELECT pg_advisory_lock(%s)", (SOURCE_LOAD_LOCK_ID,))
+            try:
+                if read_manifest(pool) is None:
+                    input_dir = os.environ.get("DEV_INPUT_DIR")
+                    if not input_dir:
+                        raise RuntimeError(
+                            "DEV_INPUT_DIR must point at the CSVs the detection run used")
+                    try:
+                        load_inputs_to_db(
+                            pool, Path(input_dir),
+                            json.loads((run_dir / "manifest.json").read_text()))
+                    except InputMismatch as exc:
+                        raise RuntimeError(
+                            f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
+                store = CaseStore.from_findings(
+                    pool, findings,
+                    _assign_round_robin([f.finding_id for f in findings], users.auditors()))
+            finally:
+                lock_conn.execute("SELECT pg_advisory_unlock(%s)", (SOURCE_LOAD_LOCK_ID,))
+                lock_conn.commit()
+        evidence = EvidenceIndex.from_db(pool)
+        verifier = JwtVerifier(
+            public_key,
+            audience=os.environ.get("DEV_JWT_AUDIENCE", "api://state-audit-dev"),
+            issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
+        )
+    except BaseException:
+        pool.close()
+        raise
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            pool.close()
+
     return create_app(
-        store, AuditLog(pool), verifier,
-        evidence=EvidenceIndex(inputs), users=users,
+        store, AuditLog(pool), verifier, evidence=evidence, users=users, lifespan=lifespan
     )
