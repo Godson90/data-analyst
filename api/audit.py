@@ -130,6 +130,7 @@ class AuditLog:
         self._pool = pool
         self._cache_lock = threading.Lock()
         self._cache: tuple[tuple[int, str], tuple[bool, int | None, list[str]]] | None = None
+        self._generation = 0  # incremented on every cache write (under _cache_lock)
 
     def _connection(self):
         """A context manager yielding the bound connection (no commit) or a pooled one."""
@@ -234,19 +235,19 @@ class AuditLog:
         verified is invisible to the incremental check until the next forced scan; a bad
         incremental result is re-derived by a full scan. ``force=True`` rescans the whole
         chain without holding the cache lock and replaces the cache (a bad result always
-        wins; a good one only if it covers at least as many rows). Production runs a forced
+        wins; a good one replaces it only if there is no cache, or the cache is good and
+        the new result covers at least as many rows, or the cache is bad and unchanged since
+        the forced scan began, so a stale good scan never erases a newer bad result). Production runs a forced
         scan every ``AUDIT_FULL_VERIFY_SECONDS`` (see :meth:`start_periodic_verify`), which
         bounds how long such an edit can go unseen. Scheduled integrity and anchor checks
         should use ``force=True``.
         """
         head = self.head()
         if force:
-            full = self._scan()
             with self._cache_lock:
-                cached = self._cache[1] if self._cache is not None else None
-                if not full[0] or cached is None or not cached[0] or len(full[2]) >= len(cached[2]):
-                    self._cache = (head, full)
-                result = self._cache[1]
+                started = self._generation
+            full = self._scan()
+            result = self._swap_forced(head, full, started)
         else:
             with self._cache_lock:
                 if self._cache is None or self._cache[0] != head:
@@ -259,6 +260,7 @@ class AuditLog:
                     else:
                         result = self._scan()
                     self._cache = (head, result)
+                    self._generation += 1
                 result = self._cache[1]
         ok, bad, hashes = result
         if not ok:
@@ -272,6 +274,20 @@ class AuditLog:
             if len(hashes) < seq or hashes[seq - 1] != digest:
                 return False, seq
         return True, None
+
+    def _swap_forced(self, head, full, started: int):
+        """Install a forced full scan taken when the cache generation was ``started``."""
+        with self._cache_lock:
+            cached = self._cache[1] if self._cache is not None else None
+            if (
+                not full[0]
+                or cached is None
+                or (cached[0] and len(full[2]) >= len(cached[2]))
+                or (not cached[0] and self._generation == started)
+            ):
+                self._cache = (head, full)
+                self._generation += 1
+            return self._cache[1]
 
     def start_periodic_verify(self, interval: float) -> Callable[[], None]:
         """Run ``verify(force=True)`` every ``interval`` seconds (first run shortly after

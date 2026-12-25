@@ -267,7 +267,8 @@ def test_incremental_verify_misses_old_row_edit_until_forced(log, clean_db):
     assert log.verify() == (True, None)  # documented limitation
     assert log.verify(force=True) == (False, 2)
     log.append("a", "x", "t", {})
-    assert log.verify() == (False, 2)  # the cached result is now bad
+    assert log._cache[1][0] is False and log._cache[1][1] == 2  # cached result is bad
+    assert log.verify() == (False, 2)
 
 
 def test_bad_result_falls_back_to_full_scan(log, clean_db):
@@ -317,3 +318,19 @@ def test_periodic_verify_thread_stops_and_survives_errors(log):
     assert any(t.name == "audit-full-verify" for t in threading.enumerate())
     stop()
     assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
+
+
+def test_stale_good_forced_scan_cannot_erase_bad_result(log, clean_db):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    started = log._generation
+    head = log.head()
+    stale_good = log._scan()  # the forced scan read the rows before the edit
+    assert stale_good[0]
+    log.append("a", "x", "t", {})
+    _tamper(clean_db, 4)
+    log.append("a", "x", "t", {})
+    assert log.verify() == (False, 4)  # a request's incremental scan caches the bad result
+    log._swap_forced(head, stale_good, started)
+    assert log.verify() == (False, 4)
+    assert log._cache[1][0] is False
