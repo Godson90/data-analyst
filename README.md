@@ -11,6 +11,8 @@ See `docs/architecture.md` for the design and `docs/threat-model.md` for the thr
 ```
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
+docker compose up -d db   # Postgres 17 on 127.0.0.1:5433
+export DATABASE_URL=postgresql://audit:audit@127.0.0.1:5433/audit_test
 .venv/bin/pytest -q
 .venv/bin/ruff check .
 ```
