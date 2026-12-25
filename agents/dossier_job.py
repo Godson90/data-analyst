@@ -34,6 +34,8 @@ WORKER_GONE = "worker stopped responding"
 def record_failure(pool, audit: AuditLog, run_id: str, error: str) -> bool:
     """Mark the run failed and audit it once; never for a run that already has a dossier."""
     with pool.connection() as conn:
+        # Lock the run row first so the dossier check below sees a concurrent _store's commit.
+        conn.execute("SELECT 1 FROM agent_runs WHERE run_id = %s FOR UPDATE", (run_id,))
         row = conn.execute(
             "UPDATE agent_runs SET error = %s, updated_at = now() WHERE run_id = %s"
             " AND error IS NULL AND NOT EXISTS (SELECT 1 FROM dossiers WHERE run_id = %s)"
@@ -55,11 +57,29 @@ def record_expired(pool, audit: AuditLog, job_row: dict) -> None:
         record_failure(pool, audit, str(payload["run_id"]), WORKER_GONE)
 
 
-def _store(pool, audit: AuditLog, run_id: str, case_id: str, dossier: dict) -> None:
+class DuplicateClaimIds(ValueError):
+    pass
+
+
+def assert_unique_claim_ids(dossier: dict) -> None:
+    ids = [c["id"] for s in dossier["sections"] for c in s["claims"]]
+    dupes = sorted({i for i in ids if ids.count(i) > 1})
+    if dupes:
+        raise DuplicateClaimIds(f"duplicate claim ids in dossier: {dupes}")
+
+
+def _store(pool, audit: AuditLog, run_id: str, case_id: str, dossier: dict) -> bool:
+    """Insert the dossier and audit success, atomically, only while the run has no recorded
+    error (the run row is locked, so ``record_failure`` cannot interleave)."""
+    assert_unique_claim_ids(dossier)
     with pool.connection() as conn:
-        tokens = conn.execute(
-            "SELECT tokens_used FROM agent_runs WHERE run_id = %s FOR UPDATE", (run_id,)
-        ).fetchone()["tokens_used"]
+        run = conn.execute(
+            "SELECT tokens_used, error FROM agent_runs WHERE run_id = %s FOR UPDATE", (run_id,)
+        ).fetchone()
+        if run is None or run["error"] is not None:
+            log.warning("run %s has a recorded failure; dossier not stored", run_id)
+            return False
+        tokens = run["tokens_used"]
         inserted = conn.execute(
             "INSERT INTO dossiers (run_id, case_id, body, workpaper_md) VALUES (%s, %s, %s, %s)"
             " ON CONFLICT (run_id) DO NOTHING RETURNING run_id",
@@ -69,6 +89,7 @@ def _store(pool, audit: AuditLog, run_id: str, case_id: str, dossier: dict) -> N
             with bound(conn):
                 audit.append(WORKER_ACTOR, "dossier_run_succeeded", case_id,
                              {"outcome": 200, "run_id": run_id, "tokens": int(tokens)})
+        return inserted is not None
 
 
 def run_dossier(job: Job, deps: PipelineDeps) -> None:

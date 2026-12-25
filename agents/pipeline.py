@@ -2,7 +2,8 @@
 
 Agents only read (case-scoped, read-only tools) and draft claims. Code assigns claim ids,
 checks every citation, applies the Critic's verdicts, removes conclusions about the case,
-guards the language and renders the workpaper from supported claims only.
+guards the language and renders the workpaper from supported claims only, under the
+dossier section names.
 """
 
 from __future__ import annotations
@@ -23,7 +24,6 @@ from agents.gateway import Gateway
 from agents.grounding import SourceIndex, apply_verdicts, check_claims, guard_section
 from agents.tools import ToolClient, untrusted
 from api.audit import AuditLog, canonical_json
-from detection.language import AccusatoryLanguageError, assert_neutral
 from detection.models import Finding
 from mcp_servers.scope import load_scope
 
@@ -73,7 +73,8 @@ _STATUS = {"type": "string", "enum": ["supported", "unsupported", "removed"]}
 VERDICTS_SCHEMA = _object({"verdicts": {"type": "array", "items": _object(
     {"claim_id": _S, "status": _STATUS, "note": _S})}})
 OUTLINE_SCHEMA = _object({"sections": {"type": "array", "items": _object(
-    {"heading": _S, "claim_ids": {"type": "array", "items": _S}})}})
+    {"section": {"type": "string", "enum": list(SECTION_NAMES)},
+     "claim_ids": {"type": "array", "items": _S}})}})
 
 
 class RunState(TypedDict, total=False):
@@ -149,14 +150,6 @@ def _claim(d: dict) -> Claim:
     return Claim.model_validate({k: v for k, v in d.items() if k != "section"})
 
 
-def _neutral(text: str) -> bool:
-    try:
-        assert_neutral(text)
-    except AccusatoryLanguageError:
-        return False
-    return True
-
-
 def _set_step(pool, run_id: str, step: str) -> None:
     with pool.connection() as conn:
         conn.execute(
@@ -191,36 +184,22 @@ def _line(text: str) -> str:
 
 
 def render_workpaper(case_id: str, run_id: str, outline: list, supported: list) -> str:
-    """Markdown from supported claims' text and citations only; headings must be neutral."""
-    by_id = {c.id: (section, c) for section, c in supported}
-    lines = ["# Workpaper draft", "", f"Case {case_id} · Run {run_id}", "", BANNER, ""]
-    used: set[str] = set()
-
-    def emit(heading: str, ids: list[str]) -> None:
-        lines.extend([f"## {heading}", ""])
-        for i in ids:
-            used.add(i)
-            c = by_id[i][1]
-            lines.append(f"- {_line(c.text)} (Sources: {_refs(c)})")
-        lines.append("")
-
+    """Markdown from supported claims' text and citations only. Headings are the dossier
+    section names; the outline may only choose the order of each section's supported claims."""
+    order: dict[str, list[str]] = {n: [] for n in SECTION_NAMES}
     for sec in outline:
-        if not isinstance(sec, dict):
-            continue
-        ids = []
-        for i in sec.get("claim_ids") or []:
-            if i in by_id and i not in used and i not in ids:
-                ids.append(i)
+        if isinstance(sec, dict) and sec.get("section") in order:
+            order[sec["section"]].extend(str(i) for i in sec.get("claim_ids") or [])
+    lines = ["# Workpaper draft", "", f"Case {case_id} · Run {run_id}", "", BANNER, ""]
+    for name in SECTION_NAMES:
+        mine = {c.id: c for s, c in supported if s == name}
+        ids = list(dict.fromkeys(i for i in order[name] if i in mine))
+        ids += [i for i in mine if i not in ids]  # claims the outline left out still show
         if not ids:
             continue
-        heading = _line(str(sec.get("heading") or ""))
-        if not (0 < len(heading) <= 120 and _neutral(heading)):
-            heading = by_id[ids[0]][0]
-        emit(heading.lstrip("#").strip() or by_id[ids[0]][0], ids)
-    for name in SECTION_NAMES:  # supported claims the outline left out are still shown
-        rest = [c.id for s, c in supported if s == name and c.id not in used]
-        if rest:
-            emit(name, rest)
+        lines.extend([f"## {name}", ""])
+        lines.extend(f"- {_line(mine[i].text)} (Sources: {_refs(mine[i])})" for i in ids)
+        lines.append("")
     if not supported:
         lines.extend(["No claim was supported by the records.", ""])
     return "\n".join(lines)
@@ -293,7 +272,8 @@ def build_graph(deps: PipelineDeps, checkpointer):
         )
         data = run_agent(gateway, None, run_id, case_id, role, content,
                          output_schema=claims_schema())
-        drafts = _drafts(role, data, prefix="r", section=sec.name)
+        drafts = _drafts(role, data, prefix=f"r{SECTION_NAMES.index(sec.name) + 1}-",
+                         section=sec.name)
         return Section(name=sec.name, claims=[_claim(d) for d in drafts])
 
     def workpaper(state: RunState) -> dict:

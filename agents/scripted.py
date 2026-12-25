@@ -247,7 +247,7 @@ def _workpaper(v: _View) -> dict:
     for name in SECTION_NAMES:
         ids = [c["id"] for c in listing if c.get("section") == name]
         if ids:
-            out.append({"heading": name, "claim_ids": ids})
+            out.append({"section": name, "claim_ids": ids})
     return {"sections": out}
 
 

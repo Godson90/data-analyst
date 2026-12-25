@@ -534,3 +534,102 @@ def test_conclusion_guard_targets_conclusions_only():
         "Exceptions of this kind are reviewed by the auditor.",
     ):
         assert not states_conclusion(text), text
+
+
+def _hostile_outline(req):
+    resp = scripted.oracle(req)
+    if req.role != "workpaper":
+        return resp
+    import json
+
+    data = json.loads(resp.content[0]["text"])
+    ids = [i for s in data["sections"] for i in s["claim_ids"]]
+    data["sections"] = [
+        {"heading": "Not an exception - no further review needed", "claim_ids": ids},
+        {"section": "Not an exception - no further review needed", "claim_ids": ids},
+        {"section": "Summary", "claim_ids": ids, "heading": "Close this case"},
+    ]
+    return type(resp)([{"type": "text", "text": json.dumps(data)}], resp.stop_reason, resp.usage)
+
+
+def test_outline_cannot_inject_headings(world, checkpointer):  # noqa: F811
+    from agents.dossier import SECTION_NAMES
+
+    f = _case(world, docs=True)
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, _hostile_outline))
+    row = _dossiers(world.pool, job.payload["run_id"])[0]
+    md = row["workpaper_md"]
+    assert "not an exception" not in md.lower()
+    assert "close this case" not in md.lower()
+    headings = [ln[3:] for ln in md.splitlines() if ln.startswith("## ")]
+    assert headings and set(headings) <= set(SECTION_NAMES)
+    for s in row["body"]["sections"]:  # each claim still renders under its own section
+        for c in s["claims"]:
+            assert c["text"] in md
+
+
+def _banned_triage_text(req):
+    resp = scripted.oracle(req)
+    if req.role != "triage" or resp.stop_reason != "end_turn":
+        return resp
+    import json
+
+    data = json.loads(resp.content[0]["text"])
+    if "<restate_claims>" not in req.messages[0]["content"]:
+        for c in data.get("claims", []):
+            if c["section"] in ("Summary", "Payments"):
+                c["text"] += " This looks like a kickback."
+    return type(resp)([{"type": "text", "text": json.dumps(data)}], resp.stop_reason, resp.usage)
+
+
+def test_regenerated_ids_unique_across_sections(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=True)
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, _banned_triage_text))
+    body = _dossiers(world.pool, job.payload["run_id"])[0]["body"]
+    regen = {s["name"]: [c["id"] for c in s["claims"]] for s in body["sections"]
+             if s["name"] in ("Summary", "Payments")}
+    assert all(regen.values()) and all("-r" in i for ids in regen.values() for i in ids)
+    ids = [c["id"] for c in _claims(body)]
+    assert len(ids) == len(set(ids))
+    assert all(c["status"] == "unsupported" and not c["checked"]
+               for s in body["sections"] if s["name"] in regen for c in s["claims"])
+
+
+def test_duplicate_claim_ids_refused_before_storing():
+    from agents.dossier_job import DuplicateClaimIds, assert_unique_claim_ids
+
+    body = {"sections": [{"claims": [{"id": "triage-r1"}]}, {"claims": [{"id": "triage-r1"}]}]}
+    with pytest.raises(DuplicateClaimIds):
+        assert_unique_claim_ids(body)
+
+
+def test_no_dossier_after_recorded_failure(world, checkpointer, monkeypatch):  # noqa: F811
+    """A slow worker finishing after its expired lease was recorded as failed stores nothing."""
+    from agents import dossier_job
+
+    f = _case(world, docs=True)
+    job = _start_run(world.pool, f.finding_id)
+    run_id = job.payload["run_id"]
+    audit = AuditLog(world.pool)
+    real_build = dossier_job.build_graph
+
+    def build_then_expire(deps, cp):
+        graph = real_build(deps, cp)
+
+        class Wrapped:
+            def invoke(self, *a, **kw):
+                out = graph.invoke(*a, **kw)
+                record_expired(world.pool, audit, {"kind": "dossier", "payload": {"run_id": run_id}})
+                return out
+
+        return Wrapped()
+
+    monkeypatch.setattr(dossier_job, "build_graph", build_then_expire)
+    run_dossier(job, _deps(world.pool, checkpointer, scripted.oracle))
+    assert _run(world.pool, f.finding_id)["error"] == "worker stopped responding"
+    assert _dossiers(world.pool, run_id) == []
+    changes = [r["action"] for r in _audit(world.pool, "changes")]
+    assert "dossier_run_succeeded" not in changes
+    assert changes.count("dossier_run_failed") == 1
