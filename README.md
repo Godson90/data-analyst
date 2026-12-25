@@ -35,3 +35,6 @@ APP_ENV=dev API_BASE_URL=http://127.0.0.1:8000 DEV_TOKENS="$(cat out/dev/tokens.
 
 Tokens last 8 hours; rerun step 3 and restart both servers to refresh them. Cases are
 assigned round-robin to the auditors in `DEV_USERS`.
+
+End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It builds its own
+data in a temp dir and starts the API (8765) and web app (3765) itself, so stop other copies on those ports first.
