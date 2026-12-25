@@ -147,9 +147,9 @@ def test_verify_is_cached_until_head_moves(log, monkeypatch):
     scans = []
     real = log._scan
 
-    def counting(*args):
+    def counting(*args, **kw):
         scans.append(1)
-        return real(*args)
+        return real(*args, **kw)
 
     monkeypatch.setattr(log, "_scan", counting)
     _seed(log, 2)
@@ -167,9 +167,9 @@ def test_verify_after_head_moves_scans_only_new_rows(log, clean_db, monkeypatch)
     starts = []
     real = log._scan
 
-    def spying(start=0, *rest):
+    def spying(start=0, *rest, **kw):
         starts.append(start)
-        return real(start, *rest)
+        return real(start, *rest, **kw)
 
     monkeypatch.setattr(log, "_scan", spying)
     log.append("a", "x", "t", {})
@@ -271,22 +271,43 @@ def test_incremental_verify_misses_old_row_edit_until_forced(log, clean_db):
     assert log.verify() == (False, 2)
 
 
-def test_bad_result_falls_back_to_full_scan(log, clean_db):
+def test_bad_result_is_sticky_without_rescanning(log, clean_db):
     _seed(log, 3)
     assert log.verify() == (True, None)
     log.append("a", "x", "t", {})
     _tamper(clean_db, 4)
-    starts = []
+    log.append("a", "x", "t", {})  # head moves; the incremental scan sees the bad row 4
+    assert log.verify() == (False, 4)
+    scans = []
     real = log._scan
 
-    def spying(start=0, *rest):
-        starts.append(start)
-        return real(start, *rest)
+    def counting(*args, **kw):
+        scans.append(args)
+        return real(*args, **kw)
 
-    log._scan = spying
+    log._scan = counting
+    for _ in range(3):
+        log.append("a", "x", "t", {})
+        assert log.verify() == (False, 4)  # a broken chain cannot heal by appending
+    assert scans == []  # and the request path never rescans
+    assert log.verify(force=True) == (False, 4)
+    assert len(scans) == 1  # only a forced scan does
+
+
+def test_cache_is_bounded_not_per_row(log):
+    _seed(log, 5)
+    assert log.verify() == (True, None)
+    state = log._cache[1]
+    assert not any(isinstance(x, (list, tuple, dict, set)) for x in state)
+    assert (state[0], state[1]) == (True, None)
     log.append("a", "x", "t", {})
-    assert log.verify() == (False, 4)
-    assert starts == [3, 0]  # incremental scan failed, then a full scan confirmed it
+    assert log.verify() == (True, None)
+    assert log._cache[1][2:] == (6, log.head()[1])
+    # anchors earlier than the cached count are still checked (against the stored row)
+    first = log.read(limit=200)[-1]
+    assert log.verify(expected_head=(1, first["hash"])) == (True, None)
+    assert log.verify(expected_head=(1, "f" * 64)) == (False, 1)
+    assert log.verify(expected_head=(99, "f" * 64)) == (False, 99)
 
 
 def test_periodic_full_verify_detects_old_row_edit(log, clean_db):

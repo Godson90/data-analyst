@@ -27,8 +27,9 @@ record to immutable (WORM / time-based-retention) Azure Blob storage, which is
 the system of record: a hash chain shows tampering but cannot stop someone with
 database write access from recomputing every hash.
 
-``verify()`` caches its result per head and, when the head moves, checks only the rows
-appended since (see its docstring for the staleness bound).
+``verify()`` keeps a constant-size cache (rows verified, last hash, bad index) and, when
+the head moves, checks only the rows appended since (see its docstring for the staleness
+bound).
 
 Notes:
 - ``detail`` values that are not JSON-native (``Decimal``, ``datetime`` ...)
@@ -129,7 +130,8 @@ class AuditLog:
     def __init__(self, pool) -> None:
         self._pool = pool
         self._cache_lock = threading.Lock()
-        self._cache: tuple[tuple[int, str], tuple[bool, int | None, list[str]]] | None = None
+        # (head, (ok, first_bad_seq, rows_verified, last_verified_hash)): constant size
+        self._cache: tuple[tuple[int, str], tuple[bool, int | None, int, str]] | None = None
         self._generation = 0  # incremented on every cache write (under _cache_lock)
 
     def _connection(self):
@@ -200,26 +202,30 @@ class AuditLog:
         return rows
 
     def _scan(
-        self, start: int = 0, expected_prev: str = GENESIS_HASH, hashes: list[str] | None = None
-    ) -> tuple[bool, int | None, list[str]]:
-        """Walk the chain from position ``start + 1``: ``(ok, first_bad_seq, hashes by position)``.
+        self, start: int = 0, expected_prev: str = GENESIS_HASH, upto: int | None = None
+    ) -> tuple[bool, int | None, int, str]:
+        """Walk rows ``start + 1 .. upto`` (default: all): ``(ok, first_bad_seq, rows_verified, last_hash)``.
 
-        With ``start > 0`` the first row must chain from ``expected_prev`` and ``hashes``
-        holds the ``start`` hashes already verified (extended in place).
+        With ``start > 0`` the first row must chain from ``expected_prev``, the hash of
+        row ``start``. Only the running count and last hash are kept, so memory is constant.
         """
-        hashes = [] if hashes is None else hashes
+        pos, last = start, expected_prev
+        sql_upto = "" if upto is None else " AND seq <= %s"
+        params = (start,) if upto is None else (start, upto)
         with self._pool.connection() as conn, conn.cursor(name="audit_verify") as cur:
-            cur.execute(f"SELECT {_COLUMNS} FROM audit_log WHERE seq > %s ORDER BY seq", (start,))
-            for pos, record in enumerate(cur, start=start + 1):
+            cur.execute(
+                f"SELECT {_COLUMNS} FROM audit_log WHERE seq > %s{sql_upto} ORDER BY seq", params
+            )
+            for record in cur:
+                pos += 1
                 if (
                     record["seq"] != pos
-                    or record["prev_hash"] != expected_prev
+                    or record["prev_hash"] != last
                     or record["hash"] != _record_hash(record)
                 ):
-                    return False, pos, hashes
-                expected_prev = record["hash"]
-                hashes.append(record["hash"])
-        return True, None, hashes
+                    return False, pos, pos - 1, last
+                last = record["hash"]
+        return True, None, pos, last
 
     def verify(
         self, expected_head: tuple[int, str] | None = None, *, force: bool = False
@@ -230,39 +236,37 @@ class AuditLog:
         The stored ``audit_head`` and, if given, ``expected_head`` (an externally
         anchored ``head()``) must match the chain; otherwise ``(False, anchor_seq)``.
 
-        The result is cached per head. When the head moves, only the rows appended since
-        the last good scan are checked, so an edit to a row that this process already
-        verified is invisible to the incremental check until the next forced scan; a bad
-        incremental result is re-derived by a full scan. ``force=True`` rescans the whole
-        chain without holding the cache lock and replaces the cache (a bad result always
-        wins; a good one replaces it only if there is no cache, or the cache is good and
-        the new result covers at least as many rows, or the cache is bad and unchanged since
-        the forced scan began, so a stale good scan never erases a newer bad result). Production runs a forced
-        scan every ``AUDIT_FULL_VERIFY_SECONDS`` (see :meth:`start_periodic_verify`), which
-        bounds how long such an edit can go unseen. Scheduled integrity and anchor checks
-        should use ``force=True``.
+        The cache is constant-size: rows verified, the last verified hash and, when bad,
+        the first bad index. A good result is extended incrementally when the head moves,
+        so an edit to a row this process already verified is invisible to a non-forced
+        call until the next forced scan. A *bad* result is sticky: a non-forced call
+        returns it without rescanning, even after the head moves (a broken chain cannot
+        heal by appending), so the request path never runs a full scan. Only
+        ``force=True`` rescans the whole chain, without holding the cache lock, and may
+        replace the cache (a bad result always wins; a good one replaces it only if there
+        is no cache, or the cache is good and the new result covers at least as many
+        rows, or the cache is bad and unchanged since the forced scan began, so a stale
+        good scan never erases a newer bad result). ``create_app`` runs a forced scan in
+        every API process every ``AUDIT_FULL_VERIFY_SECONDS`` (see
+        :meth:`start_periodic_verify`), which bounds how long an edit can go unseen.
+        Scheduled integrity and anchor checks should use ``force=True``.
         """
         head = self.head()
         if force:
             with self._cache_lock:
                 started = self._generation
-            full = self._scan()
+            full = self._scan(upto=head[0])
             result = self._swap_forced(head, full, started)
         else:
             with self._cache_lock:
-                if self._cache is None or self._cache[0] != head:
-                    prior = self._cache[1] if self._cache is not None else None
-                    if prior is not None and prior[0] and prior[2]:
-                        done = prior[2]
-                        result = self._scan(len(done), done[-1], list(done))
-                        if not result[0]:
-                            result = self._scan()
-                    else:
-                        result = self._scan()
-                    self._cache = (head, result)
-                    self._generation += 1
+                if self._cache is None:
+                    self._install(head, self._scan(upto=head[0]))
+                elif self._cache[1][0] and self._cache[0] != head:
+                    _, _, done, last = self._cache[1]
+                    self._install(head, self._scan(done, last, upto=head[0]) if done else
+                                  self._scan(upto=head[0]))
                 result = self._cache[1]
-        ok, bad, hashes = result
+        ok, bad, done, last = result
         if not ok:
             return False, bad
         for anchor in (head, expected_head):
@@ -271,9 +275,21 @@ class AuditLog:
             seq, digest = anchor
             if seq <= 0:
                 continue
-            if len(hashes) < seq or hashes[seq - 1] != digest:
+            if seq > done:
+                return False, seq
+            if seq == done:
+                stored = last
+            else:  # earlier than the cached count: compare with the stored row's hash
+                with self._pool.connection() as conn:
+                    row = conn.execute("SELECT hash FROM audit_log WHERE seq = %s", (seq,)).fetchone()
+                stored = row["hash"] if row else None
+            if stored != digest:
                 return False, seq
         return True, None
+
+    def _install(self, head, result) -> None:
+        self._cache = (head, result)
+        self._generation += 1
 
     def _swap_forced(self, head, full, started: int):
         """Install a forced full scan taken when the cache generation was ``started``."""
@@ -282,11 +298,10 @@ class AuditLog:
             if (
                 not full[0]
                 or cached is None
-                or (cached[0] and len(full[2]) >= len(cached[2]))
+                or (cached[0] and full[2] >= cached[2])
                 or (not cached[0] and self._generation == started)
             ):
-                self._cache = (head, full)
-                self._generation += 1
+                self._install(head, full)
             return self._cache[1]
 
     def start_periodic_verify(self, interval: float) -> Callable[[], None]:

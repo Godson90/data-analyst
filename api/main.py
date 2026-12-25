@@ -20,8 +20,8 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -171,8 +171,26 @@ def create_app(
     *,
     evidence: EvidenceIndex | None = None,
     users: UserDirectory | None = None,
-    lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
+    pool=None,
+    full_verify_seconds: float | None = None,
 ) -> FastAPI:
+    """Build the API. When the app starts (its ASGI lifespan, so every uvicorn worker, or a
+    ``with TestClient(app)`` block) it runs ``audit.start_periodic_verify`` every
+    ``full_verify_seconds`` (default: ``AUDIT_FULL_VERIFY_SECONDS``, 300), and on shutdown
+    stops it and closes ``pool`` if one was given."""
+    if full_verify_seconds is None:
+        full_verify_seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS", "300"))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        stop_verify = audit.start_periodic_verify(full_verify_seconds)
+        try:
+            yield
+        finally:
+            stop_verify()
+            if pool is not None:
+                pool.close()
+
     users = users if users is not None else UserDirectory({})
     app = FastAPI(title="State Audit Case API", docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=lifespan)
@@ -485,17 +503,4 @@ def dev_app() -> FastAPI:
         raise
 
     audit = AuditLog(pool)
-    verify_every = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS", "300"))
-
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        stop_verify = audit.start_periodic_verify(verify_every)
-        try:
-            yield
-        finally:
-            stop_verify()
-            pool.close()
-
-    return create_app(
-        store, audit, verifier, evidence=evidence, users=users, lifespan=lifespan
-    )
+    return create_app(store, audit, verifier, evidence=evidence, users=users, pool=pool)

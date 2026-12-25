@@ -715,3 +715,26 @@ def test_valid_format_id_target_is_raw(client, auth, audit):
     cid = "ab" * 32
     assert client.get(f"/cases/{cid}", headers=auth("sup-1", "supervisor")).status_code == 404
     assert _records(audit)[-1]["target"] == cid
+
+
+def test_create_app_runs_periodic_verify_and_closes_pool(store, audit, verifier, monkeypatch):
+    import threading
+
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+
+    class Pool:
+        closed = 0
+
+        def close(self):
+            Pool.closed += 1
+
+    def running():
+        return [t for t in threading.enumerate() if t.name == "audit-full-verify"]
+
+    before = len(running())
+    app = create_app(store, audit, verifier, pool=Pool(), full_verify_seconds=60)
+    assert len(running()) == before  # nothing starts until the app starts
+    with TestClient(app):
+        assert len(running()) == before + 1
+    assert len(running()) == before
+    assert Pool.closed == 1
