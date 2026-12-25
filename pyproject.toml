@@ -17,7 +17,6 @@ dependencies = [
   "pyarrow==27.0.0",
   "psycopg[binary]==3.3.11",
   "psycopg-pool==3.3.4",
-  "fpdf2==2.9.0",
   "pypdf==7.4.2",
 ]
 
