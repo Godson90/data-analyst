@@ -5,6 +5,9 @@
     "location": { "value": "usgovvirginia" },
     "env": { "value": "dev" },
     "prefix": { "value": "saa" },
-    "retentionDays": { "value": 2555 }
+    "retentionDays": { "value": 2555 },
+    "postgresAdminObjectId": { "value": "00000000-0000-0000-0000-000000000000" },
+    "postgresAdminName": { "value": "REPLACE-with-entra-admin-group" },
+    "postgresAdminType": { "value": "Group" }
   }
 }
