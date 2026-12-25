@@ -10,12 +10,11 @@ from collections import Counter
 
 import pandas as pd
 
+from detection.matching import VEND_EMP_FIELDS, exclusion_basis
 from detection.models import Finding, money
-from detection.normalize import norm_digits, norm_text
 from detection.run import hash_frame
 
 _PAYMENT_MATCH_FIELDS = ("vendor_id", "invoice_no", "amount", "po_id", "cardholder_id", "agency")
-_VEND_EMP_FIELDS = (("address", norm_text), ("bank_account", norm_digits), ("phone", norm_digits))
 _NO_AGENCY = "—"
 
 
@@ -89,13 +88,12 @@ class EvidenceIndex:
         if finding.rule_id == "VEND_EMP":
             if vendor is not None and employee is not None:
                 matching = [
-                    f for f, norm in _VEND_EMP_FIELDS
+                    f for f, norm in VEND_EMP_FIELDS
                     if norm(vendor[f]) is not None and norm(vendor[f]) == norm(employee[f])
                 ]
         elif finding.rule_id == "EXCL_MATCH":
             if excl is not None:
-                vtin = norm_digits(vendor["tin"]) if vendor is not None else None
-                basis = "tin" if vtin is not None and vtin == norm_digits(excl["tin"]) else "name"
+                basis = exclusion_basis(vendor, excl)
                 exclusion = {"source": excl["source"], "listed_name": excl["name"], "basis": basis}
                 matching = [basis]
         elif len(rows) >= 2:

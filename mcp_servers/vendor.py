@@ -8,15 +8,13 @@ masked; the model receives match flags and last-4 digits at most. Run:
 from __future__ import annotations
 
 from db.documents import _flag, _last4, split_address
+from detection.matching import VEND_EMP_FIELDS, match_exclusion
 from detection.normalize import norm_digits, norm_text
 from mcp_servers.ledger import not_found
 from mcp_servers.scope import Scope
 
 DEFAULT_PORT = 8712
 CITY_STATE = "Capitol City, ST"
-
-# (field, normaliser): same fields and normalisers as api.evidence.EvidenceIndex VEND_EMP
-_FIELDS = (("address", norm_text), ("bank_account", norm_digits), ("phone", norm_digits))
 
 
 def _mask(value: str | None) -> str | None:
@@ -60,16 +58,10 @@ def exclusion_check(pool, scope: Scope, *, vendor_id: str) -> dict:
             "SELECT row_no, source, name, tin, excluded_on FROM src_exclusions ORDER BY row_no"
         ).fetchall()
     out = {"source_type": "exclusion", "source_id": vendor_id, "listed": False}
-    vtin, vname = norm_digits(v["tin"]), norm_text(v["name"])
-    hit = basis = None
-    if vtin is not None:
-        hit = next((r for r in rows if norm_digits(r["tin"]) == vtin), None)
-        basis = "tin"
-    if hit is None and vname is not None:
-        hit = next((r for r in rows if norm_text(r["name"]) == vname), None)
-        basis = "name"
-    if hit is None:
+    found = match_exclusion(v, rows)
+    if found is None:
         return out
+    hit, basis = found
     out.update(listed=True, source=hit["source"], listed_name=hit["name"], basis=basis)
     if hit["excluded_on"] is not None:
         out["excluded_on"] = str(hit["excluded_on"])
@@ -77,7 +69,8 @@ def exclusion_check(pool, scope: Scope, *, vendor_id: str) -> dict:
 
 
 def employee_match(pool, scope: Scope, *, vendor_id: str) -> dict:
-    """Which in-scope employees share a bank account, address or phone with the vendor."""
+    """Which employees (all of them, not only the case's) share a bank account, address or phone
+    with the vendor. ``employees_checked`` is how many employee rows were compared."""
     if vendor_id not in scope.vendor_ids:
         return not_found()
     with pool.connection() as conn:
@@ -89,16 +82,20 @@ def employee_match(pool, scope: Scope, *, vendor_id: str) -> dict:
             return not_found()
         emps = conn.execute(
             "SELECT employee_id, address, bank_account, phone FROM src_employees"
-            " WHERE employee_id = ANY(%s) ORDER BY employee_id",
-            (sorted(scope.employee_ids),),
+            " ORDER BY employee_id"
         ).fetchall()
     matches = [
         {"employee_id": e["employee_id"], "match_type": f, "match": True}
         for e in emps
-        for f, norm in _FIELDS
+        for f, norm in VEND_EMP_FIELDS
         if norm(v[f]) is not None and norm(v[f]) == norm(e[f])
     ]
-    return {"source_type": "employee_match", "source_id": vendor_id, "matches": matches}
+    return {
+        "source_type": "employee_match",
+        "source_id": vendor_id,
+        "matches": matches,
+        "employees_checked": len(emps),
+    }
 
 
 def compare_remit_to(pool, scope: Scope, *, doc_id: str) -> dict:

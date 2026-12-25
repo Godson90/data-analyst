@@ -73,7 +73,7 @@ def test_employee_match_never_contains_name(world):
     vid = min(s.vendor_ids)
     res = vendor.employee_match(world.pool, s, vendor_id=vid)
     assert res["source_type"] == "employee_match" and res["source_id"] == vid
-    assert res["matches"]
+    assert res["matches"] and res["employees_checked"] > 0
     for m in res["matches"]:
         assert set(m) == {"employee_id", "match_type", "match"}
         assert m["match"] is True and m["employee_id"] in s.employee_ids
@@ -87,7 +87,16 @@ def test_employee_match_never_contains_name(world):
 def test_employee_match_empty_when_none(world):
     s = world.scope(world.dup_case())
     res = vendor.employee_match(world.pool, s, vendor_id=min(s.vendor_ids))
-    assert res == {"source_type": "employee_match", "source_id": min(s.vendor_ids), "matches": []}
+    n = _rows(world, "SELECT count(*) AS n FROM src_employees")[0]["n"]
+    assert n > 0
+    assert res == {
+        "source_type": "employee_match",
+        "source_id": min(s.vendor_ids),
+        "matches": [],
+        "employees_checked": n,
+    }
+    blob = json.dumps(res, ensure_ascii=False)
+    assert _leaks(blob, _employee_sensitive(world)) == []
 
 
 def test_exclusion_check_matches_evidence_basis(world):
