@@ -12,6 +12,7 @@ from psycopg_pool import ConnectionPool
 
 from agents.queue import Job, claim, complete, fail, heartbeat
 from db.pool import make_pool
+from db.verify_audit import start_scan_loop
 
 log = logging.getLogger(__name__)
 
@@ -93,11 +94,15 @@ def main() -> None:
     concurrency = int(os.environ.get("AGENT_WORKERS", "4"))
     pool = make_pool(args.url, min_size=1, max_size=concurrency * 2 + 1)
     stop = threading.Event()
+    verify_seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS") or "300")
+    stop_scan = start_scan_loop(pool, verify_seconds) if verify_seconds > 0 else None
     try:
         run_worker(pool, concurrency=concurrency, stop=stop)
     except KeyboardInterrupt:
         stop.set()
     finally:
+        if stop_scan is not None:
+            stop_scan()
         pool.close()
 
 

@@ -738,3 +738,24 @@ def test_create_app_runs_periodic_verify_and_closes_pool(store, audit, verifier,
         assert len(running()) == before + 1
     assert len(running()) == before
     assert Pool.closed == 1
+
+
+def test_create_app_starts_no_scan_by_default(store, audit, verifier, monkeypatch):
+    import threading
+
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    monkeypatch.delenv("AUDIT_FULL_VERIFY_SECONDS", raising=False)
+
+    def running():
+        return [t for t in threading.enumerate() if t.name == "audit-full-verify"]
+
+    class Pool:
+        closed = 0
+
+        def close(self):
+            Pool.closed += 1
+
+    before = len(running())
+    with TestClient(create_app(store, audit, verifier, pool=Pool())):
+        assert len(running()) == before
+    assert Pool.closed == 1

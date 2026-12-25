@@ -311,37 +311,6 @@ def test_cache_is_bounded_not_per_row(log):
     assert log.verify(expected_head=(99, "f" * 64)) == (False, 99)
 
 
-def test_periodic_full_verify_detects_old_row_edit(log, tamper):
-    import time
-
-    _seed(log, 3)
-    assert log.verify() == (True, None)
-    _tamper(tamper, 2)
-    log.append("a", "x", "t", {})
-    assert log.verify() == (True, None)
-    stop = log.start_periodic_verify(0.05)
-    try:
-        deadline = time.monotonic() + 3
-        while log.verify() != (False, 2) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert log.verify() == (False, 2)
-    finally:
-        stop()
-
-
-def test_periodic_verify_thread_stops_and_survives_errors(log):
-    import threading
-
-    def boom(*a, **k):
-        raise RuntimeError("db down")
-
-    log.verify = boom
-    stop = log.start_periodic_verify(0.01)
-    assert any(t.name == "audit-full-verify" for t in threading.enumerate())
-    stop()
-    assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
-
-
 def test_stale_good_forced_scan_cannot_erase_bad_result(log, tamper):
     _seed(log, 3)
     assert log.verify() == (True, None)

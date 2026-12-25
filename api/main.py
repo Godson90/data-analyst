@@ -174,20 +174,23 @@ def create_app(
     pool=None,
     full_verify_seconds: float | None = None,
 ) -> FastAPI:
-    """Build the API. When the app starts (its ASGI lifespan, so every uvicorn worker, or a
-    ``with TestClient(app)`` block) it runs ``audit.start_periodic_verify`` every
-    ``full_verify_seconds`` (default: ``AUDIT_FULL_VERIFY_SECONDS``, 300), and on shutdown
-    stops it and closes ``pool`` if one was given."""
+    """Build the API. The full audit-chain scan is off here by default (it runs in the agent
+    worker or ``python -m db.verify_audit``, and ``audit.verify()`` reads its stored result).
+    Set ``full_verify_seconds`` (or ``AUDIT_FULL_VERIFY_SECONDS`` > 0) to run it in-process
+    from the ASGI lifespan. On shutdown the lifespan stops it and closes ``pool`` if given."""
     if full_verify_seconds is None:
-        full_verify_seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS", "300"))
+        full_verify_seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS") or "0")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        stop_verify = audit.start_periodic_verify(full_verify_seconds)
+        stop_verify = (
+            audit.start_periodic_verify(full_verify_seconds) if full_verify_seconds > 0 else None
+        )
         try:
             yield
         finally:
-            stop_verify()
+            if stop_verify is not None:
+                stop_verify()
             if pool is not None:
                 pool.close()
 

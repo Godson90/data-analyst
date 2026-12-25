@@ -252,11 +252,16 @@ class AuditLog:
         replace the cache (a bad result always wins; a good one replaces it only if there
         is no cache, or the cache is good and the new result covers at least as many
         rows, or the cache is bad and unchanged since the forced scan began, so a stale
-        good scan never erases a newer bad result). ``create_app`` runs a forced scan in
-        every API process every ``AUDIT_FULL_VERIFY_SECONDS`` (see
-        :meth:`start_periodic_verify`), which bounds how long an edit can go unseen.
+        good scan never erases a newer bad result). the full scan out of the API processes: ``python -m db.verify_audit`` (or the agent worker, every
+        ``AUDIT_FULL_VERIFY_SECONDS``) records the result in ``audit_verify_status``, and a
+        non-forced call returns not-ok when that row says so (no row counts as ok). That bounds
+        how long an edit can go unseen.
         Scheduled integrity and anchor checks should use ``force=True``.
         """
+        if not force:
+            stored = self._stored_status()
+            if stored is not None:
+                return stored
         head = self.head()
         if force:
             with self._cache_lock:
@@ -293,6 +298,20 @@ class AuditLog:
                 return False, seq
         return True, None
 
+    def _stored_status(self) -> tuple[bool, int | None] | None:
+        """``(False, first_bad_seq)`` if the out-of-process scan (``db.verify_audit``) recorded a
+        broken chain, else ``None`` (no row counts as ok)."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT first_bad_seq FROM audit_verify_status WHERE id = 1 AND NOT ok"
+            ).fetchone()
+        return None if row is None else (False, row["first_bad_seq"])
+
+    def rows_verified(self) -> int:
+        """Rows covered by the cached scan result (0 if none yet)."""
+        with self._cache_lock:
+            return self._cache[1][2] if self._cache is not None else 0
+
     def _install(self, head, result) -> None:
         self._cache = (head, result)
         self._generation += 1
@@ -310,9 +329,12 @@ class AuditLog:
                 self._install(head, full)
             return self._cache[1]
 
-    def start_periodic_verify(self, interval: float) -> Callable[[], None]:
-        """Run ``verify(force=True)`` every ``interval`` seconds (first run shortly after
-        start) in a daemon thread; errors are logged and the loop continues. Returns a
+    def start_periodic_verify(
+        self, interval: float, scan: Callable[[], tuple[bool, int | None]] | None = None
+    ) -> Callable[[], None]:
+        """Run ``scan`` (default ``verify(force=True)``; the worker passes
+        ``db.verify_audit.run_full_verify``) every ``interval`` seconds (first run shortly
+        after start) in a daemon thread; errors are logged and the loop continues. Returns a
         function that stops the thread and waits for it."""
         stop = threading.Event()
 
@@ -321,7 +343,7 @@ class AuditLog:
             while not stop.wait(wait):
                 wait = interval
                 try:
-                    ok, bad = self.verify(force=True)
+                    ok, bad = (scan or (lambda: self.verify(force=True)))()
                     if not ok:
                         LOG.error("audit chain verification FAILED at seq %s", bad)
                 except Exception:

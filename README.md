@@ -43,5 +43,12 @@ Tokens last 8 hours; rerun step 3 and restart both servers to refresh them. To s
 `APP_ENV=dev .venv/bin/python -m db.reset --url "$DATABASE_URL"`. Cases are
 assigned round-robin to the auditors in `DEV_USERS`.
 
+The API workers do not scan the whole audit chain. One process does, and records the result in
+`audit_verify_status`, which every API worker reads: run `python -m agents.worker --url "$DATABASE_URL"`
+(scans every `AUDIT_FULL_VERIFY_SECONDS`, default 300, `0` turns it off) or
+`python -m db.verify_audit --url "$DATABASE_URL" [--every SECONDS]` (once, or in a loop). A bad result
+is sticky. Setting `AUDIT_FULL_VERIFY_SECONDS` > 0 on the API also starts the scan in each API worker, which
+you should not do in production.
+
 End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It needs `DATABASE_URL` (the server; it uses and resets the `audit_e2e` database there), builds its own
 data in a temp dir and starts the API (8765) and web app (3765) itself, so stop other copies on those ports first.
