@@ -114,7 +114,10 @@ def load_documents(pool: ConnectionPool, docs_dir: Path) -> int:
         pages = [p.extract_text() or "" for p in reader.pages]
         remit = parse_remit("\n".join(pages))
         vendor = vendors.get(rec.vendor_id) if rec.vendor_id else None
-        prepared.append((rec, remit, [redact_page(p, vendor, sensitive) for p in pages]))
+        own = {v for v in remit.values() if v}
+        own.update(v.rsplit(", ", 2)[0] for v in [remit["address"]] if v)
+        extra = sensitive | own
+        prepared.append((rec, remit, [redact_page(p, vendor, extra) for p in pages]))
     with pool.connection() as conn:
         for rec, remit, pages in prepared:
             conn.execute(

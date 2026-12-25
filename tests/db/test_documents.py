@@ -115,3 +115,30 @@ def test_redact_page_rules():
     nulls = redact_page("Bank account: \u2014", {"bank_account": None}, [])
     assert nulls == "Bank account: \u2014 [matches vendor master: yes]"
     assert "master: no" in redact_page("Bank account: 12345", {"bank_account": None}, [])
+
+
+def test_no_raw_remit_value_in_own_page_text(docs):
+    pool, out, truth, _ = docs
+    load_documents(pool, out)
+    checked = 0
+    for d in _rows(pool, "SELECT doc_id, remit_address, remit_bank, remit_phone FROM documents"):
+        text = "\n".join(r["text"] for r in _rows(
+            pool, "SELECT text FROM document_pages WHERE doc_id = %s ORDER BY page", d["doc_id"]))
+        digits = "".join(c for c in text if c.isdigit())
+        for col in ("remit_address", "remit_bank", "remit_phone"):
+            raw = d[col]
+            if not raw:
+                continue
+            checked += 1
+            assert raw.lower() not in text.lower(), (d["doc_id"], col)
+            raw_digits = "".join(c for c in raw if c.isdigit())
+            if col != "remit_address" and len(raw_digits) > 4:
+                assert raw_digits not in digits, (d["doc_id"], col)
+        # the line rewrite itself must have run, independent of the safety net
+        if d["remit_address"]:
+            assert "[street masked; matches vendor master:" in text, d["doc_id"]
+        if d["remit_bank"]:
+            assert "Bank account: \u2026" in text, d["doc_id"]
+    assert checked
+    bad = set(truth[truth.tamper_class == "remit_to_mismatch"].doc_id)
+    assert bad
