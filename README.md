@@ -14,3 +14,27 @@ python3 -m venv .venv
 .venv/bin/pytest -q
 .venv/bin/ruff check .
 ```
+
+## Run the workbench locally
+
+Dev only. Each step runs from the repo root, in order:
+
+```
+# 1. synthetic data
+.venv/bin/python -m scripts.synth --out out/synth
+# 2. detection run
+.venv/bin/python -m detection.run --input out/synth --out out/runs
+# 3. dev public key, user tokens and user list (the signing key is never written to disk)
+.venv/bin/python -m scripts.dev_tokens --out out/dev
+# 4. the API (refuses to start if DEV_INPUT_DIR is not the data the run used)
+APP_ENV=dev DEV_INPUT_DIR=out/synth DEV_JWT_PUBLIC_KEY="$(cat out/dev/dev_public.txt)" \
+  DEV_USERS="$(cat out/dev/users.json)" .venv/bin/uvicorn api.main:dev_app --factory --port 8000
+# 5. the web app
+APP_ENV=dev API_BASE_URL=http://127.0.0.1:8000 DEV_TOKENS="$(cat out/dev/tokens.json)" npm run dev
+```
+
+Tokens last 8 hours; rerun step 3 and restart both servers to refresh them. Cases are
+assigned round-robin to the auditors in `DEV_USERS`.
+
+End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It builds its own
+data in a temp dir and starts the API (8765) and web app (3765) itself, so stop other copies on those ports first.

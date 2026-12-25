@@ -1,0 +1,56 @@
+"use client";
+
+import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { toast } from "sonner";
+import { approveReferral, disposeCase, reassignCase } from "@/app/actions";
+import { createPendingStore, type PendingAction, type PendingStore } from "@/lib/pending";
+
+/** Window event fired by instrumentation-client.ts when an App Router navigation starts. */
+export const NAVIGATION_START = "app:navigation-start";
+
+const PendingContext = createContext<PendingStore | null>(null);
+
+function commit(caseId: string, a: PendingAction) {
+  if (a.kind === "disposition") return disposeCase(caseId, a.state, a.reason);
+  if (a.kind === "referral") return approveReferral(caseId);
+  return reassignCase(caseId, a.assignee);
+}
+
+/**
+ * Holds case actions during their undo window, above the page so a pending action
+ * survives leaving the case. Navigating sends everything at once; closing or
+ * reloading the tab with something unsent asks first.
+ */
+export function PendingProvider({ children }: { children: ReactNode }) {
+  const [store] = useState(() =>
+    createPendingStore({
+      commit,
+      onError: (_id, _action, failure) => toast.error(failure.message),
+    }),
+  );
+
+  useEffect(() => {
+    const flush = () => void store.flushAll();
+    const guard = (e: BeforeUnloadEvent) => {
+      if (!store.hasPending()) return;
+      e.preventDefault();
+      e.returnValue = ""; // older browsers need this to show the prompt
+    };
+    window.addEventListener(NAVIGATION_START, flush);
+    window.addEventListener("beforeunload", guard);
+    return () => {
+      window.removeEventListener(NAVIGATION_START, flush);
+      window.removeEventListener("beforeunload", guard);
+    };
+  }, [store]);
+
+  return <PendingContext.Provider value={store}>{children}</PendingContext.Provider>;
+}
+
+/** The shared pending store, re-rendering the caller whenever pending state changes. */
+export function usePendingStore(): PendingStore {
+  const store = useContext(PendingContext);
+  if (!store) throw new Error("usePendingStore must be used inside <PendingProvider>");
+  useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
+  return store;
+}

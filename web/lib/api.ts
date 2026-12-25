@@ -1,0 +1,165 @@
+import "server-only";
+import { getSession } from "./session";
+
+export class ApiError extends Error {
+  readonly status: number;
+  /** The API's `detail` message, when it sent one. */
+  readonly detail?: string;
+  constructor(status: number, detail?: string) {
+    super(`API request failed with status ${status}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export type Role = "auditor" | "supervisor" | "oversight" | "data_steward" | "admin";
+export type CaseState =
+  | "open"
+  | "needs_follow_up"
+  | "confirmed"
+  | "not_an_exception"
+  | "referral_approved";
+
+export type Me = { user_id: string; display_name: string; roles: Role[] };
+export type UserInfo = { user_id: string; display_name: string; roles: Role[] };
+
+export type CaseSummary = {
+  case_id: string;
+  rule_id: string;
+  rule_version: string;
+  domain: string;
+  entity_key: string;
+  evidence_ids: string[];
+  amount_at_risk: string;
+  score: number;
+  reason: string;
+  state: CaseState;
+  assignees: string[];
+  confirmed_by: string | null;
+  referred_by: string | null;
+  vendor_name: string | null;
+};
+
+export type HistoryEntry = {
+  ts: string;
+  actor: string;
+  /** Present on state changes. */
+  from_state?: string;
+  to_state?: string;
+  reason?: string;
+  /** Present on reassignments (`event: "assignment"`). */
+  event?: string;
+  from?: string[];
+  to?: string;
+};
+
+export type Note = { author: string; created_at: string; text: string };
+
+export type CaseDetail = CaseSummary & { history: HistoryEntry[]; notes: Note[] };
+
+export type EvidencePayment = {
+  payment_id: string;
+  pay_date: string | null;
+  invoice_no: string | null;
+  invoice_date: string | null;
+  amount: string | null;
+  agency: string | null;
+  po_id: string | null;
+  cardholder_id: string | null;
+};
+
+export type Evidence = {
+  payments: EvidencePayment[];
+  matching_fields: string[];
+  vendor: { vendor_id: string; name: string } | null;
+  employee: { employee_id: string } | null;
+  exclusion: { source: string; listed_name: string; basis: string } | null;
+};
+
+export type Stats = {
+  totals: {
+    amount_at_risk: string;
+    cases: number;
+    by_state: Record<CaseState, number>;
+    confirm_rate: number | null;
+    referrals_approved: number;
+    awaiting_referral: number;
+  };
+  by_rule: { rule_id: string; count: number; amount: string }[];
+  top_vendors: { vendor_id: string; name: string | null; count: number; amount: string }[];
+  agency_rule: { agency: string; rule_id: string; count: number; amount: string }[];
+  monthly: { month: string; amount: string }[];
+};
+
+export type AuditRecord = {
+  seq: number;
+  ts: string;
+  actor: string;
+  action: string;
+  target: string;
+  detail: Record<string, unknown>;
+  prev_hash: string;
+  hash: string;
+};
+
+export type AuditPage = { records: AuditRecord[]; verified: boolean };
+
+const CASE_ID_RE = /^[0-9a-f]{64}$/;
+
+async function errorDetail(res: Response): Promise<string | undefined> {
+  try {
+    const body: unknown = await res.json();
+    if (typeof body === "object" && body !== null && "detail" in body) {
+      const d = (body as { detail: unknown }).detail;
+      return typeof d === "string" ? d : undefined;
+    }
+  } catch {
+    // body was not JSON
+  }
+  return undefined;
+}
+
+async function request<T>(path: string, init?: { method: "POST"; body?: unknown }): Promise<T> {
+  const session = await getSession();
+  if (!session) throw new ApiError(401);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${session.token}`,
+    Accept: "application/json",
+  };
+  if (init?.body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(`${session.apiBase.replace(/\/+$/, "")}${path}`, {
+    method: init?.method ?? "GET",
+    headers,
+    body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  return (await res.json()) as T;
+}
+
+/** Case ids are 64 hex chars; anything else cannot exist, so answer 404 without a request. */
+function casePath(id: string, suffix = ""): string {
+  if (!CASE_ID_RE.test(id)) throw new ApiError(404);
+  return `/cases/${id}${suffix}`;
+}
+
+export const getMe = () => request<Me>("/me");
+export const listUsers = () => request<UserInfo[]>("/users");
+export const listCases = () => request<CaseSummary[]>("/cases");
+export const getStats = () => request<Stats>("/stats");
+export const getAudit = (before?: number) =>
+  request<AuditPage>(`/audit?limit=50${before === undefined ? "" : `&before=${before}`}`);
+
+export const getCase = async (id: string) => request<CaseDetail>(casePath(id));
+export const getEvidence = async (id: string) => request<Evidence>(casePath(id, "/evidence"));
+export const getNotes = async (id: string) => request<Note[]>(casePath(id, "/notes"));
+
+export const postDisposition = async (id: string, state: CaseState, reason: string) =>
+  request<CaseDetail>(casePath(id, "/disposition"), { method: "POST", body: { state, reason } });
+export const postReferral = async (id: string) =>
+  request<CaseDetail>(casePath(id, "/referral"), { method: "POST" });
+export const postNote = async (id: string, text: string) =>
+  request<CaseDetail>(casePath(id, "/notes"), { method: "POST", body: { text } });
+export const postAssignment = async (id: string, assignee: string) =>
+  request<CaseDetail>(casePath(id, "/assignment"), { method: "POST", body: { assignee } });

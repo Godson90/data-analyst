@@ -39,7 +39,7 @@ class RunResult:
     manifest: dict
 
 
-def _hash_frame(df: pd.DataFrame) -> str:
+def hash_frame(df: pd.DataFrame) -> str:
     h = pd.util.hash_pandas_object(df, index=False).values.tobytes()
     return hashlib.sha256(h).hexdigest()
 
@@ -75,7 +75,7 @@ def run_detection(data: dict[str, pd.DataFrame], rules: dict[str, Rule] | None =
         "run_id": str(uuid.uuid4()),
         "started_at": started,
         "rule_versions": {r: _rule_version(r, findings) for r in sorted(rules)},
-        "input_sha256": {k: _hash_frame(v) for k, v in sorted(data.items())},
+        "input_sha256": {k: hash_frame(v) for k, v in sorted(data.items())},
         "finding_count": len(findings),
         "code_version": _code_version(),
     }

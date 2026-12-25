@@ -1,0 +1,86 @@
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+const REPO = path.resolve(__dirname, "..", "..");
+const WEB = path.resolve(__dirname, "..");
+const PYTHON = path.join(REPO, ".venv", "bin", "python");
+const UVICORN = path.join(REPO, ".venv", "bin", "uvicorn");
+const API = "http://127.0.0.1:8765";
+const SITE = "http://127.0.0.1:3765";
+
+async function waitFor(url: string, ok: (status: number) => boolean, what: string, ms = 120_000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url, { redirect: "manual" });
+      if (ok(res.status)) return;
+    } catch {
+      // not up yet
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error(`${what} did not become ready at ${url}`);
+}
+
+function kill(child: ChildProcess) {
+  if (child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, "SIGTERM"); // the whole process group (next dev forks workers)
+  } catch {
+    // already gone
+  }
+}
+
+/** Builds data in a temp dir, starts both servers, returns the teardown. */
+export default async function globalSetup() {
+  for (const url of [`${API}/me`, `${SITE}/`]) {
+    const up = await fetch(url, { redirect: "manual" }).then(() => true, () => false);
+    if (up) throw new Error(`${url} already answers; stop the other server before running e2e`);
+  }
+  const dir = mkdtempSync(path.join(tmpdir(), "workbench-e2e-"));
+  const env = { ...process.env, PYTHONPATH: REPO };
+  const py = (...args: string[]) => execFileSync(PYTHON, args, { cwd: dir, env, stdio: "inherit" });
+  py("-m", "scripts.synth", "--out", "out/synth");
+  py("-m", "detection.run", "--input", "out/synth", "--out", "out/runs");
+  py("-m", "scripts.dev_tokens", "--out", "out/dev");
+
+  const read = (f: string) => readFileSync(path.join(dir, "out", "dev", f), "utf8");
+  const children: ChildProcess[] = [];
+  const start = (name: string, cmd: string, args: string[], cwd: string, extra: Record<string, string>) => {
+    const log = openSync(path.join(dir, `${name}.log`), "a");
+    const child = spawn(cmd, args, { cwd, env: { ...env, ...extra }, detached: true, stdio: ["ignore", log, log] });
+    closeSync(log);
+    children.push(child);
+  };
+
+  start("api", UVICORN, ["api.main:dev_app", "--factory", "--host", "127.0.0.1", "--port", "8765"], dir, {
+    APP_ENV: "dev",
+    DEV_INPUT_DIR: path.join(dir, "out", "synth"),
+    DEV_JWT_PUBLIC_KEY: read("dev_public.txt"),
+    DEV_USERS: read("users.json"),
+  });
+  start("web", "npx", ["next", "dev", "-p", "3765"], WEB, {
+    APP_ENV: "dev",
+    API_BASE_URL: API,
+    DEV_TOKENS: read("tokens.json"),
+  });
+
+  const teardown = async () => {
+    children.forEach(kill);
+    rmSync(dir, { recursive: true, force: true });
+  };
+  try {
+    await waitFor(`${API}/me`, (s) => s === 401, "API");
+    await waitFor(`${SITE}/`, (s) => s === 200, "web app");
+  } catch (e) {
+    for (const name of ["api", "web"]) {
+      const tail = readFileSync(path.join(dir, `${name}.log`), "utf8").split("\n").slice(-30).join("\n");
+      console.error(`--- ${name} log (tail) ---\n${tail}`);
+    }
+    await teardown();
+    throw e;
+  }
+  return teardown;
+}

@@ -1,0 +1,77 @@
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { connection } from "next/server";
+import { CaseHeader } from "@/components/case/case-header";
+import { EvidenceTable, hasHighlights } from "@/components/case/evidence-table";
+import { NotesPanel } from "@/components/case/notes-panel";
+import { Timeline } from "@/components/case/timeline";
+import { Panel } from "@/components/dashboard/panel";
+import { FlagBanner } from "@/components/flag-banner";
+import { Notice } from "@/components/notice";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ApiError, getCase, getEvidence, getMe, listUsers, type CaseDetail, type Me } from "@/lib/api";
+import { canWorkCase } from "@/lib/pending";
+
+export default async function CasePage({ params }: PageProps<"/cases/[id]">) {
+  await connection();
+  const { id } = await params;
+
+  let c: CaseDetail;
+  let me: Me;
+  try {
+    [c, me] = await Promise.all([getCase(id), getMe()]);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) notFound();
+    const signedOut = e instanceof ApiError && e.status === 401;
+    return (
+      <main className="mx-auto w-full max-w-4xl space-y-4 p-4">
+        <Notice title={signedOut ? "Session expired" : "Case unavailable"}>
+          {signedOut
+            ? "Your session has expired; reload to sign in again."
+            : "The case service could not be reached. Try again shortly."}
+        </Notice>
+        <Link className="underline underline-offset-2" href="/queue">
+          Back to queue
+        </Link>
+      </main>
+    );
+  }
+
+  // Each of these degrades on its own: names fall back to ids, evidence to its panel's error.
+  const [users, evidence] = await Promise.all([
+    listUsers().catch(() => []),
+    getEvidence(id).catch(() => null),
+  ]);
+  const names = Object.fromEntries(users.map((u) => [u.user_id, u.display_name]));
+  const payments = evidence?.payments.length ?? 0;
+
+  return (
+    <main className="mx-auto flex w-full max-w-7xl flex-col gap-4 p-4 sm:block sm:space-y-4 md:p-6">
+      <CaseHeader case={c} me={me} users={users} />
+      <FlagBanner />
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
+        <div className="min-w-0 space-y-4">
+          <Panel
+            title={evidence ? `Evidence · ${payments} payment${payments === 1 ? "" : "s"}` : "Evidence"}
+            subtitle={evidence && hasHighlights(evidence) ? "Matching fields highlighted" : undefined}
+            error={evidence === null}
+          >
+            {evidence && <EvidenceTable evidence={evidence} />}
+          </Panel>
+          <Card size="sm" className="min-w-0">
+            <CardHeader>
+              <CardTitle>Why this was flagged</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="whitespace-pre-wrap break-words text-muted-foreground">{c.reason}</p>
+            </CardContent>
+          </Card>
+        </div>
+        <div className="min-w-0 space-y-4">
+          <NotesPanel caseId={c.case_id} notes={c.notes} names={names} canWrite={canWorkCase(me, c)} />
+          <Timeline case={c} names={names} />
+        </div>
+      </div>
+    </main>
+  );
+}

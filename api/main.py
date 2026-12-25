@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,6 +33,9 @@ from pydantic import BaseModel, Field
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
 from api.cases import Case, CaseState, CaseStore, InvalidTransition
+from api.evidence import EvidenceIndex
+from api.stats import compute_stats
+from api.users import UserDirectory
 
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
@@ -40,6 +43,7 @@ DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
 NOT_FOUND = {"detail": "Case not found"}
 LOG = logging.getLogger(__name__)
 CASE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+FIXED_TARGETS = frozenset({"cases", "users", "stats", "audit", "me"})  # non-case audit targets
 SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -48,7 +52,7 @@ def audit_target(case_id: str) -> str:
 
     Anything else (attacker-controlled, possibly unbounded) is recorded as a short hash.
     """
-    if case_id == "cases" or CASE_ID_RE.fullmatch(case_id):  # "cases" = the list target
+    if case_id in FIXED_TARGETS or CASE_ID_RE.fullmatch(case_id):
         return case_id
     return "invalid-id:" + hashlib.sha256(case_id.encode("utf-8", "replace")).hexdigest()[:16]
 
@@ -62,7 +66,15 @@ class DispositionBody(BaseModel):
     reason: str = Field(max_length=2000)
 
 
-def case_json(case: Case, *, detail: bool = False) -> dict:
+class AssignBody(BaseModel):
+    assignee: str = Field(max_length=200)
+
+
+class NoteBody(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+def case_json(case: Case, *, detail: bool = False, evidence: EvidenceIndex | None = None) -> dict:
     f = case.finding
     body = {
         "case_id": case.case_id,
@@ -78,9 +90,11 @@ def case_json(case: Case, *, detail: bool = False) -> dict:
         "assignees": sorted(case.assignees),
         "confirmed_by": case.confirmed_by,
         "referred_by": case.referred_by,
+        "vendor_name": evidence.vendor_name(f.entity_key) if evidence is not None else None,
     }
     if detail:
         body["history"] = case.history
+        body["notes"] = case.notes
     return body
 
 
@@ -94,6 +108,12 @@ def _can_disposition(p: Principal, case: Case) -> bool:
     if Role.supervisor in p.roles:
         return True
     return Role.auditor in p.roles and p.user_id in case.assignees
+
+
+def _path_target(request: Request) -> str:
+    """The case id from the path, else the first path segment (a fixed literal or hashed)."""
+    segment = request.url.path.strip("/").split("/", 1)[0] or "cases"
+    return request.path_params.get("case_id", segment)
 
 
 def _principal(request: Request) -> Principal:
@@ -111,7 +131,7 @@ def _principal(request: Request) -> Principal:
             raise AuthError("missing token")
         p = verifier.verify(token.strip())
     except AuthError:
-        target = audit_target(request.path_params.get("case_id", "cases"))
+        target = audit_target(_path_target(request))
         audit.append("anonymous", "auth_failed", target, {"outcome": 401})
         raise HTTPException(
             status_code=401,
@@ -125,7 +145,15 @@ def _principal(request: Request) -> Principal:
 Caller = Annotated[Principal, Depends(_principal)]
 
 
-def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> FastAPI:
+def create_app(
+    store: CaseStore,
+    audit: AuditLog,
+    verifier: TokenVerifier,
+    *,
+    evidence: EvidenceIndex | None = None,
+    users: UserDirectory | None = None,
+) -> FastAPI:
+    users = users if users is not None else UserDirectory({})
     app = FastAPI(title="State Audit Case API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.verifier = verifier
     app.state.audit = audit
@@ -164,11 +192,15 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
                             content={"detail": "Internal error; no change was made"})
 
     def audit_change(p: Principal, action: str, target: str, **extra):
-        """Store hook: writes the 200 record under the store lock, before the change applies."""
+        """Store hook: writes the 200 record under the store lock, before the change applies.
+
+        A callable extra is resolved against the locked case, so values that depend on
+        current state are read inside the lock."""
         def hook(case: Case) -> None:
             try:
+                resolved = {k: v(case) if callable(v) else v for k, v in extra.items()}
                 audit.append(p.user_id, action, audit_target(target),
-                             {"outcome": 200, "from_state": case.state.value, **extra})
+                             {"outcome": 200, "from_state": case.state.value, **resolved})
             except Exception as exc:  # any audit failure must veto the change
                 raise AuditWriteError("audit write failed") from exc
         return hook
@@ -186,7 +218,7 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
                                     headers=e.headers)
         endpoint = request.scope.get("endpoint")
         action = endpoint.__name__ if endpoint is not None else "invalid_request"
-        target = audit_target(request.path_params.get("case_id", "cases"))
+        target = audit_target(_path_target(request))
         audit.append(p.user_id, action, target, {"outcome": 422})
         return await request_validation_exception_handler(request, exc)
 
@@ -194,7 +226,7 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
     def list_cases(p: Caller):
         if not p.roles & READ_ROLES:
             return forbidden(p, "list_cases", "cases")
-        visible = [case_json(c) for c in store.list() if _can_read(p, c)]
+        visible = [case_json(c, evidence=evidence) for c in store.list() if _can_read(p, c)]
         return respond(p, "list_cases", "cases", 200, visible, count=len(visible))
 
     @app.get("/cases/{case_id}")
@@ -204,7 +236,7 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
         case = store.get(case_id)
         if case is None or not _can_read(p, case):
             return respond(p, "read_case", case_id, 404, NOT_FOUND)
-        return respond(p, "read_case", case_id, 200, case_json(case, detail=True))
+        return respond(p, "read_case", case_id, 200, case_json(case, detail=True, evidence=evidence))
 
     @app.post("/cases/{case_id}/disposition")
     def disposition(case_id: str, body: DispositionBody, p: Caller):
@@ -232,7 +264,104 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
                            {"detail": "Transition not allowed from the current state"}, **moves)
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+
+    @app.get("/me")
+    def read_me(p: Caller):
+        return respond(p, "read_me", "me", 200, {
+            "user_id": p.user_id,
+            "display_name": users.display_name(p.user_id),
+            "roles": sorted(str(r) for r in p.roles),
+        })
+
+    @app.get("/users")
+    def list_users(p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "list_users", "users")
+        body = [{"user_id": u.user_id, "display_name": u.display_name,
+                 "roles": sorted(u.roles)} for u in users.all()]
+        return respond(p, "list_users", "users", 200, body, count=len(body))
+
+    @app.post("/cases/{case_id}/assignment")
+    def assignment(case_id: str, body: AssignBody, p: Caller):
+        if Role.supervisor not in p.roles:
+            return forbidden(p, "assignment", case_id)
+        case = store.get(case_id)
+        if case is None:
+            return respond(p, "assignment", case_id, 404, NOT_FOUND)
+        if body.assignee not in users.auditors():
+            return respond(p, "assignment", case_id, 422, {"detail": "Unknown auditor"})
+        try:
+            updated = store.reassign(
+                case_id, body.assignee, p.user_id,
+                audit=audit_change(p, "assignment", case_id,
+                                   **{"from": lambda c: sorted(c.assignees), "to": body.assignee}),
+            )
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+
+    @app.get("/stats")
+    def read_stats(p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_stats", "stats")
+        visible = [c for c in store.list() if _can_read(p, c)]
+        return respond(p, "read_stats", "stats", 200, compute_stats(visible, evidence),
+                       count=len(visible))
+
+    @app.get("/audit")
+    def read_audit(
+        p: Caller,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        before: Annotated[int | None, Query(ge=1)] = None,
+    ):
+        if not p.roles & READ_ALL_ROLES:
+            return forbidden(p, "read_audit", "audit")
+        records = audit.read(limit=limit, before=before)
+        verified = audit.verify()[0]
+        return respond(p, "read_audit", "audit", 200,
+                       {"records": records, "verified": verified}, count=len(records))
+
+    @app.get("/cases/{case_id}/evidence")
+    def read_evidence(case_id: str, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_evidence", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "read_evidence", case_id, 404, NOT_FOUND)
+        if evidence is None:
+            return respond(p, "read_evidence", case_id, 503,
+                           {"detail": "Evidence source not configured"})
+        return respond(p, "read_evidence", case_id, 200, evidence.evidence(case.finding))
+
+    @app.get("/cases/{case_id}/notes")
+    def read_notes(case_id: str, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_notes", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "read_notes", case_id, 404, NOT_FOUND)
+        return respond(p, "read_notes", case_id, 200, case.notes, count=len(case.notes))
+
+    @app.post("/cases/{case_id}/notes")
+    def add_note(case_id: str, body: NoteBody, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "add_note", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "add_note", case_id, 404, NOT_FOUND)
+        if not _can_disposition(p, case):
+            return forbidden(p, "add_note", case_id)
+        text = body.text.strip()
+        if not text:
+            return respond(p, "add_note", case_id, 422, {"detail": "Note text is required"})
+        try:
+            updated = store.add_note(
+                case_id, p.user_id, text, audit=audit_change(p, "add_note", case_id, note=text)
+            )
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
 
     @app.post("/cases/{case_id}/referral")
     def referral(case_id: str, p: Caller):
@@ -250,13 +379,14 @@ def create_app(store: CaseStore, audit: AuditLog, verifier: TokenVerifier) -> Fa
                           "the person who confirmed it"})
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True))
+        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
 
     return app
 
 
-def _assign_round_robin(case_ids: list[str]) -> dict[str, set[str]]:
-    auditors = ("auditor-1", "auditor-2")
+def _assign_round_robin(case_ids: list[str], auditors: list[str]) -> dict[str, set[str]]:
+    if not auditors:
+        raise RuntimeError("DEV_USERS must include at least one user with the auditor role")
     return {cid: {auditors[i % len(auditors)]} for i, cid in enumerate(case_ids)}
 
 
@@ -270,25 +400,41 @@ def _newest_run(runs_dir: Path) -> Path:
 def dev_app() -> FastAPI:
     """Local development app: ``APP_ENV=dev uvicorn api.main:dev_app --factory``.
 
-    Loads the newest run under ``out/runs``, assigns cases round-robin to
-    ``auditor-1`` / ``auditor-2`` and verifies tokens with the PEM in
-    ``DEV_JWT_PUBLIC_KEY``. Refuses to start in any other environment.
+    Needs ``DEV_INPUT_DIR`` (the CSVs the run was computed from; verified against the
+    newest run's manifest) and ``DEV_JWT_PUBLIC_KEY`` (PEM). ``DEV_USERS`` (JSON user
+    directory) defaults to the four dev users from ``scripts.dev_tokens``. Cases are
+    assigned round-robin to the directory's auditors. Refuses to start outside dev.
     """
     if os.environ.get("APP_ENV") != "dev":
         raise RuntimeError("dev_app() runs only with APP_ENV=dev")
-    from detection.run import read_findings
+    from api.evidence import InputMismatch, verify_inputs
+    from detection.run import load_inputs, read_findings
+    from scripts.dev_tokens import DEV_USERS
 
     public_key = os.environ.get("DEV_JWT_PUBLIC_KEY")
     if not public_key:
         raise RuntimeError("DEV_JWT_PUBLIC_KEY must hold the dev RSA public key (PEM)")
+    input_dir = os.environ.get("DEV_INPUT_DIR")
+    if not input_dir:
+        raise RuntimeError("DEV_INPUT_DIR must point at the CSVs the detection run used")
     out = Path("out")
-    findings = read_findings(_newest_run(out / "runs"))
+    run_dir = _newest_run(out / "runs")
+    inputs = load_inputs(Path(input_dir))
+    try:
+        verify_inputs(inputs, json.loads((run_dir / "manifest.json").read_text()))
+    except InputMismatch as exc:
+        raise RuntimeError(f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
+    users = UserDirectory.from_json(os.environ.get("DEV_USERS") or json.dumps(DEV_USERS))
+    findings = read_findings(run_dir)
     store = CaseStore.from_findings(
-        findings, _assign_round_robin([f.finding_id for f in findings])
+        findings, _assign_round_robin([f.finding_id for f in findings], users.auditors())
     )
     verifier = JwtVerifier(
         public_key,
         audience=os.environ.get("DEV_JWT_AUDIENCE", "api://state-audit-dev"),
         issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
     )
-    return create_app(store, AuditLog(out / "audit.jsonl"), verifier)
+    return create_app(
+        store, AuditLog(out / "audit.jsonl"), verifier,
+        evidence=EvidenceIndex(inputs), users=users,
+    )

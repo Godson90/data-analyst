@@ -157,6 +157,25 @@ class AuditLog:
         with self._lock:
             return self._seq, self._prev_hash
 
+    def read(self, limit: int = 50, before: int | None = None) -> list[dict]:
+        """Records newest first; with ``before``, only those with ``seq < before``."""
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        records: list[dict] = []
+        for line in reversed(self._read_lines()):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue  # garbled line: verify() reports it
+            if not isinstance(record, dict) or type(record.get("seq")) is not int:
+                continue
+            if before is not None and record["seq"] >= before:
+                continue
+            records.append(record)
+            if len(records) == limit:
+                break
+        return records
+
     def verify(self, expected_head: tuple[int, str] | None = None) -> tuple[bool, int | None]:
         """Return ``(True, None)`` if the chain is intact, else ``(False, first_bad_seq)``.
 
