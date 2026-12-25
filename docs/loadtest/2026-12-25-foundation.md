@@ -15,35 +15,64 @@ Date 2026-12-25. Scenario, commands and pass criteria: `loadtest/README.md`.
   `/cases/{id}` 16%, `/cases/{id}/evidence` 10%, notes 5%, dispositions 3%,
   `/audit?kind=changes` 1%, reassignments 0.3%. Dossier requests are deferred to Plan B.
 
-## Final run (run 2)
+## Final run (run 3, at the fix head)
+
+Code: branch `feat/phase-2-foundation` after the final-review fixes (sticky bad verify,
+constant-size verify cache, periodic forced verify and pool close inside `create_app`'s
+lifespan, `audit_log (kind, seq DESC)` index, state-aware disposition mix). Exactly the
+procedure in `loadtest/README.md` (fresh `audit_load`, `synth --payments 20000`, 149 cases,
+`dev_tokens --users 300`, `uvicorn --workers 4`, `locust -u 300 -r 30 -t 10m --stop-timeout 30`),
+with one deliberate change: **`AUDIT_FULL_VERIFY_SECONDS=60`** (default 300), so each of the 4
+workers ran its forced full-chain scan about 10 times during the run, over a chain growing to
+~89k rows. Run 3 is therefore a worse case than production defaults.
 
 | Endpoint | Requests | Failures | p50 ms | p95 ms | p99 ms | max ms |
 |---|---:|---:|---:|---:|---:|---:|
-| GET /cases | 23,453 | 0 | 17 | 92 | 200 | 753 |
-| GET /cases/{id} | 14,234 | 0 | 8 | 59 | 180 | 686 |
-| GET /cases/{id}/evidence | 8,749 | 0 | 8 | 61 | 200 | 671 |
-| GET /stats | 34,409 | 0 | 17 | 85 | 220 | 767 |
-| GET /audit?kind=changes | 885 | 0 | 15 | 86 | 210 | 639 |
-| GET /users (setup, supervisors) | 39 | 0 | 19 | 169 | 169 | 169 |
-| POST /cases/{id}/notes | 4,124 | 0 | 12 | 79 | 210 | 446 |
-| POST /cases/{id}/disposition | 2,534 | 0 | 11 | 74 | 200 | 659 |
-| POST /cases/{id}/assignment | 245 | 0 | 13 | 91 | 180 | 345 |
-| **Aggregated** | **88,672** | **0** | 14 | 81 | 210 | 767 |
+| GET /cases | 23,288 | 0 | 20 | 160 | 490 | 2,316 |
+| GET /cases/{id} | 14,821 | 0 | 10 | 120 | 410 | 1,887 |
+| GET /cases/{id}/evidence | 8,418 | 0 | 9 | 130 | 450 | 1,612 |
+| GET /stats | 36,924 | 0 | 21 | 160 | 470 | 2,046 |
+| GET /audit?kind=changes | 915 | 0 | 18 | 170 | 540 | 2,097 |
+| GET /users (setup, supervisors) | 39 | 0 | 25 | 92 | 100 | 105 |
+| POST /cases/{id}/notes | 4,039 | 0 | 14 | 150 | 430 | 2,036 |
+| POST /cases/{id}/disposition | 187 | 0 | 9 | 24 | 50 | 101 |
+| POST /cases/{id}/assignment | 232 | 0 | 16 | 250 | 740 | 840 |
+| **Aggregated** | **88,863** | **0** | 18 | 150 | 460 | 2,316 |
 
-- Errors: 0 failures, 0 responses with status 5xx, 0 connection errors.
-- Expected contention treated as success: 2,317 dispositions answered 409; 157 requests by
-  auditors whose case had been reassigned meanwhile answered 403/404 (they drop the case).
-  All are audited like any other request.
+- Errors: 0 failures, 0 responses with status 5xx, 0 connection errors; no
+  "verification FAILED" or traceback in the server log.
+- Dispositions: 187 succeeded (200), **0 answered 409**, 0 other. The scenario now reads
+  `/cases/{id}` first and picks a valid next state (open to confirmed / not_an_exception /
+  needs_follow_up; needs_follow_up to confirmed / not_an_exception), so 409 can only be a real
+  race. The ceiling is supply, not the mix: 149 cases take at most two successful
+  dispositions each, and once a user's cases are final they read `/stats` instead. Dispositions
+  therefore exercise the case-lock + `audit_head` write path 187 times, against about 220 in run 2
+  but with no 409s diluting the latency figure (p95 24 ms).
+- Reassignments 232; 130 requests by auditors whose case had moved answered 403/404 (<= 232, as required).
+- Referrals: not in the mix. Supervisor two-person referral load moves to Plan B, where it is
+  re-run together with the dossier mix (Ruling 4); referral latency at load is unproven.
 - Audit integrity (`python -m loadtest.check`, exit 0):
-  `audit check PASS: verify=ok rows=88673 seq=1..88673 gap_free=True expected_audited_requests=88673 match=True`
-  (88,672 audited requests plus 1 baseline row from the readiness probe; seeding writes none.)
+  `audit check PASS: verify=ok rows=88864 seq=1..88864 gap_free=True expected_audited_requests=88864 match=True`
+  (88,863 audited requests plus 1 baseline row from the readiness probe).
 
 | Threshold | Target | Result | |
 |---|---|---|---|
-| p95 reads | < 500 ms | 59-92 ms (worst: `/cases` 92) | pass |
-| p95 writes | < 1 s | 74-91 ms | pass |
+| p95 reads | < 500 ms | 92-170 ms (worst: `/audit` 170) | pass |
+| p95 writes | < 1 s | 24-250 ms | pass |
 | 5xx | 0 | 0 | pass |
 | check.py | exit 0 | exit 0 | pass |
+
+Cost of in-process full scans: versus run 2 (below) read p95 rose from 59-92 ms to 120-170 ms
+and p99 to 410-540 ms, max to about 2 s, because every 60 s each worker holds the GIL for a
+full rescan of a growing chain. That is within the targets here, but it grows with the chain;
+moving full verification out of the API workers into one advisory-locked job is the first Plan B
+item (final review I1 follow-up).
+
+## Previous run (run 2, before the review fixes)
+
+At 74d5d99, before the periodic forced scan and with the old 91%-409 disposition mix
+(88,672 requests, 0 failures, 0 5xx; 2,534 dispositions of which 2,317 were 409). Read p95
+59-92 ms, write p95 74-91 ms, check PASS (`rows=88673`). Superseded by run 3.
 
 ## Earlier run (run 1): thresholds missed
 
@@ -78,7 +107,7 @@ flight when Locust stopped (the server had audited them, the client never record
 response). Run 2 uses `--stop-timeout 30` so every request completes before the total is
 written; the count then matched exactly.
 
-## Post-fix check (review round 1)
+## Post-fix check (review round 1, superseded by run 3)
 
 After review, incremental verify gained a bounded-staleness guarantee: a daemon thread runs
 `verify(force=True)` every `AUDIT_FULL_VERIFY_SECONDS` (default 300) without holding the cache

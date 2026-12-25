@@ -27,7 +27,12 @@ REQUESTS_FILE = Path(os.environ.get("LOADTEST_REQUESTS_FILE", "out/loadtest/requ
 
 _lock = threading.Lock()
 _counts = {"audited_requests": 0, "no_response": 0, "expected_409": 0, "stale_case_access": 0,
-           "reassignments": 0}
+           "reassignments": 0, "dispositions_ok": 0}
+# Valid next dispositions by current case state (api.cases.DISPOSITION_TRANSITIONS).
+_NEXT_DISPOSITIONS = {
+    "open": ["confirmed", "not_an_exception", "needs_follow_up"],
+    "needs_follow_up": ["confirmed", "not_an_exception"],
+}
 _identities: itertools.cycle | None = None
 
 
@@ -78,6 +83,7 @@ class CaseUser(HttpUser):
         self.role = roles[0]
         self.headers = {"Authorization": f"Bearer {token}"}
         self.case_ids: list[str] = []
+        self.terminal: set[str] = set()  # cases this user knows can take no more dispositions
         self.auditors: list[str] = []
         self._refresh_cases(name="/cases")
         if self.role == "supervisor":
@@ -163,12 +169,53 @@ class CaseUser(HttpUser):
 
     @task(5)
     def disposition(self) -> None:
+        """Read the case state first, then choose a valid next disposition. A 409 can then
+        only come from a true race with another user."""
         if self.role == "oversight":
             self._read_stats()
             return
-        state = random.choice(["confirmed", "not_an_exception", "needs_follow_up"])
-        self._case_request("POST", "/disposition", "/cases/{id}/disposition",
-                           json={"state": state, "reason": "load test"})
+        candidates = [c for c in self.case_ids if c not in self.terminal]
+        if not candidates:  # every case this user can see is already final
+            self._read_stats()
+            return
+        case_id = random.choice(candidates)
+        with self.client.get(f"/cases/{case_id}", headers=self.headers, name="/cases/{id}",
+                             catch_response=True) as r:
+            if r.status_code != 200:
+                if r.status_code in (403, 404) and self.role == "auditor":
+                    _bump("stale_case_access")
+                    self.case_ids.remove(case_id)
+                    r.success()
+                else:
+                    r.failure(f"/cases/{{id}} -> {r.status_code}")
+                return
+            state = r.json()["state"]
+            r.success()
+        options = _NEXT_DISPOSITIONS.get(state)
+        if not options:
+            self.terminal.add(case_id)
+            self._read_stats()
+            return
+        target = random.choice(options)
+        with self.client.post(f"/cases/{case_id}/disposition", headers=self.headers,
+                              name="/cases/{id}/disposition", catch_response=True,
+                              json={"state": target, "reason": "load test"}) as r:
+            code = r.status_code
+            if code == 200:
+                _bump("dispositions_ok")
+                if target != "needs_follow_up":
+                    self.terminal.add(case_id)
+                r.success()
+            elif code == 409:  # lost a real race with another user
+                _bump("expected_409")
+                self.terminal.add(case_id)
+                r.success()
+            elif code in (403, 404) and self.role == "auditor":
+                _bump("stale_case_access")
+                self.case_ids.remove(case_id)
+                r.success()
+            else:
+                r.failure(f"/cases/{{id}}/disposition -> {code}")
 
     @task(2)
     def reassign(self) -> None:

@@ -32,12 +32,16 @@ $PY/python -m loadtest.check --url $LOAD_URL --requests-file out/requests.json -
 Mix: reads 80 (`/cases` 25, `/cases/{id}` 25, `/cases/{id}/evidence` 15, `/stats` 10,
 `/audit?kind=changes` 5, supervisors/oversight only), writes 15 (notes 8, dispositions 5,
 reassignments 2, supervisors only), think time 1-3 s. Each locust user is one dev identity;
-case ids come from the user's own `/cases` response. A 409 on disposition is expected
-contention and counts as success; an auditor whose case was reassigned meanwhile gets
+case ids come from the user's own `/cases` response. A disposition first reads
+`/cases/{id}`, skips cases already final, and picks a valid next state (open ->
+confirmed/not_an_exception/needs_follow_up, needs_follow_up -> confirmed/not_an_exception), so a 409 is a true race
+with another user (counted as success, as `expected_409`; successes as `dispositions_ok`); an auditor whose case was reassigned meanwhile gets
 403/404, drops it from its list and counts it as `stale_case_access` (success). Everything
 else non-2xx is a failure. The run is failed (exit code 1) if `stale_case_access` exceeds
 the number of reassignments performed, since each reassignment strands at most one auditor. Roles that cannot perform a task (e.g. oversight writing) read
-`/stats` instead. Dossier requests are deferred to Plan B (no endpoint yet).
+`/stats` instead. Dossier requests and referrals (supervisor two-person approval) are deferred to Plan B.
+`AUDIT_FULL_VERIFY_SECONDS` (default 300) sets how often each API worker runs its forced full
+verify; the recorded run used 60 so it fires several times.
 
 `--stop-timeout 30` lets in-flight requests finish and be recorded, so the audited-request
 count is exact. Case count is about 150, so most of the 240 auditors own no case and read
