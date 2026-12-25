@@ -192,17 +192,24 @@ class AuditLog:
                 hashes.append(record["hash"])
         return True, None, hashes
 
-    def verify(self, expected_head: tuple[int, str] | None = None) -> tuple[bool, int | None]:
+    def verify(
+        self, expected_head: tuple[int, str] | None = None, *, force: bool = False
+    ) -> tuple[bool, int | None]:
         """Return ``(True, None)`` if the chain is intact, else ``(False, first_bad_seq)``.
 
         ``first_bad_seq`` is the seq the first bad row should have had (its position).
         The stored ``audit_head`` and, if given, ``expected_head`` (an externally
         anchored ``head()``) must match the chain; otherwise ``(False, anchor_seq)``.
         The full scan is cached and only repeated when the head has moved.
+
+        Cached results are NOT tamper-evident against someone with database write
+        access: an edit made after a scan is only seen when the head moves or with
+        ``force=True``, which skips the cache, rescans and refreshes it. Scheduled
+        integrity checks and anchor checks must use ``force=True``.
         """
         head = self.head()
         with self._cache_lock:
-            if self._cache is None or self._cache[0] != head:
+            if force or self._cache is None or self._cache[0] != head:
                 ok, bad, hashes = self._scan()
                 self._cache = (head, (ok, bad, hashes))
             ok, bad, hashes = self._cache[1]

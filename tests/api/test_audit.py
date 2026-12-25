@@ -161,6 +161,16 @@ def test_verify_is_cached_until_head_moves(log, monkeypatch):
     assert len(scans) == 2
 
 
+def test_force_verify_detects_tamper_after_cached_pass(log, clean_db):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    with clean_db.connection() as conn:
+        conn.execute("UPDATE audit_log SET detail = '{\"i\":999}' WHERE seq = 2")
+    assert log.verify() == (True, None)  # cached: head has not moved
+    assert log.verify(force=True) == (False, 2)
+    assert log.verify() == (False, 2)  # cache refreshed by the forced scan
+
+
 def test_concurrent_appends_from_separate_pools_are_gap_free(clean_db, database_url):
     errors = []
 
