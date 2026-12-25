@@ -111,6 +111,17 @@ def test_nul_in_body_is_422(client, auth, case_ids):
     assert r.status_code == 422
 
 
+def test_list_preserves_seed_order(clean_db, findings, auth, verifier, audit, monkeypatch):
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    rev = list(reversed(findings))
+    store = CaseStore.from_findings(clean_db, rev, {})
+    expected = [f.finding_id for f in rev]
+    assert [c.case_id for c in store.list()] == expected
+    c = TestClient(create_app(store, audit, verifier))
+    r = c.get("/cases", headers=auth("sup-1", "supervisor"))
+    assert [x["case_id"] for x in r.json()] == expected
+
+
 def test_store_get_returns_copy(store, case_ids):
     store.get(case_ids["a1"]).assignees.add("intruder")
     assert store.get(case_ids["a1"]).assignees == {"auditor-1"}

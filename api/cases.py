@@ -141,7 +141,7 @@ class CaseStore:
             raise ValueError(f"assignments reference unknown case ids: {sorted(unknown)}")
         inserted = 0
         with self._pool.connection() as conn:
-            for case_id, f in by_id.items():
+            for case_id, f in by_id.items():  # dict keeps findings order -> seq order
                 row = conn.execute(
                     "INSERT INTO cases (case_id, finding, state) VALUES (%s, %s, %s)"
                     " ON CONFLICT (case_id) DO NOTHING RETURNING case_id",
@@ -172,7 +172,7 @@ class CaseStore:
         suffix = " FOR UPDATE" if lock else ""
         rows = conn.execute(
             f"SELECT case_id, finding, state, confirmed_by, referred_by FROM cases {where}"
-            f" ORDER BY case_id{suffix}",
+            f" ORDER BY seq{suffix}",
             params,
         ).fetchall()
         if not rows:
