@@ -230,7 +230,7 @@ def test_referral_unknown_case_404(client, auth):
 
 
 def _records(audit):
-    return [json.loads(line) for line in audit.path.read_text().splitlines()]
+    return list(reversed(audit.read(limit=200)))
 
 
 def test_every_action_audited_and_chain_valid(client, auth, case_ids, audit):
@@ -262,7 +262,7 @@ def test_every_action_audited_and_chain_valid(client, auth, case_ids, audit):
     ]
     assert recs[0]["target"] == "cases" and recs[2]["target"] == c
     assert recs[0]["actor"] == "auditor-1" and recs[-1]["actor"] == "sup-2"
-    assert "Bearer" not in audit.path.read_text()
+    assert "Bearer" not in json.dumps(audit.read(limit=200))
 
 
 def test_schema_invalid_body_is_audited(client, auth, case_ids, audit):
@@ -413,7 +413,7 @@ class _FailingAudit:
     """Wraps the real AuditLog; raises on append for the given action."""
 
     def __init__(self, inner, fail_action):
-        self.inner, self.fail_action, self.path = inner, fail_action, inner.path
+        self.inner, self.fail_action = inner, fail_action
 
     def append(self, actor, action, target, detail):
         if action == self.fail_action:
@@ -534,7 +534,7 @@ def test_unauthenticated_junk_id_target_is_hashed_and_bounded(client, audit):
     rec = _records(audit)[-1]
     assert rec["action"] == "auth_failed"
     assert rec["target"].startswith("invalid-id:") and len(rec["target"]) == len("invalid-id:") + 16
-    assert junk not in audit.path.read_text()
+    assert junk not in json.dumps(audit.read(limit=200))
 
 
 def test_authenticated_invalid_id_same_404_hashed_target(client, auth, audit):

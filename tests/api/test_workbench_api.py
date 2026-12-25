@@ -89,7 +89,7 @@ def test_add_note_by_assignee_then_listed(client_ev, auth, audit, case_ids):
     assert notes[0]["author"] == "auditor-1"
     assert notes[0]["text"] == "Called vendor"
     assert "created_at" in notes[0]
-    records = [json.loads(line) for line in audit.path.read_text().splitlines()]
+    records = list(reversed(audit.read(limit=200)))
     add = [r for r in records if r["action"] == "add_note"][-1]
     assert add["detail"]["note"] == "Called vendor"
 

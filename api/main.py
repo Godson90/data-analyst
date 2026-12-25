@@ -36,6 +36,7 @@ from api.cases import Case, CaseState, CaseStore, InvalidTransition
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
 from api.users import UserDirectory
+from db.pool import make_pool
 
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
@@ -435,6 +436,6 @@ def dev_app() -> FastAPI:
         issuer=os.environ.get("DEV_JWT_ISSUER", "https://dev.local/issuer"),
     )
     return create_app(
-        store, AuditLog(out / "audit.jsonl"), verifier,
+        store, AuditLog(make_pool(os.environ["DATABASE_URL"])), verifier,
         evidence=EvidenceIndex(inputs), users=users,
     )

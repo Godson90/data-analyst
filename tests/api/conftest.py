@@ -111,8 +111,8 @@ def store(findings, case_ids) -> CaseStore:
 
 
 @pytest.fixture
-def audit(tmp_path) -> AuditLog:
-    return AuditLog(tmp_path / "audit.jsonl")
+def audit(clean_db) -> AuditLog:
+    return AuditLog(clean_db)
 
 
 @pytest.fixture
