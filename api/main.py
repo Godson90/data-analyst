@@ -458,6 +458,26 @@ def _newest_run(runs_dir: Path) -> Path:
     return max(runs, key=lambda d: json.loads((d / "manifest.json").read_text())["started_at"])
 
 
+def _load_dev_documents(pool) -> None:
+    """Load invoice documents when ``documents`` is empty (caller holds the source-load lock).
+
+    The directory is ``DEV_DOCS_DIR``, else ``out/docs`` when it holds an ``index.csv``.
+    """
+    from db.documents import load_documents
+
+    with pool.connection() as conn:
+        if conn.execute("SELECT count(*) AS n FROM documents").fetchone()["n"]:
+            return
+    docs_dir = os.environ.get("DEV_DOCS_DIR")
+    if not docs_dir:
+        if not (Path("out") / "docs" / "index.csv").exists():
+            LOG.info("no invoice documents loaded: set DEV_DOCS_DIR or generate out/docs")
+            return
+        docs_dir = str(Path("out") / "docs")
+    n = load_documents(pool, Path(docs_dir))
+    LOG.info("loaded %d invoice documents from %s", n, docs_dir)
+
+
 def dev_app() -> FastAPI:
     """Local development app: ``APP_ENV=dev uvicorn api.main:dev_app --factory``.
 
@@ -507,6 +527,7 @@ def dev_app() -> FastAPI:
                     except InputMismatch as exc:
                         raise RuntimeError(
                             f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
+                _load_dev_documents(pool)
                 store = CaseStore.from_findings(
                     pool, findings,
                     _assign_round_robin([f.finding_id for f in findings], users.auditors()))

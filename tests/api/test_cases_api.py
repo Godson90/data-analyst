@@ -759,3 +759,26 @@ def test_create_app_starts_no_scan_by_default(store, audit, verifier, monkeypatc
     with TestClient(create_app(store, audit, verifier, pool=Pool())):
         assert len(running()) == before
     assert Pool.closed == 1
+
+
+def test_dev_app_loads_documents_when_present(dev_env, clean_db, monkeypatch):
+    from scripts.synth import generate
+    from scripts.synth_docs import generate_documents
+
+    docs_dir = Path("custom_docs")
+    generate_documents(generate(7), seed=7, out_dir=docs_dir)
+    monkeypatch.setenv("DEV_DOCS_DIR", str(docs_dir))
+    dev_app()
+    with clean_db.connection() as conn:
+        n = conn.execute("SELECT count(*) AS n FROM documents").fetchone()["n"]
+        pages = conn.execute("SELECT count(*) AS n FROM document_pages").fetchone()["n"]
+    assert n > 0 and pages >= n
+
+
+def test_dev_app_without_documents_continues(dev_env, clean_db, monkeypatch, caplog):
+    monkeypatch.delenv("DEV_DOCS_DIR", raising=False)
+    with caplog.at_level("INFO"):
+        dev_app()
+    assert "no invoice documents loaded" in caplog.text
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM documents").fetchone()["n"] == 0

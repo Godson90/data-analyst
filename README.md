@@ -32,7 +32,9 @@ export DATABASE_URL=postgresql://audit:audit@127.0.0.1:5433/audit
 # 3. dev public key, user tokens and user list (the signing key is never written to disk)
 .venv/bin/python -m scripts.dev_tokens --out out/dev
 # 4. the API: migrates, loads DEV_INPUT_DIR into Postgres on first start (refuses if it is not
-#    the data the run used), seeds cases; any number of workers may start together
+#    the data the run used), loads the invoice PDFs from DEV_DOCS_DIR (default out/docs, if it
+#    has an index.csv) when the documents table is empty, seeds cases; any number of workers
+#    may start together. To load documents by hand: python -m db.load_documents --url "$DATABASE_URL" --dir out/docs
 APP_ENV=dev DEV_INPUT_DIR=out/synth DEV_JWT_PUBLIC_KEY="$(cat out/dev/dev_public.txt)" \
   DEV_USERS="$(cat out/dev/users.json)" .venv/bin/uvicorn api.main:dev_app --factory --port 8000 --workers 2
 # 5. the web app
