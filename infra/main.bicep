@@ -2,6 +2,8 @@
 // until ATO. Subscription-scope deployment is not used; deploy into an existing resource group.
 targetScope = 'resourceGroup'
 
+import { cmkConfig } from 'modules/postgres.bicep'
+
 @allowed(['usgovvirginia', 'usgovarizona', 'usgovtexas'])
 param location string
 
@@ -27,11 +29,8 @@ param postgresAdminType string = 'Group'
 param postgresSkuName string = 'Standard_D2ds_v5'
 param postgresStorageGB int = 128
 
-@description('Key Vault key URI for Postgres CMK; empty uses the service-managed key.')
-param postgresCmkKeyId string = ''
-
-@description('User-assigned identity resource ID that can use the CMK key. Required with postgresCmkKeyId.')
-param postgresCmkIdentityId string = ''
+@description('Postgres customer-managed key (all four fields required); null uses the service-managed key.')
+param postgresCustomerManagedKey cmkConfig?
 
 var tags = {
   app: 'state-audit-analytics'
@@ -100,8 +99,7 @@ module postgres 'modules/postgres.bicep' = {
     adminObjectId: postgresAdminObjectId
     adminName: postgresAdminName
     adminType: postgresAdminType
-    customerManagedKeyId: postgresCmkKeyId
-    customerManagedKeyIdentityId: postgresCmkIdentityId
+    customerManagedKey: postgresCustomerManagedKey
   }
 }
 

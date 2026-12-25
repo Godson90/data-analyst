@@ -1,6 +1,18 @@
 // Azure Database for PostgreSQL Flexible Server: v17, no public network access, private endpoint,
 // Entra-only authentication (no passwords), geo-redundant backup, diagnostics to Log Analytics,
 // `audit` database, optional customer-managed key.
+@export()
+type cmkConfig = {
+  @description('Key Vault key URI for the primary region.')
+  keyId: string
+  @description('Resource ID of the user-assigned identity with access to the primary key.')
+  identityId: string
+  @description('Key Vault key URI for geo-redundant backups.')
+  geoBackupKeyId: string
+  @description('Resource ID of the user-assigned identity with access to the geo backup key.')
+  geoBackupIdentityId: string
+}
+
 param location string
 param tags object
 param name string
@@ -27,14 +39,10 @@ param adminName string
 @allowed(['User', 'Group', 'ServicePrincipal'])
 param adminType string = 'Group'
 
-@description('Key Vault key URI for a customer-managed key. Empty keeps the service-managed key.')
-param customerManagedKeyId string = ''
+@description('Customer-managed key settings. Null keeps the service-managed key. All fields are required when set (geo-redundant backup needs its own key and identity).')
+param customerManagedKey cmkConfig?
 
-@description('Resource ID of the user-assigned identity with access to the key. Required when customerManagedKeyId is set.')
-param customerManagedKeyIdentityId string = ''
-
-var useCmk = !empty(customerManagedKeyId)
-
+var cmk = customerManagedKey
 resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2025-08-01' = {
   name: name
   location: location
@@ -43,12 +51,13 @@ resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2025-08-01' = {
     name: skuName
     tier: 'GeneralPurpose'
   }
-  identity: useCmk
+  identity: cmk != null
     ? {
         type: 'UserAssigned'
-        userAssignedIdentities: {
-          '${customerManagedKeyIdentityId}': {}
-        }
+        userAssignedIdentities: union(
+          { '${cmk!.identityId}': {} },
+          { '${cmk!.geoBackupIdentityId}': {} }
+        )
       }
     : null
   properties: {
@@ -69,11 +78,13 @@ resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2025-08-01' = {
     network: {
       publicNetworkAccess: 'Disabled'
     }
-    dataEncryption: useCmk
+    dataEncryption: cmk != null
       ? {
           type: 'AzureKeyVault'
-          primaryKeyURI: customerManagedKeyId
-          primaryUserAssignedIdentityId: customerManagedKeyIdentityId
+          primaryKeyURI: cmk!.keyId
+          primaryUserAssignedIdentityId: cmk!.identityId
+          geoBackupKeyURI: cmk!.geoBackupKeyId
+          geoBackupUserAssignedIdentityId: cmk!.geoBackupIdentityId
         }
       : null
   }
