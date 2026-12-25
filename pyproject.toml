@@ -18,6 +18,7 @@ dependencies = [
   "psycopg[binary]==3.3.11",
   "psycopg-pool==3.3.4",
   "pypdf==7.4.2",
+  "mcp==2.4.1",
 ]
 
 [project.optional-dependencies]
@@ -31,7 +32,7 @@ loadtest = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["detection*", "scripts*", "api*", "db*", "agents*", "loadtest*"]
+include = ["detection*", "scripts*", "api*", "db*", "agents*", "mcp_servers*", "loadtest*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

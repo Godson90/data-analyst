@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+from mcp_servers import docs
+
+NOT_FOUND = {"error": "not_found", "detail": "No such record in this case's records"}
+
+
+def test_list_documents_scope(world):
+    f = world.dup_case()
+    s = world.scope(f)
+    pid = next(p for p in sorted(s.payment_ids) if _has_doc(world, p))
+    res = docs.list_documents(world.pool, s, payment_id=pid)
+    assert res["records"] and all(r["source_type"] == "document" for r in res["records"])
+    assert {r["doc_id"] for r in res["records"]} <= s.doc_ids
+    assert not any(k.startswith("remit") for r in res["records"] for k in r)
+    foreign = world.scope(world.other_case(f))
+    assert docs.list_documents(world.pool, s, payment_id=sorted(foreign.payment_ids)[0]) == NOT_FOUND
+
+
+def _has_doc(world, pid):
+    with world.pool.connection() as conn:
+        return conn.execute("SELECT 1 FROM documents WHERE payment_id = %s", (pid,)).fetchone()
+
+
+def test_read_document_returns_redacted_text_only(world):
+    f = world.dup_case()
+    s = world.scope(f)
+    doc_id = sorted(s.doc_ids)[0]
+    res = docs.read_document(world.pool, s, doc_id=doc_id)
+    assert set(res) == {"source_type", "source_id", "pages", "truncated"}
+    assert res["source_type"] == "document" and res["source_id"] == doc_id
+    with world.pool.connection() as conn:
+        stored = conn.execute(
+            "SELECT page, text FROM document_pages WHERE doc_id = %s ORDER BY page", (doc_id,)
+        ).fetchall()
+        remit = conn.execute(
+            "SELECT remit_address, remit_bank, remit_phone FROM documents WHERE doc_id = %s",
+            (doc_id,),
+        ).fetchone()
+    assert res["pages"] == [{"page": r["page"], "text": r["text"]} for r in stored]
+    blob = repr(res)
+    for v in remit.values():
+        if v:
+            assert v not in blob
+    foreign = world.scope(world.other_case(f))
+    assert docs.read_document(world.pool, s, doc_id=sorted(foreign.doc_ids)[0]) == NOT_FOUND
+    assert docs.read_document(world.pool, s, doc_id="nope") == NOT_FOUND
+
+
+def test_read_document_truncates_at_30000_chars(world):
+    s = world.scope(world.dup_case())
+    doc_id = sorted(s.doc_ids)[0]
+    with world.pool.connection() as conn:
+        conn.execute("UPDATE document_pages SET text = %s WHERE doc_id = %s AND page = 1",
+                     ("x" * 40000, doc_id))
+    res = docs.read_document(world.pool, s, doc_id=doc_id)
+    assert res["truncated"] and sum(len(p["text"]) for p in res["pages"]) == 30000
