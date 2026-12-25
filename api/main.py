@@ -23,7 +23,7 @@ import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -335,10 +335,11 @@ def create_app(
         p: Caller,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
         before: Annotated[int | None, Query(ge=1)] = None,
+        kind: Literal["all", "changes", "denied", "agent"] = "all",
     ):
         if not p.roles & READ_ALL_ROLES:
             return forbidden(p, "read_audit", "audit")
-        records = audit.read(limit=limit, before=before)
+        records = audit.read(limit=limit, before=before, kind=kind)
         verified = audit.verify()[0]
         return respond(p, "read_audit", "audit", 200,
                        {"records": records, "verified": verified}, count=len(records))

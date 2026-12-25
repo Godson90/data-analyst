@@ -148,8 +148,9 @@ export const getMe = () => request<Me>("/me");
 export const listUsers = () => request<UserInfo[]>("/users");
 export const listCases = () => request<CaseSummary[]>("/cases");
 export const getStats = () => request<Stats>("/stats");
-export const getAudit = (before?: number) =>
-  request<AuditPage>(`/audit?limit=50${before === undefined ? "" : `&before=${before}`}`);
+export type AuditKind = "all" | "changes" | "denied" | "agent";
+export const getAudit = (before?: number, kind: AuditKind = "changes") =>
+  request<AuditPage>(`/audit?limit=50&kind=${kind}${before === undefined ? "" : `&before=${before}`}`);
 
 export const getCase = async (id: string) => request<CaseDetail>(casePath(id));
 export const getEvidence = async (id: string) => request<Evidence>(casePath(id, "/evidence"));

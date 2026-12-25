@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, getCase, getEvidence, getNotes, listCases, postDisposition } from "./api";
+import { ApiError, getAudit, getCase, getEvidence, getNotes, listCases, postDisposition } from "./api";
 
 vi.mock("./session", () => ({
   getSession: async () => ({ apiBase: "http://api/", token: "tok", devUser: null }),
@@ -64,5 +64,14 @@ describe("api client", () => {
   it("is server-only", () => {
     const src = readFileSync(new URL("./api.ts", import.meta.url), "utf8");
     expect(src).toMatch(/^import "server-only";/m);
+  });
+
+  it("getAudit builds kind and before query", async () => {
+    const f = vi.fn().mockResolvedValue(ok({ records: [], verified: true }));
+    vi.stubGlobal("fetch", f);
+    await getAudit(10, "denied");
+    await getAudit();
+    expect(f.mock.calls[0][0]).toBe("http://api/audit?limit=50&kind=denied&before=10");
+    expect(f.mock.calls[1][0]).toBe("http://api/audit?limit=50&kind=changes");
   });
 });

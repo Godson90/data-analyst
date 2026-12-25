@@ -246,6 +246,31 @@ def test_audit_read_does_not_include_its_own_record(client_ev, auth, audit):
     assert [rec["seq"] for rec in page.json()["records"]] == [1]
 
 
+def test_audit_kind_filter(client_ev, auth, case_ids):
+    body = {"state": "confirmed", "reason": "checked"}
+    ok = client_ev.post(f"/cases/{case_ids['a1']}/disposition", json=body,
+                        headers=auth("auditor-1", "auditor"))
+    assert ok.status_code == 200
+    denied = client_ev.post(f"/cases/{case_ids['a1']}/disposition", json=body,
+                            headers=auth("ov-1", "oversight"))
+    assert denied.status_code == 403
+    client_ev.get("/me", headers=auth("auditor-1", "auditor"))
+    h = auth("sup-1", "supervisor")
+
+    def actions(query):
+        r = client_ev.get(f"/audit{query}", headers=h)
+        assert r.status_code == 200
+        return [(x["action"], x["detail"].get("outcome")) for x in r.json()["records"]]
+
+    assert actions("?kind=changes") == [("disposition", 200)]
+    assert actions("?kind=denied") == [("disposition", 403)]
+    everything = actions("")
+    assert {("disposition", 200), ("disposition", 403), ("read_me", 200)} <= set(everything)
+    assert ("read_audit", 200) in everything  # earlier reads of the log are audited too
+    assert set(actions("?kind=all")) == set(everything)
+    assert client_ev.get("/audit?kind=bogus", headers=h).status_code == 422
+
+
 def _vendor_case_app(audit, verifier, evidence):
     from detection.models import Finding
 
