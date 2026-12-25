@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -35,6 +35,10 @@ function kill(child: ChildProcess) {
 
 /** Builds data in a temp dir, starts both servers, returns the teardown. */
 export default async function globalSetup() {
+  for (const url of [`${API}/me`, `${SITE}/`]) {
+    const up = await fetch(url, { redirect: "manual" }).then(() => true, () => false);
+    if (up) throw new Error(`${url} already answers; stop the other server before running e2e`);
+  }
   const dir = mkdtempSync(path.join(tmpdir(), "workbench-e2e-"));
   const env = { ...process.env, PYTHONPATH: REPO };
   const py = (...args: string[]) => execFileSync(PYTHON, args, { cwd: dir, env, stdio: "inherit" });
@@ -44,18 +48,20 @@ export default async function globalSetup() {
 
   const read = (f: string) => readFileSync(path.join(dir, "out", "dev", f), "utf8");
   const children: ChildProcess[] = [];
-  const start = (cmd: string, args: string[], cwd: string, extra: Record<string, string>) => {
-    const child = spawn(cmd, args, { cwd, env: { ...env, ...extra }, detached: true, stdio: "ignore" });
+  const start = (name: string, cmd: string, args: string[], cwd: string, extra: Record<string, string>) => {
+    const log = openSync(path.join(dir, `${name}.log`), "a");
+    const child = spawn(cmd, args, { cwd, env: { ...env, ...extra }, detached: true, stdio: ["ignore", log, log] });
+    closeSync(log);
     children.push(child);
   };
 
-  start(UVICORN, ["api.main:dev_app", "--factory", "--host", "127.0.0.1", "--port", "8765"], dir, {
+  start("api", UVICORN, ["api.main:dev_app", "--factory", "--host", "127.0.0.1", "--port", "8765"], dir, {
     APP_ENV: "dev",
     DEV_INPUT_DIR: path.join(dir, "out", "synth"),
     DEV_JWT_PUBLIC_KEY: read("dev_public.txt"),
     DEV_USERS: read("users.json"),
   });
-  start("npx", ["next", "dev", "-p", "3765"], WEB, {
+  start("web", "npx", ["next", "dev", "-p", "3765"], WEB, {
     APP_ENV: "dev",
     API_BASE_URL: API,
     DEV_TOKENS: read("tokens.json"),
@@ -69,6 +75,10 @@ export default async function globalSetup() {
     await waitFor(`${API}/me`, (s) => s === 401, "API");
     await waitFor(`${SITE}/`, (s) => s === 200, "web app");
   } catch (e) {
+    for (const name of ["api", "web"]) {
+      const tail = readFileSync(path.join(dir, `${name}.log`), "utf8").split("\n").slice(-30).join("\n");
+      console.error(`--- ${name} log (tail) ---\n${tail}`);
+    }
     await teardown();
     throw e;
   }

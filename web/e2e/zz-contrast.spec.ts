@@ -1,5 +1,5 @@
-import { expect, test } from "@playwright/test";
-import { contrastOf, openFirstOpenCase } from "./helpers";
+
+import { contrastOf, expect, openFirstOpenCase, test } from "./helpers";
 
 const MIN = 4.5; // WCAG AA, normal text (all sampled text here is small)
 

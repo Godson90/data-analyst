@@ -1,5 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
-import { UNDO_WINDOW_MS } from "./helpers";
+import type { Page } from "@playwright/test";
+import { UNDO_WINDOW_MS, expect, test } from "./helpers";
 
 async function menuItem(page: Page, name: RegExp) {
   await page.getByRole("button", { name: "More options" }).click();
@@ -23,6 +23,10 @@ test("mobile: no horizontal scroll on every page", async ({ page }) => {
   for (const path of ["/", "/queue", "/cases", "/referrals", "/analytics", "/vendors", "/audit", casePath]) {
     await page.goto(path);
     await expect(page.locator("main").first()).toBeVisible();
+    // Suspense-streamed panels must have replaced their skeletons before measuring.
+    await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0);
+    await expect(page.getByText(/^Loading/)).toHaveCount(0);
+    await page.waitForLoadState("networkidle");
     const { scroll, inner } = await page.evaluate(() => ({
       scroll: document.documentElement.scrollWidth,
       inner: window.innerWidth,

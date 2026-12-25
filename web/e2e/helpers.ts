@@ -1,4 +1,38 @@
-import { expect, type Locator, type Page } from "@playwright/test";
+import { expect, test as base, type Locator, type Page } from "@playwright/test";
+
+/** Genuine dev-only noise that may be ignored; each entry must say why. Nothing else is allowed. */
+const ALLOWED: RegExp[] = [
+  // The browser logs this for the 404 document itself; the not-found spec asserts that 404 on purpose.
+  /^console\.error: Failed to load resource: the server responded with a status of 404/,
+  // React 19 dev-only warning about next-themes' inline theme script (next-themes 0.4.6 renders a <script>
+  // in a client provider). The script is server-rendered and does run (the theme applies before paint),
+  // and the warning does not occur in production builds. Remove when next-themes ships the fix.
+  /^console\.error: Encountered a script tag while rendering React component/,
+];
+
+/**
+ * `test` with a gate: any uncaught page error, console error, or hydration warning
+ * seen during a test fails it.
+ */
+export const test = base.extend<{ errorGate: void }>({
+  errorGate: [
+    async ({ page }, use) => {
+      const seen: string[] = [];
+      page.on("pageerror", (e) => seen.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => {
+        const text = m.text();
+        if (m.type() === "error" || (m.type() === "warning" && /hydrat/i.test(text))) {
+          seen.push(`console.${m.type()}: ${text.slice(0, 600)}`);
+        }
+      });
+      await use();
+      expect(seen.filter((s) => !ALLOWED.some((re) => re.test(s))), "page/console errors").toEqual([]);
+    },
+    { auto: true },
+  ],
+});
+
+export { expect };
 
 /** The undo window is 5 s; this waits it out with a margin. */
 export const UNDO_WINDOW_MS = 6_000;
