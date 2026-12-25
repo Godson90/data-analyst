@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
-from api.cases import Case, CaseState, CaseStore, InvalidTransition
+from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitted
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
 from api.users import UserDirectory
@@ -230,6 +230,18 @@ def create_app(
         return JSONResponse(status_code=500,
                             content={"detail": "Internal error; no change was made"})
 
+    def authorize_disposition(case: Case, p: Principal) -> None:
+        """Re-run the read / disposition checks on the locked case (404, then 403)."""
+        if not _can_read(p, case):
+            raise NotPermitted(404)
+        if not _can_disposition(p, case):
+            raise NotPermitted(403)
+
+    def denied(p: Principal, action: str, case_id: str, exc: NotPermitted):
+        if exc.status == 404:
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        return forbidden(p, action, case_id)
+
     def audit_change(p: Principal, action: str, target: str, **extra):
         """Store hook: writes the 200 record under the store lock, before the change applies.
 
@@ -297,7 +309,10 @@ def create_app(
                 case_id, body.state, p.user_id, body.reason,
                 audit=audit_change(p, "disposition", case_id, to_state=body.state.value,
                                    reason=body.reason),
+                authorize=lambda locked: authorize_disposition(locked, p),
             )
+        except NotPermitted as exc:
+            return denied(p, "disposition", case_id, exc)
         except InvalidTransition:
             return respond(p, "disposition", case_id, 409,
                            {"detail": "Transition not allowed from the current state"}, **moves)
@@ -397,8 +412,11 @@ def create_app(
             return respond(p, "add_note", case_id, 422, {"detail": "Note text is required"})
         try:
             updated = store.add_note(
-                case_id, p.user_id, text, audit=audit_change(p, "add_note", case_id, note=text)
+                case_id, p.user_id, text, audit=audit_change(p, "add_note", case_id, note=text),
+                authorize=lambda locked: authorize_disposition(locked, p),
             )
+        except NotPermitted as exc:
+            return denied(p, "add_note", case_id, exc)
         except AuditWriteError:
             return internal_error()
         return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))

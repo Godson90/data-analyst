@@ -14,6 +14,10 @@ that locks the case row (``SELECT ... FOR UPDATE``), so concurrent changes to a 
 (from any number of workers) are serialised and the loser re-validates against the
 winner's state. All reads return fresh copies.
 
+Mutations take an optional ``authorize`` callback, run on the *locked* case before
+validation and the audit hook; it raises :class:`NotPermitted` to refuse (the transaction
+rolls back), so a permission decision cannot go stale between a pre-lock read and the lock.
+
 Mutations take an optional ``audit`` callback. It is called inside the transaction,
 with the connection bound (``db.tx.bound``) so ``AuditLog.append`` joins it, after
 the transition is validated and before the change is applied, with a copy of the case
@@ -52,10 +56,19 @@ DISPOSITION_TRANSITIONS: dict[CaseState, frozenset[CaseState]] = {
 
 
 AuditHook = Callable[["Case"], None]
+Authorize = Callable[["Case"], None]
 
 
 class InvalidTransition(Exception):
     """The requested state change is not allowed from the case's current state."""
+
+
+class NotPermitted(Exception):
+    """The caller may not act on the (locked) case; ``status`` is the HTTP status to answer."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
 
 
 class CaseNotFound(KeyError):
@@ -210,13 +223,18 @@ class CaseStore:
         with self._pool.connection() as conn:
             return self._load(conn)
 
-    def _mutate(self, case_id: str, audit: AuditHook | None, validate, apply) -> Case:
-        """One transaction: lock, validate, audit (joined), apply, reload, commit."""
+    def _mutate(
+        self, case_id: str, audit: AuditHook | None, validate, apply,
+        authorize: Authorize | None = None,
+    ) -> Case:
+        """One transaction: lock, authorize, validate, audit (joined), apply, reload, commit."""
         with self._pool.connection() as conn:
             found = self._load(conn, case_id, lock=True)
             if not found:
                 raise CaseNotFound(case_id)
             case = found[0]
+            if authorize is not None:
+                authorize(case)  # on the locked row; raises NotPermitted -> rollback
             validate(case)
             if audit is not None:
                 with bound(conn):
@@ -250,6 +268,7 @@ class CaseStore:
         actor: str,
         reason: str,
         audit: AuditHook | None = None,
+        authorize: Authorize | None = None,
     ) -> Case:
         def validate(case: Case) -> None:
             if state not in DISPOSITION_TRANSITIONS.get(case.state, frozenset()):
@@ -261,10 +280,11 @@ class CaseStore:
                 confirmed_by=actor if state is CaseState.confirmed else None,
             )
 
-        return self._mutate(case_id, audit, validate, apply)
+        return self._mutate(case_id, audit, validate, apply, authorize)
 
     def approve_referral(
-        self, case_id: str, approver: str, audit: AuditHook | None = None
+        self, case_id: str, approver: str, audit: AuditHook | None = None,
+        authorize: Authorize | None = None,
     ) -> Case:
         def validate(case: Case) -> None:
             if case.state is not CaseState.confirmed:
@@ -279,10 +299,11 @@ class CaseStore:
                 conn, case, approver, CaseState.referral_approved, "", referred_by=approver
             )
 
-        return self._mutate(case_id, audit, validate, apply)
+        return self._mutate(case_id, audit, validate, apply, authorize)
 
     def add_note(
-        self, case_id: str, author: str, text: str, audit: AuditHook | None = None
+        self, case_id: str, author: str, text: str, audit: AuditHook | None = None,
+        authorize: Authorize | None = None,
     ) -> Case:
         def apply(conn, case: Case) -> None:
             conn.execute(
@@ -291,10 +312,11 @@ class CaseStore:
                 (case_id, author, _now(), text),
             )
 
-        return self._mutate(case_id, audit, lambda case: None, apply)
+        return self._mutate(case_id, audit, lambda case: None, apply, authorize)
 
     def reassign(
-        self, case_id: str, assignee: str, actor: str, audit: AuditHook | None = None
+        self, case_id: str, assignee: str, actor: str, audit: AuditHook | None = None,
+        authorize: Authorize | None = None,
     ) -> Case:
         def apply(conn, case: Case) -> None:
             entry = {
@@ -314,4 +336,4 @@ class CaseStore:
                 (case_id, assignee),
             )
 
-        return self._mutate(case_id, audit, lambda case: None, apply)
+        return self._mutate(case_id, audit, lambda case: None, apply, authorize)
