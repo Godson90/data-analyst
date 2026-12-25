@@ -97,7 +97,39 @@ def test_language_violation_regenerates_once_then_placeholder():
 
     good = Section(name="Summary", claims=[claim(text="Payment recorded.")])
     out, withheld = guard_section(bad, lambda s: good)
-    assert out is good and withheld is False
+    assert out.claims[0].text == "Payment recorded." and withheld is False
+
+
+def test_regenerated_section_claims_are_unsupported():
+    bad = Section(name="Summary", claims=[claim(text="This is fraud.")])
+    forged = Claim.model_construct(id="z", text="Payment recorded.", citations=[],
+                                   status="supported", checked=True, critic_note=None)
+    out, withheld = guard_section(bad, lambda s: Section(name="Summary", claims=[forged]))
+    c = out.claims[0]
+    assert not withheld and (c.status, c.checked) == ("unsupported", False)
+    assert c.critic_note == "Reworded for neutral language; not re-verified"
+
+
+def test_claim_cannot_be_supported_unchecked():
+    with pytest.raises(ValueError):
+        Claim(id="a", text="t", status="supported")
+    with pytest.raises(ValueError):
+        Claim.model_validate({"id": "a", "text": "t", "status": "supported", "checked": False})
+    Claim(id="a", text="t", status="supported", checked=True)
+
+
+def test_check_claims_never_returns_supported():
+    c = Claim(id="a", text="t", status="supported", checked=True,
+              citations=[Citation(source_type="payment", source_id="P1")])
+    out = check_claims([c], idx())[0]
+    assert out.checked is True and out.status == "unsupported"
+
+
+def test_empty_quote_unsupported():
+    for q in ("", "   \n"):
+        cit = Citation(source_type="payment", source_id="P1", quote=q)
+        out = check_claims([claim(cites=[cit])], idx())[0]
+        assert not out.checked and "empty quote" in out.critic_note
 
 
 def test_critic_note_checked_by_guard():

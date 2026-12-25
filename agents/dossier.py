@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 SECTION_NAMES = (
     "Summary",
@@ -29,6 +29,12 @@ class Claim(BaseModel):
     status: Literal["supported", "unsupported", "removed"] = "unsupported"
     critic_note: str | None = None
     checked: bool = False  # passed the deterministic citation check
+
+    @model_validator(mode="after")
+    def _supported_requires_checked(self) -> Claim:
+        if self.status == "supported" and not self.checked:
+            raise ValueError("a claim cannot be supported unless it passed the citation check")
+        return self
 
 
 class Section(BaseModel):

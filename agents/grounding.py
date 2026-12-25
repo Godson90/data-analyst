@@ -77,6 +77,8 @@ def _failure(c: Claim, sources: SourceIndex) -> str | None:
                 return f"unknown source {cit.source_type} {cit.source_id} page {cit.page}"
             return f"unknown source {cit.source_type} {cit.source_id}"
         if cit.quote is not None:
+            if not _collapse(cit.quote):
+                return "empty quote"
             if cit.source_type == "document" and cit.page is None:
                 return "a quote from a document needs a page"
             if _collapse(cit.quote) not in _collapse(sources.text(cit) or ""):
@@ -92,7 +94,7 @@ def check_claims(claims: list[Claim], sources: SourceIndex) -> list[Claim]:
     for c in claims:
         reason = _failure(c, sources)
         if reason is None:
-            out.append(c.model_copy(update={"checked": True}))
+            out.append(c.model_copy(update={"checked": True, "status": "unsupported"}))
         else:
             out.append(
                 c.model_copy(
@@ -136,9 +138,21 @@ def _violates(section: Section) -> bool:
 def guard_section(
     section: Section, regenerate: Callable[[Section], Section]
 ) -> tuple[Section, bool]:
+    """Neutral-language guard. Claims of a regenerated section are reset to unsupported and
+    unchecked: a caller wanting verified claims must re-run check_claims and the Critic."""
     if not _violates(section):
         return section, False
     retry = regenerate(section)
     if not _violates(retry):
-        return retry, False
+        reset = [
+            c.model_copy(
+                update={
+                    "checked": False,
+                    "status": "unsupported",
+                    "critic_note": "Reworded for neutral language; not re-verified",
+                }
+            )
+            for c in retry.claims
+        ]
+        return retry.model_copy(update={"claims": reset}), False
     return Section(name=section.name, claims=[], placeholder=WITHHELD), True
