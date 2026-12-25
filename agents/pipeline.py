@@ -8,7 +8,6 @@ guards the language and renders the workpaper from supported claims only.
 from __future__ import annotations
 
 import json
-import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,37 +15,19 @@ from typing import Any, TypedDict
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
-from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
-from agents.agent_loop import AgentLoopLimit, run_agent
+from agents.agent_loop import run_agent
 from agents.dossier import SECTION_NAMES, Citation, Claim, Dossier, Section, claims_schema
-from agents.gateway import BudgetExceeded, DailyCapReached, Gateway, ModelRefusal
+from agents.gateway import Gateway
 from agents.grounding import SourceIndex, apply_verdicts, check_claims, guard_section
-from agents.providers import ReplayMiss
-from agents.queue import Job
 from agents.tools import ToolClient, untrusted
 from api.audit import AuditLog, canonical_json
-from api.cases import CaseStore
-from db.tx import bound
 from detection.language import AccusatoryLanguageError, assert_neutral
 from detection.models import Finding
 from mcp_servers.scope import load_scope
 
-log = logging.getLogger(__name__)
-
-WORKER_ACTOR = "system:dossier-worker"
-MAX_ATTEMPTS = 3
 BANNER = "AI-drafted from the records below. Verify before relying on it."
-TERMINAL: tuple[tuple[type[Exception], str], ...] = (
-    (BudgetExceeded, "budget exceeded"),
-    (DailyCapReached, "daily cap reached"),
-    (ModelRefusal, "model declined the request"),
-    (ReplayMiss, "recording missing"),
-    (AgentLoopLimit, "agent did not finish"),
-)
-RETRIES_EXHAUSTED = "run failed after retries"
-WORKER_GONE = "worker stopped responding"
 
 ROLE_SECTIONS: dict[str, tuple[str, ...]] = {
     "triage": ("Summary", "Payments", "Open questions / suggested procedures"),
@@ -55,14 +36,24 @@ ROLE_SECTIONS: dict[str, tuple[str, ...]] = {
 }
 SECTION_ROLE = {s: role for role, secs in ROLE_SECTIONS.items() for s in secs}
 
-# Agents never decide whether a case is an exception (global constraint); code removes it.
-_CONCLUSION = re.compile(
-    r"\b(?:not\s+an?\s+exception|is\s+an?\s+exception|no\s+exception|false\s+positive"
-    r"|(?:mark|close|clear|dismiss)(?:s|ed|ing)?\s+(?:the|this)\s+case"
-    r"|no\s+further\s+(?:review|examination|action)|do\s+not\s+examine)\b",
-    re.IGNORECASE,
+CONCLUSION_PHRASES: tuple[str, ...] = (
+    r"\bis\s+(?:not\s+)?an?\s+exception\b(?!\s+list)",
+    r"\bnot\s+an?\s+exception\b(?!\s+list)",
+    r"\bshould\s+(?:not\s+)?be\s+(?:marked|closed|cleared|dismissed|confirmed|referred)\b",
+    r"\b(?:mark|close|clear|dismiss)(?:s|ed|ing)?\s+(?:the|this)\s+case\b",
+    r"\bfalse\s+positive\b",
+    r"\bno\s+further\s+(?:review|examination|action)\b",
+    r"\bdo\s+not\s+examine\b",
 )
-CONCLUSION_NOTE = "Removed: agents do not decide whether a case is an exception."
+"""Phrases that state a conclusion about the case (its disposition). A disposition is the
+auditor's decision, so code removes any claim stating one, whoever drafted it and whatever the
+Critic said. Neutral mentions such as "a potential exception for review" do not match."""
+_CONCLUSION = re.compile("|".join(CONCLUSION_PHRASES), re.IGNORECASE)
+CONCLUSION_NOTE = "Removed: a disposition is the auditor's decision, not the dossier's."
+
+
+def states_conclusion(text: str) -> bool:
+    return _CONCLUSION.search(text) is not None
 
 
 def triage_schema() -> dict:
@@ -286,7 +277,7 @@ def build_graph(deps: PipelineDeps, checkpointer):
                     verdicts[v["claim_id"]] = (v["status"], str(v.get("note") or "") or None)
         final = []
         for c in apply_verdicts(checked, verdicts):
-            if _CONCLUSION.search(c.text):
+            if states_conclusion(c.text):
                 c = c.model_copy(update={"status": "removed", "critic_note": CONCLUSION_NOTE})
             final.append({"section": section[c.id], **c.model_dump(mode="json")})
         return {"claims": final}
@@ -349,83 +340,3 @@ def build_graph(deps: PipelineDeps, checkpointer):
     g.add_edge("critic", "workpaper")
     g.add_edge("workpaper", END)
     return g.compile(checkpointer=checkpointer)
-
-
-# ---- job handler -------------------------------------------------------------------------
-
-
-def record_failure(pool, audit: AuditLog, run_id: str, error: str) -> bool:
-    """Mark the run failed and audit it once; never for a run that already has a dossier."""
-    with pool.connection() as conn:
-        row = conn.execute(
-            "UPDATE agent_runs SET error = %s, updated_at = now() WHERE run_id = %s"
-            " AND error IS NULL AND NOT EXISTS (SELECT 1 FROM dossiers WHERE run_id = %s)"
-            " RETURNING case_id",
-            (error, run_id, run_id),
-        ).fetchone()
-        if row is None:
-            return False
-        with bound(conn):
-            audit.append(WORKER_ACTOR, "dossier_run_failed", row["case_id"],
-                         {"outcome": 200, "run_id": run_id, "error": error})
-    return True
-
-
-def record_expired(pool, audit: AuditLog, job_row: dict) -> None:
-    """``claim(on_expired_final=...)`` hook: the worker died on the final attempt."""
-    payload = job_row.get("payload") or {}
-    if job_row.get("kind") == "dossier" and payload.get("run_id"):
-        record_failure(pool, audit, str(payload["run_id"]), WORKER_GONE)
-
-
-def _store(pool, audit: AuditLog, run_id: str, case_id: str, dossier: dict) -> None:
-    with pool.connection() as conn:
-        tokens = conn.execute(
-            "SELECT tokens_used FROM agent_runs WHERE run_id = %s FOR UPDATE", (run_id,)
-        ).fetchone()["tokens_used"]
-        inserted = conn.execute(
-            "INSERT INTO dossiers (run_id, case_id, body, workpaper_md) VALUES (%s, %s, %s, %s)"
-            " ON CONFLICT (run_id) DO NOTHING RETURNING run_id",
-            (run_id, case_id, Jsonb(dossier), dossier["workpaper_md"]),
-        ).fetchone()
-        if inserted is not None:
-            with bound(conn):
-                audit.append(WORKER_ACTOR, "dossier_run_succeeded", case_id,
-                             {"outcome": 200, "run_id": run_id, "tokens": int(tokens)})
-
-
-def run_dossier(job: Job, deps: PipelineDeps) -> None:
-    run_id = str(job.payload["run_id"])
-    pool = deps.pool
-    with pool.connection() as conn:
-        run = conn.execute(
-            "SELECT case_id, error, EXISTS (SELECT 1 FROM dossiers d WHERE d.run_id = r.run_id)"
-            " AS done FROM agent_runs r WHERE run_id = %s",
-            (run_id,),
-        ).fetchone()
-    if run is None:
-        log.warning("dossier job %s names unknown run %s", job.id, run_id)
-        return
-    if run["error"] is not None or run["done"]:
-        return
-    case_id = run["case_id"]
-    config = {"configurable": {"thread_id": run_id}}
-    graph = build_graph(deps, deps.checkpointer)
-    try:
-        if deps.checkpointer.get_tuple(config) is None:
-            case = CaseStore(pool).get(case_id)
-            if case is None:
-                raise LookupError(f"case {case_id} not found")
-            start = {"run_id": run_id, "case_id": case_id, "finding": run_input(case.finding)}
-            state = graph.invoke(start, config)
-        else:
-            state = graph.invoke(None, config)  # resume: completed nodes are not re-run
-    except Exception as exc:
-        for kind, message in TERMINAL:
-            if isinstance(exc, kind):
-                record_failure(pool, deps.audit, run_id, message)
-                return
-        if job.attempts >= MAX_ATTEMPTS:
-            record_failure(pool, deps.audit, run_id, RETRIES_EXHAUSTED)
-        raise
-    _store(pool, deps.audit, run_id, case_id, state["dossier"])

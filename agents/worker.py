@@ -37,8 +37,9 @@ def _on_expired(row: dict) -> None:
 def configure_dossier(pool: ConnectionPool, url: str) -> Callable[[], None]:
     """Register the ``dossier`` job: checkpointer on a dedicated connection (``setup()`` runs
     here), gateway from env, tool client per ``AGENT_TOOLS``. Returns a close function."""
+    from agents.dossier_job import record_expired, run_dossier
     from agents.gateway import Gateway
-    from agents.pipeline import PipelineDeps, make_checkpointer, record_expired, run_dossier
+    from agents.pipeline import PipelineDeps, make_checkpointer
     from agents.providers import provider_from_env
     from agents.tools import tool_client_from_env
     from api.audit import AuditLog
