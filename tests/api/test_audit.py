@@ -4,6 +4,7 @@ import threading
 from datetime import datetime
 from decimal import Decimal
 
+import psycopg
 import pytest
 
 from api.audit import GENESIS_HASH, AuditLog, canonical_json
@@ -76,20 +77,20 @@ def _reorder(conn):
         )
 
 
-@pytest.mark.parametrize("tamper", [_edit, _delete, _reorder])
-def test_edit_delete_reorder_detected(log, clean_db, tamper):
+@pytest.mark.parametrize("edit", [_edit, _delete, _reorder])
+def test_edit_delete_reorder_detected(log, clean_db, tamper, edit):
     _seed(log)
     assert AuditLog(clean_db).verify() == (True, None)
-    with clean_db.connection() as conn:
-        tamper(conn)
+    with tamper() as conn:
+        edit(conn)
     assert AuditLog(clean_db).verify() == (False, 2)
 
 
-def test_truncation_detected_only_against_anchor(log, clean_db):
+def test_truncation_detected_only_against_anchor(log, clean_db, tamper):
     _seed(log)
     anchor = log.head()
     assert anchor[0] == 4
-    with clean_db.connection() as conn:
+    with tamper() as conn:
         conn.execute("DELETE FROM audit_log WHERE seq = 4")
         conn.execute(
             "UPDATE audit_head SET seq = 3, hash = (SELECT hash FROM audit_log WHERE seq = 3)"
@@ -99,9 +100,9 @@ def test_truncation_detected_only_against_anchor(log, clean_db):
     assert fresh.verify(expected_head=anchor) == (False, 4)
 
 
-def test_stale_head_detected(log, clean_db):
+def test_stale_head_detected(log, clean_db, tamper):
     _seed(log, 3)
-    with clean_db.connection() as conn:
+    with tamper() as conn:
         conn.execute("DELETE FROM audit_log WHERE seq = 3")
     assert AuditLog(clean_db).verify() == (False, 3)
 
@@ -161,7 +162,7 @@ def test_verify_is_cached_until_head_moves(log, monkeypatch):
     assert len(scans) == 2
 
 
-def test_verify_after_head_moves_scans_only_new_rows(log, clean_db, monkeypatch):
+def test_verify_after_head_moves_scans_only_new_rows(log, clean_db, tamper, monkeypatch):
     _seed(log, 3)
     assert log.verify() == (True, None)
     starts = []
@@ -177,17 +178,17 @@ def test_verify_after_head_moves_scans_only_new_rows(log, clean_db, monkeypatch)
     assert log.verify() == (True, None)
     assert starts == [3]  # rows 1..3 were already verified
     log.append("a", "x", "t", {})
-    with clean_db.connection() as conn:  # corrupt a row appended after the cached scan
+    with tamper() as conn:  # corrupt a row appended after the cached scan
         conn.execute("UPDATE audit_log SET detail = '{\"i\":9}' WHERE seq = 6")
     log.append("a", "x", "t", {})
     assert log.verify() == (False, 6)
     assert log.verify(force=True) == (False, 6)
 
 
-def test_force_verify_detects_tamper_after_cached_pass(log, clean_db):
+def test_force_verify_detects_tamper_after_cached_pass(log, clean_db, tamper):
     _seed(log, 3)
     assert log.verify() == (True, None)
-    with clean_db.connection() as conn:
+    with tamper() as conn:
         conn.execute("UPDATE audit_log SET detail = '{\"i\":999}' WHERE seq = 2")
     assert log.verify() == (True, None)  # cached: head has not moved
     assert log.verify(force=True) == (False, 2)
@@ -254,15 +255,15 @@ def test_append_rejects_float_and_nul(log):
     assert log.head() == (0, GENESIS_HASH)
 
 
-def _tamper(clean_db, seq):
-    with clean_db.connection() as conn:
+def _tamper(tamper, seq):
+    with tamper() as conn:
         conn.execute("UPDATE audit_log SET detail = '{\"i\":999}' WHERE seq = %s", (seq,))
 
 
-def test_incremental_verify_misses_old_row_edit_until_forced(log, clean_db):
+def test_incremental_verify_misses_old_row_edit_until_forced(log, tamper):
     _seed(log, 3)
     assert log.verify() == (True, None)
-    _tamper(clean_db, 2)
+    _tamper(tamper, 2)
     log.append("a", "x", "t", {})  # head moves: incremental scan covers only seq 4
     assert log.verify() == (True, None)  # documented limitation
     assert log.verify(force=True) == (False, 2)
@@ -271,11 +272,11 @@ def test_incremental_verify_misses_old_row_edit_until_forced(log, clean_db):
     assert log.verify() == (False, 2)
 
 
-def test_bad_result_is_sticky_without_rescanning(log, clean_db):
+def test_bad_result_is_sticky_without_rescanning(log, tamper):
     _seed(log, 3)
     assert log.verify() == (True, None)
     log.append("a", "x", "t", {})
-    _tamper(clean_db, 4)
+    _tamper(tamper, 4)
     log.append("a", "x", "t", {})  # head moves; the incremental scan sees the bad row 4
     assert log.verify() == (False, 4)
     scans = []
@@ -310,12 +311,12 @@ def test_cache_is_bounded_not_per_row(log):
     assert log.verify(expected_head=(99, "f" * 64)) == (False, 99)
 
 
-def test_periodic_full_verify_detects_old_row_edit(log, clean_db):
+def test_periodic_full_verify_detects_old_row_edit(log, tamper):
     import time
 
     _seed(log, 3)
     assert log.verify() == (True, None)
-    _tamper(clean_db, 2)
+    _tamper(tamper, 2)
     log.append("a", "x", "t", {})
     assert log.verify() == (True, None)
     stop = log.start_periodic_verify(0.05)
@@ -341,15 +342,47 @@ def test_periodic_verify_thread_stops_and_survives_errors(log):
     assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
 
 
-def test_stale_good_forced_scan_cannot_erase_bad_result(log, clean_db):
+def test_stale_good_forced_scan_cannot_erase_bad_result(log, tamper):
     _seed(log, 3)
     assert log.verify() == (True, None)
     started = log._generation
     head = log.head()
     stale_good = log._scan()  # a forced scan read rows 1..3 before the edit
     assert stale_good[0]
-    _tamper(clean_db, 2)  # inside the stale scan's coverage
+    _tamper(tamper, 2)  # inside the stale scan's coverage
     assert log.verify(force=True) == (False, 2)  # a newer scan caches the bad result
     log._swap_forced(head, stale_good, started)
     assert log._cache[1][0] is False and log._cache[1][1] == 2  # not erased by the swap
     assert log.verify() == (False, 2)
+
+
+def test_relabeled_kind_fails_verify(log, tamper):
+    _seed(log, 2)
+    log.append("sup", "disposition", "case-x", {"outcome": 200, "to_state": "confirmed"})
+    log.append("sup", "read_case", "case-y", {"outcome": 200})
+    assert log.verify(force=True) == (True, None)
+    with tamper() as conn:  # hide the disposition from the default Changes tab
+        conn.execute("UPDATE audit_log SET kind = 'read' WHERE seq = 3")
+    assert log.verify(force=True) == (False, 3)
+    assert AuditLog(log._pool).verify() == (False, 3)
+
+
+def test_relabeled_kind_on_new_row_fails_incremental_verify(log, tamper):
+    _seed(log, 2)
+    assert log.verify() == (True, None)
+    log.append("sup", "disposition", "case-x", {"outcome": 200, "to_state": "confirmed"})
+    with tamper() as conn:
+        conn.execute("UPDATE audit_log SET kind = 'read' WHERE seq = 3")
+    assert log.verify() == (False, 3)  # incremental scan of the newly appended row
+
+
+def test_audit_log_rejects_update_and_delete(log, clean_db):
+    _seed(log, 2)
+    for statement in ("UPDATE audit_log SET actor = 'x' WHERE seq = 1",
+                      "UPDATE audit_log SET kind = 'read' WHERE seq = 1",
+                      "DELETE FROM audit_log WHERE seq = 2"):
+        with pytest.raises(psycopg.errors.Error, match="append-only"), clean_db.connection() as conn:
+            conn.execute(statement)
+    assert log.verify(force=True) == (True, None)
+    log.append("a", "x", "t", {})  # appends are unaffected
+    assert log.head()[0] == 3

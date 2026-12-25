@@ -5,7 +5,8 @@ Every case-API action is one row of ``audit_log`` with the fields::
     {"seq", "ts", "actor", "action", "target", "detail", "prev_hash", "hash"}
 
 (plus an internal ``kind`` column used only to filter reads; it is never part of
-the record or its hash). ``hash = sha256(canonical_json(record without "hash"))``
+the record or its hash, but it is derived from the hashed fields, and :meth:`AuditLog.verify`
+checks that each row's stored ``kind`` matches, so relabeling a row is detected). ``hash = sha256(canonical_json(record without "hash"))``
 and each record's ``prev_hash`` is the previous record's ``hash`` (``"0" * 64``
 for the first). Editing, deleting, reordering or inserting a row anywhere
 *before the last row* breaks the chain, which :meth:`AuditLog.verify` reports.
@@ -208,20 +209,25 @@ class AuditLog:
 
         With ``start > 0`` the first row must chain from ``expected_prev``, the hash of
         row ``start``. Only the running count and last hash are kept, so memory is constant.
+        The ``kind`` column is outside the hash, so every row's stored ``kind`` must equal
+        ``audit_kind(...)`` of its hashed fields; a relabeled row fails like a hash mismatch.
         """
         pos, last = start, expected_prev
         sql_upto = "" if upto is None else " AND seq <= %s"
         params = (start,) if upto is None else (start, upto)
         with self._pool.connection() as conn, conn.cursor(name="audit_verify") as cur:
             cur.execute(
-                f"SELECT {_COLUMNS} FROM audit_log WHERE seq > %s{sql_upto} ORDER BY seq", params
+                f"SELECT {_COLUMNS}, kind FROM audit_log WHERE seq > %s{sql_upto} ORDER BY seq",
+                params,
             )
             for record in cur:
                 pos += 1
+                kind = record.pop("kind")  # outside the hash, so it is checked separately
                 if (
                     record["seq"] != pos
                     or record["prev_hash"] != last
                     or record["hash"] != _record_hash(record)
+                    or kind != audit_kind(record["actor"], record["action"], record["detail"])
                 ):
                     return False, pos, pos - 1, last
                 last = record["hash"]

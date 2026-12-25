@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 
 import psycopg
 import pytest
@@ -60,3 +61,20 @@ def clean_db(pg_pool) -> Iterator:
             conn.execute(sql.SQL("TRUNCATE {} RESTART IDENTITY CASCADE").format(names))
         conn.execute("INSERT INTO audit_head (id, seq, hash) VALUES (1, 0, %s)", (GENESIS_HASH,))
     yield pg_pool
+
+
+@pytest.fixture
+def tamper(clean_db):
+    """``with tamper() as conn:`` a transaction that bypasses the audit_log append-only trigger.
+
+    This is what a privileged attacker (table owner / superuser) can do; tests use it to
+    tamper with rows so they can check that ``AuditLog.verify`` notices.
+    """
+
+    @contextmanager
+    def privileged():
+        with clean_db.connection() as conn:
+            conn.execute("SET LOCAL session_replication_role = replica")
+            yield conn
+
+    return privileged
