@@ -47,6 +47,14 @@ def _flag(invoice: str | None, master: str | None, norm) -> str:
     return "yes" if norm(invoice) == norm(master) else "no"
 
 
+def split_address(val: str | None) -> tuple[str | None, str | None]:
+    """Split a raw remit address into (street, "City, ST"); city is None when absent."""
+    if val is None:
+        return None, None
+    parts = val.rsplit(", ", 2)
+    return (parts[0], ", ".join(parts[1:])) if len(parts) == 3 else (val, None)
+
+
 def _last4(value: str) -> str:
     return "\u2026" + (norm_digits(value) or "")[-4:]
 
@@ -58,11 +66,7 @@ def redact_page(text: str, vendor: dict | None, sensitive_values: Iterable[str])
     def sub(m: re.Match) -> str:
         label, val = m.group(1), _value(m.group(2))
         if label == "Remit to":
-            street, city = val, None
-            if val is not None:
-                parts = val.rsplit(", ", 2)
-                if len(parts) == 3:
-                    street, city = parts[0], ", ".join(parts[1:])
+            street, city = split_address(val)
             flag = _flag(street, vendor.get("address"), norm_text)
             where = f"{city} " if city else ""
             return f"Remit to: {where}[street masked; matches vendor master: {flag}]"
