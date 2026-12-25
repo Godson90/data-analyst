@@ -463,6 +463,15 @@ def test_dev_app_loads_newest_run_round_robin(dev_env):
         "x": {"auditor-1"}, "y": {"auditor-2"}, "z": {"auditor-1"}}
 
 
+def test_dev_app_stops_periodic_verify_on_shutdown(dev_env, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "0.05")
+    with TestClient(dev_app()):
+        assert any(t.name == "audit-full-verify" for t in threading.enumerate())
+    assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
+
+
 def test_dev_app_assigns_cases_to_directory_auditors(dev_env):
     c = TestClient(dev_app())
     tokens = json.loads(Path("out/dev/tokens.json").read_text())

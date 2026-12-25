@@ -252,3 +252,68 @@ def test_append_rejects_float_and_nul(log):
             log.append("a", "x", "t", bad)
     assert log.read() == []
     assert log.head() == (0, GENESIS_HASH)
+
+
+def _tamper(clean_db, seq):
+    with clean_db.connection() as conn:
+        conn.execute("UPDATE audit_log SET detail = '{\"i\":999}' WHERE seq = %s", (seq,))
+
+
+def test_incremental_verify_misses_old_row_edit_until_forced(log, clean_db):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    _tamper(clean_db, 2)
+    log.append("a", "x", "t", {})  # head moves: incremental scan covers only seq 4
+    assert log.verify() == (True, None)  # documented limitation
+    assert log.verify(force=True) == (False, 2)
+    log.append("a", "x", "t", {})
+    assert log.verify() == (False, 2)  # the cached result is now bad
+
+
+def test_bad_result_falls_back_to_full_scan(log, clean_db):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    log.append("a", "x", "t", {})
+    _tamper(clean_db, 4)
+    starts = []
+    real = log._scan
+
+    def spying(start=0, *rest):
+        starts.append(start)
+        return real(start, *rest)
+
+    log._scan = spying
+    log.append("a", "x", "t", {})
+    assert log.verify() == (False, 4)
+    assert starts == [3, 0]  # incremental scan failed, then a full scan confirmed it
+
+
+def test_periodic_full_verify_detects_old_row_edit(log, clean_db):
+    import time
+
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    _tamper(clean_db, 2)
+    log.append("a", "x", "t", {})
+    assert log.verify() == (True, None)
+    stop = log.start_periodic_verify(0.05)
+    try:
+        deadline = time.monotonic() + 3
+        while log.verify() != (False, 2) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert log.verify() == (False, 2)
+    finally:
+        stop()
+
+
+def test_periodic_verify_thread_stops_and_survives_errors(log):
+    import threading
+
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    log.verify = boom
+    stop = log.start_periodic_verify(0.01)
+    assert any(t.name == "audit-full-verify" for t in threading.enumerate())
+    stop()
+    assert not any(t.name == "audit-full-verify" for t in threading.enumerate())

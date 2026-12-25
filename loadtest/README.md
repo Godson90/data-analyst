@@ -35,7 +35,8 @@ reassignments 2, supervisors only), think time 1-3 s. Each locust user is one de
 case ids come from the user's own `/cases` response. A 409 on disposition is expected
 contention and counts as success; an auditor whose case was reassigned meanwhile gets
 403/404, drops it from its list and counts it as `stale_case_access` (success). Everything
-else non-2xx is a failure. Roles that cannot perform a task (e.g. oversight writing) read
+else non-2xx is a failure. The run is failed (exit code 1) if `stale_case_access` exceeds
+the number of reassignments performed, since each reassignment strands at most one auditor. Roles that cannot perform a task (e.g. oversight writing) read
 `/stats` instead. Dossier requests are deferred to Plan B (no endpoint yet).
 
 `--stop-timeout 30` lets in-flight requests finish and be recorded, so the audited-request

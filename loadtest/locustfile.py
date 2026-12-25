@@ -26,7 +26,8 @@ DEV_DIR = Path(os.environ.get("LOADTEST_DEV_DIR", "out/dev"))
 REQUESTS_FILE = Path(os.environ.get("LOADTEST_REQUESTS_FILE", "out/loadtest/requests.json"))
 
 _lock = threading.Lock()
-_counts = {"audited_requests": 0, "no_response": 0, "expected_409": 0, "stale_case_access": 0}
+_counts = {"audited_requests": 0, "no_response": 0, "expected_409": 0, "stale_case_access": 0,
+           "reassignments": 0}
 _identities: itertools.cycle | None = None
 
 
@@ -61,6 +62,12 @@ def _write_totals(environment, **_kw) -> None:
     REQUESTS_FILE.parent.mkdir(parents=True, exist_ok=True)
     with _lock:
         REQUESTS_FILE.write_text(json.dumps(_counts, indent=2) + "\n")
+        # Each reassignment can strand at most one auditor's copy of a case, so more stale
+        # accesses than reassignments means 403/404s are hiding a real authorization bug.
+        if _counts["stale_case_access"] > _counts["reassignments"]:
+            print(f"FAIL: stale_case_access {_counts['stale_case_access']} exceeds "
+                  f"reassignments {_counts['reassignments']}")
+            environment.process_exit_code = 1
 
 
 class CaseUser(HttpUser):
@@ -105,6 +112,8 @@ class CaseUser(HttpUser):
                                  name=name, catch_response=True, **kw) as r:
             code = r.status_code
             if 200 <= code < 300:
+                if name.endswith("/assignment"):
+                    _bump("reassignments")
                 r.success()
             elif code == 409 and name.endswith("/disposition"):
                 _bump("expected_409")

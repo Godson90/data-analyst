@@ -67,7 +67,7 @@ chain (up to ~85k rows, hashing each in Python) whenever the head had moved, i.e
 always under write load. The scan is CPU-bound Python inside the API worker, so it stalled
 every other request on that worker (12 s p95 on `/audit` itself, ~600-700 ms p95 elsewhere).
 
-Fix (`api/audit.py`): when the head moves, `verify()` now checks only the rows appended since
+Fix (`api/audit.py`, hardened after review, see Post-fix check): when the head moves, `verify()` now checks only the rows appended since
 its last successful scan (chaining from the last verified hash); `force=True` still rescans
 everything, and the anchor/head checks are unchanged. Tests:
 `test_verify_after_head_moves_scans_only_new_rows` (scans start after the verified prefix and
@@ -77,6 +77,16 @@ Run 1's check also failed: 101 audit rows more than counted requests. These were
 flight when Locust stopped (the server had audited them, the client never recorded a
 response). Run 2 uses `--stop-timeout 30` so every request completes before the total is
 written; the count then matched exactly.
+
+## Post-fix check (review round 1)
+
+After review, incremental verify gained a bounded-staleness guarantee: a daemon thread runs
+`verify(force=True)` every `AUDIT_FULL_VERIFY_SECONDS` (default 300) without holding the cache
+lock, and a bad incremental result falls back to a full scan. The locustfile also fails the run
+if `stale_case_access` exceeds the reassignments performed. The 10-minute run was not repeated;
+a smoke run (`-u 50 -t 60s`, 4 workers) gave 1,545 requests, 0 failures, 0 5xx, p95 under
+30 ms, and `loadtest.check` PASS (`rows=1546 seq=1..1546 gap_free=True match=True`, 1 baseline
+row).
 
 ## Notes
 

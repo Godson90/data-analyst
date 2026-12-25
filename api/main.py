@@ -484,13 +484,18 @@ def dev_app() -> FastAPI:
         pool.close()
         raise
 
+    audit = AuditLog(pool)
+    verify_every = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS", "300"))
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        stop_verify = audit.start_periodic_verify(verify_every)
         try:
             yield
         finally:
+            stop_verify()
             pool.close()
 
     return create_app(
-        store, AuditLog(pool), verifier, evidence=evidence, users=users, lifespan=lifespan
+        store, audit, verifier, evidence=evidence, users=users, lifespan=lifespan
     )

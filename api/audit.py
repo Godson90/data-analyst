@@ -27,8 +27,8 @@ record to immutable (WORM / time-based-retention) Azure Blob storage, which is
 the system of record: a hash chain shows tampering but cannot stop someone with
 database write access from recomputing every hash.
 
-``verify()`` is a full scan; its result is cached per head and recomputed only
-when the head moves (guarded by a lock, safe across threads).
+``verify()`` caches its result per head and, when the head moves, checks only the rows
+appended since (see its docstring for the staleness bound).
 
 Notes:
 - ``detail`` values that are not JSON-native (``Decimal``, ``datetime`` ...)
@@ -42,7 +42,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -50,6 +52,7 @@ from psycopg.types.json import Jsonb
 
 from db.tx import current_connection
 
+LOG = logging.getLogger(__name__)
 GENESIS_HASH = "0" * 64
 FORBIDDEN_DETAIL_KEYS = frozenset({"token", "authorization", "password", "secret"})
 
@@ -225,27 +228,39 @@ class AuditLog:
         ``first_bad_seq`` is the seq the first bad row should have had (its position).
         The stored ``audit_head`` and, if given, ``expected_head`` (an externally
         anchored ``head()``) must match the chain; otherwise ``(False, anchor_seq)``.
-        The scan is cached; when the head moves only the rows appended since the last
-        successful scan are checked. ``force=True`` rescans the whole chain.
 
-        Cached results are NOT tamper-evident against someone with database write
-        access: an edit made after a scan is only seen when the head moves or with
-        ``force=True``, which skips the cache, rescans and refreshes it. Scheduled
-        integrity checks and anchor checks must use ``force=True``.
+        The result is cached per head. When the head moves, only the rows appended since
+        the last good scan are checked, so an edit to a row that this process already
+        verified is invisible to the incremental check until the next forced scan; a bad
+        incremental result is re-derived by a full scan. ``force=True`` rescans the whole
+        chain without holding the cache lock and replaces the cache (a bad result always
+        wins; a good one only if it covers at least as many rows). Production runs a forced
+        scan every ``AUDIT_FULL_VERIFY_SECONDS`` (see :meth:`start_periodic_verify`), which
+        bounds how long such an edit can go unseen. Scheduled integrity and anchor checks
+        should use ``force=True``.
         """
         head = self.head()
-        with self._cache_lock:
-            if force or self._cache is None or self._cache[0] != head:
-                prior = self._cache[1] if self._cache is not None and not force else None
-                if prior is not None and prior[0] and prior[2]:
-                    # Rows already verified in this process are not rescanned: only the
-                    # rows appended since (same trust as the cached result itself).
-                    done = prior[2]
-                    ok, bad, hashes = self._scan(len(done), done[-1], list(done))
-                else:
-                    ok, bad, hashes = self._scan()
-                self._cache = (head, (ok, bad, hashes))
-            ok, bad, hashes = self._cache[1]
+        if force:
+            full = self._scan()
+            with self._cache_lock:
+                cached = self._cache[1] if self._cache is not None else None
+                if not full[0] or cached is None or not cached[0] or len(full[2]) >= len(cached[2]):
+                    self._cache = (head, full)
+                result = self._cache[1]
+        else:
+            with self._cache_lock:
+                if self._cache is None or self._cache[0] != head:
+                    prior = self._cache[1] if self._cache is not None else None
+                    if prior is not None and prior[0] and prior[2]:
+                        done = prior[2]
+                        result = self._scan(len(done), done[-1], list(done))
+                        if not result[0]:
+                            result = self._scan()
+                    else:
+                        result = self._scan()
+                    self._cache = (head, result)
+                result = self._cache[1]
+        ok, bad, hashes = result
         if not ok:
             return False, bad
         for anchor in (head, expected_head):
@@ -257,6 +272,32 @@ class AuditLog:
             if len(hashes) < seq or hashes[seq - 1] != digest:
                 return False, seq
         return True, None
+
+    def start_periodic_verify(self, interval: float) -> Callable[[], None]:
+        """Run ``verify(force=True)`` every ``interval`` seconds (first run shortly after
+        start) in a daemon thread; errors are logged and the loop continues. Returns a
+        function that stops the thread and waits for it."""
+        stop = threading.Event()
+
+        def loop() -> None:
+            wait = min(interval, 1.0)
+            while not stop.wait(wait):
+                wait = interval
+                try:
+                    ok, bad = self.verify(force=True)
+                    if not ok:
+                        LOG.error("audit chain verification FAILED at seq %s", bad)
+                except Exception:
+                    LOG.exception("periodic audit verification failed; will retry")
+
+        thread = threading.Thread(target=loop, name="audit-full-verify", daemon=True)
+        thread.start()
+
+        def stopper() -> None:
+            stop.set()
+            thread.join(timeout=30)
+
+        return stopper
 
 
 class _Borrowed:
