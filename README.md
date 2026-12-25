@@ -52,5 +52,14 @@ The API workers do not scan the whole audit chain. One process does, and records
 is sticky. Setting `AUDIT_FULL_VERIFY_SECONDS` > 0 on the API also starts the scan in each API worker, which
 you should not do in production.
 
+### Model provider (Foundry)
+
+Copy the example env file to your own local env file and fill in values yourself. `MODEL_PROVIDER` is
+`foundry`, `replay`, `scripted` or `bedrock` (a Phase 3+ stub); tests and CI use `scripted` or `replay`
+and need no secret. For `foundry` the Anthropic SDK's `AnthropicFoundry` client reads
+`ANTHROPIC_FOUNDRY_API_KEY` plus `ANTHROPIC_FOUNDRY_RESOURCE` (or `ANTHROPIC_FOUNDRY_BASE_URL`).
+Per-role deployments come from `FOUNDRY_DEPLOYMENT_<ROLE>`; spend limits from `AGENT_RUN_TOKEN_BUDGET`
+(default 150000) and `AGENT_DAILY_TOKEN_CAP` (default 3000000 a day, UTC).
+
 End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It needs `DATABASE_URL` (the server; it uses and resets the `audit_e2e` database there), builds its own
 data in a temp dir and starts the API (8765) and web app (3765) itself, so stop other copies on those ports first.
