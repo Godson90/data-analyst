@@ -147,9 +147,9 @@ def test_verify_is_cached_until_head_moves(log, monkeypatch):
     scans = []
     real = log._scan
 
-    def counting():
+    def counting(*args):
         scans.append(1)
-        return real()
+        return real(*args)
 
     monkeypatch.setattr(log, "_scan", counting)
     _seed(log, 2)
@@ -159,6 +159,29 @@ def test_verify_is_cached_until_head_moves(log, monkeypatch):
     log.append("a", "x", "t", {})
     assert log.verify() == (True, None)
     assert len(scans) == 2
+
+
+def test_verify_after_head_moves_scans_only_new_rows(log, clean_db, monkeypatch):
+    _seed(log, 3)
+    assert log.verify() == (True, None)
+    starts = []
+    real = log._scan
+
+    def spying(start=0, *rest):
+        starts.append(start)
+        return real(start, *rest)
+
+    monkeypatch.setattr(log, "_scan", spying)
+    log.append("a", "x", "t", {})
+    log.append("a", "x", "t", {})
+    assert log.verify() == (True, None)
+    assert starts == [3]  # rows 1..3 were already verified
+    log.append("a", "x", "t", {})
+    with clean_db.connection() as conn:  # corrupt a row appended after the cached scan
+        conn.execute("UPDATE audit_log SET detail = '{\"i\":9}' WHERE seq = 6")
+    log.append("a", "x", "t", {})
+    assert log.verify() == (False, 6)
+    assert log.verify(force=True) == (False, 6)
 
 
 def test_force_verify_detects_tamper_after_cached_pass(log, clean_db):

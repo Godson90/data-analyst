@@ -195,13 +195,18 @@ class AuditLog:
             ).fetchall()
         return rows
 
-    def _scan(self) -> tuple[bool, int | None, list[str]]:
-        """Walk the whole chain: ``(ok, first_bad_seq, hashes by position)``."""
-        hashes: list[str] = []
-        expected_prev = GENESIS_HASH
+    def _scan(
+        self, start: int = 0, expected_prev: str = GENESIS_HASH, hashes: list[str] | None = None
+    ) -> tuple[bool, int | None, list[str]]:
+        """Walk the chain from position ``start + 1``: ``(ok, first_bad_seq, hashes by position)``.
+
+        With ``start > 0`` the first row must chain from ``expected_prev`` and ``hashes``
+        holds the ``start`` hashes already verified (extended in place).
+        """
+        hashes = [] if hashes is None else hashes
         with self._pool.connection() as conn, conn.cursor(name="audit_verify") as cur:
-            cur.execute(f"SELECT {_COLUMNS} FROM audit_log ORDER BY seq")
-            for pos, record in enumerate(cur, start=1):
+            cur.execute(f"SELECT {_COLUMNS} FROM audit_log WHERE seq > %s ORDER BY seq", (start,))
+            for pos, record in enumerate(cur, start=start + 1):
                 if (
                     record["seq"] != pos
                     or record["prev_hash"] != expected_prev
@@ -220,7 +225,8 @@ class AuditLog:
         ``first_bad_seq`` is the seq the first bad row should have had (its position).
         The stored ``audit_head`` and, if given, ``expected_head`` (an externally
         anchored ``head()``) must match the chain; otherwise ``(False, anchor_seq)``.
-        The full scan is cached and only repeated when the head has moved.
+        The scan is cached; when the head moves only the rows appended since the last
+        successful scan are checked. ``force=True`` rescans the whole chain.
 
         Cached results are NOT tamper-evident against someone with database write
         access: an edit made after a scan is only seen when the head moves or with
@@ -230,7 +236,14 @@ class AuditLog:
         head = self.head()
         with self._cache_lock:
             if force or self._cache is None or self._cache[0] != head:
-                ok, bad, hashes = self._scan()
+                prior = self._cache[1] if self._cache is not None and not force else None
+                if prior is not None and prior[0] and prior[2]:
+                    # Rows already verified in this process are not rescanned: only the
+                    # rows appended since (same trust as the cached result itself).
+                    done = prior[2]
+                    ok, bad, hashes = self._scan(len(done), done[-1], list(done))
+                else:
+                    ok, bad, hashes = self._scan()
                 self._cache = (head, (ok, bad, hashes))
             ok, bad, hashes = self._cache[1]
         if not ok:

@@ -1,0 +1,46 @@
+# Load test (300 users)
+
+Locust scenario against the case API on Postgres, plus an audit-integrity check.
+Install: `pip install -e '.[loadtest]'`. Needs `docker compose up -d db`.
+
+```bash
+export PYTHONPATH=. APP_ENV=dev
+LOAD_URL=postgresql://audit:audit@127.0.0.1:5433/audit_load
+mkdir -p out/loadtest && cd out/loadtest   # all outputs stay under the git-ignored out/
+export PYTHONPATH=../..
+PY=../../.venv/bin
+
+$PY/python -m scripts.synth --out out/synth --payments 20000
+$PY/python -m detection.run --input out/synth --out out/runs
+$PY/python -m scripts.dev_tokens --out out/dev --users 300
+$PY/python -m db.reset --url $LOAD_URL            # fresh database (dev only)
+
+DATABASE_URL=$LOAD_URL DEV_INPUT_DIR=out/synth DEV_JWT_PUBLIC_KEY="$(cat out/dev/dev_public.txt)" \
+  DEV_USERS="$(cat out/dev/users.json)" \
+  $PY/uvicorn api.main:dev_app --factory --host 127.0.0.1 --port 8000 --workers 4 &
+
+LOADTEST_DEV_DIR=out/dev LOADTEST_REQUESTS_FILE=out/requests.json \
+  $PY/locust -f ../../loadtest/locustfile.py --headless -u 300 -r 30 -t 10m --stop-timeout 30 \
+  --host http://127.0.0.1:8000 --csv out/run
+
+# --baseline = audit rows written before the test (the readiness probe's 401; seeding writes none)
+$PY/python -m loadtest.check --url $LOAD_URL --requests-file out/requests.json --baseline 1
+```
+
+(`--workers 4` uvicorn needs the app started from the directory holding `out/runs`.)
+
+Mix: reads 80 (`/cases` 25, `/cases/{id}` 25, `/cases/{id}/evidence` 15, `/stats` 10,
+`/audit?kind=changes` 5, supervisors/oversight only), writes 15 (notes 8, dispositions 5,
+reassignments 2, supervisors only), think time 1-3 s. Each locust user is one dev identity;
+case ids come from the user's own `/cases` response. A 409 on disposition is expected
+contention and counts as success; an auditor whose case was reassigned meanwhile gets
+403/404, drops it from its list and counts it as `stale_case_access` (success). Everything
+else non-2xx is a failure. Roles that cannot perform a task (e.g. oversight writing) read
+`/stats` instead. Dossier requests are deferred to Plan B (no endpoint yet).
+
+`--stop-timeout 30` lets in-flight requests finish and be recorded, so the audited-request
+count is exact. Case count is about 150, so most of the 240 auditors own no case and read
+`/stats` instead of case endpoints.
+
+Pass: p95 < 500 ms reads, < 1 s writes, zero 5xx, `loadtest.check` exits 0 (verify passes,
+`seq` gap-free from 1, audit rows == audited requests).

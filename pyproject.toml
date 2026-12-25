@@ -25,9 +25,12 @@ dev = [
   "ruff==0.17.8",
   "pip-audit==2.10.1",
 ]
+loadtest = [
+  "locust==2.48.0",
+]
 
 [tool.setuptools.packages.find]
-include = ["detection*", "scripts*", "api*", "db*", "agents*"]
+include = ["detection*", "scripts*", "api*", "db*", "agents*", "loadtest*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
