@@ -126,6 +126,9 @@ def test_main_runs_one_audit_scan_thread_and_stops_it(pg_pool, database_url, mon
 
     monkeypatch.setattr("sys.argv", ["worker", "--url", database_url])
     monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "60")
+    monkeypatch.setenv("MODEL_PROVIDER", "scripted")  # main() also wires the dossier job
+    monkeypatch.setattr(worker, "HANDLERS", dict(worker.HANDLERS))
+    monkeypatch.setattr(worker, "EXPIRED_HANDLERS", {})
     monkeypatch.setattr(worker, "run_worker", fake_run_worker)
     worker.main()
     assert seen == [1]

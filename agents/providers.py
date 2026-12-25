@@ -166,12 +166,8 @@ def provider_from_env() -> Provider:
     if name == "replay":
         return ReplayProvider(os.environ.get("EVAL_RECORDINGS_DIR") or "evals/recordings")
     if name == "scripted":
-        try:
-            from agents.scripted.oracle import oracle_responder
-        except ImportError as exc:
-            raise RuntimeError(
-                "MODEL_PROVIDER=scripted needs agents.scripted.oracle (added in Task 8)"
-            ) from exc
+        from agents.scripted import oracle_responder
+
         return ScriptedProvider(oracle_responder)
     if name == "bedrock":
         return BedrockProvider()

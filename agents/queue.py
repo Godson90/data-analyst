@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 
 import psycopg.errors
 from psycopg_pool import ConnectionPool
+
+from db.tx import current_connection
+
+log = logging.getLogger(__name__)
 
 LEASE_EXPIRED_ERROR = "lease expired after final attempt"
 
@@ -29,25 +35,46 @@ def backoff(attempts: int) -> timedelta:
     return timedelta(seconds=30 * 2 ** (attempts - 1))
 
 
+_INSERT = (
+    "INSERT INTO jobs (kind, case_id, payload, status) "
+    "VALUES (%s, %s, %s::jsonb, 'queued') RETURNING id"
+)
+
+
 def enqueue(pool: ConnectionPool, kind: str, payload: dict, *, case_id: str | None = None) -> int:
+    """Insert a queued job. When a connection is bound (``db.tx.bound``) the insert joins the
+    caller's transaction (inside a savepoint, so a duplicate leaves it usable)."""
+    params = (kind, case_id, json.dumps(payload))
+    bound_conn = current_connection.get()
     try:
-        with pool.connection() as conn:
-            row = conn.execute(
-                "INSERT INTO jobs (kind, case_id, payload, status) "
-                "VALUES (%s, %s, %s::jsonb, 'queued') RETURNING id",
-                (kind, case_id, json.dumps(payload)),
-            ).fetchone()
+        if bound_conn is not None:
+            if bound_conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE:
+                bound_conn.execute("SELECT 1")  # open the caller's transaction, not our own
+            with bound_conn.transaction():  # a savepoint inside the caller's transaction
+                row = bound_conn.execute(_INSERT, params).fetchone()
+        else:
+            with pool.connection() as conn:
+                row = conn.execute(_INSERT, params).fetchone()
     except psycopg.errors.UniqueViolation as exc:
         raise ActiveJobExists(f"active {kind} job exists for case {case_id}") from exc
     return row["id"]
 
 
-def claim(pool: ConnectionPool, *, lease_seconds: int = 60) -> Job | None:
-    """Claim the oldest runnable job in one transaction (FOR UPDATE SKIP LOCKED)."""
+def claim(
+    pool: ConnectionPool,
+    *,
+    lease_seconds: int = 60,
+    on_expired_final: Callable[[dict], None] | None = None,
+) -> Job | None:
+    """Claim the oldest runnable job in one transaction (FOR UPDATE SKIP LOCKED).
+
+    A running job whose lease expired on its final attempt is marked failed; after that is
+    committed ``on_expired_final`` is called with the job row (id, kind, case_id, payload,
+    attempts). A hook error is logged and does not stop claiming."""
     with pool.connection() as conn:
         while True:
             row = conn.execute(
-                "SELECT id, attempts, max_attempts, status FROM jobs "
+                "SELECT id, kind, case_id, payload, attempts, max_attempts, status FROM jobs "
                 "WHERE (status = 'queued' AND run_after <= now()) "
                 "   OR (status = 'running' AND lease_until < now()) "
                 "ORDER BY run_after, id FOR UPDATE SKIP LOCKED LIMIT 1"
@@ -61,6 +88,11 @@ def claim(pool: ConnectionPool, *, lease_seconds: int = 60) -> Job | None:
                     (LEASE_EXPIRED_ERROR, row["id"]),
                 )
                 conn.commit()
+                if on_expired_final is not None:
+                    try:
+                        on_expired_final(dict(row))
+                    except Exception:
+                        log.exception("on_expired_final failed for job %s", row["id"])
                 continue
             job = conn.execute(
                 "UPDATE jobs SET status = 'running', attempts = attempts + 1, "
