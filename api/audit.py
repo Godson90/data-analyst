@@ -45,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -123,6 +124,11 @@ def audit_kind(actor: str, action: str, detail: dict) -> str:
     if action in CHANGE_ACTIONS and outcome in (200, 202):
         return "changes"
     return "read"
+
+
+def _verify_interval() -> float:
+    seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS") or "300")
+    return seconds if seconds > 0 else 300.0
 
 
 class AuditLog:
@@ -252,10 +258,16 @@ class AuditLog:
         replace the cache (a bad result always wins; a good one replaces it only if there
         is no cache, or the cache is good and the new result covers at least as many
         rows, or the cache is bad and unchanged since the forced scan began, so a stale
-        good scan never erases a newer bad result). the full scan out of the API processes: ``python -m db.verify_audit`` (or the agent worker, every
-        ``AUDIT_FULL_VERIFY_SECONDS``) records the result in ``audit_verify_status``, and a
-        non-forced call returns not-ok when that row says so (no row counts as ok). That bounds
-        how long an edit can go unseen.
+        good scan never erases a newer bad result).
+
+        The full scan runs outside the API processes: ``python -m db.verify_audit`` (or the
+        agent worker, every ``AUDIT_FULL_VERIFY_SECONDS``) records the result in
+        ``audit_verify_status``, and a non-forced call returns not-ok when that row says so.
+        That bounds how long an edit can go unseen. The sticky failed status is reset only by
+        an operator, after the chain is investigated and repaired or re-anchored:
+        ``DELETE FROM audit_verify_status`` (the next scan writes a fresh row).
+        Callers that report to a user should use :meth:`status`, which also treats a missing or
+        stale status row as unverified outside ``APP_ENV=dev``.
         Scheduled integrity and anchor checks should use ``force=True``.
         """
         if not force:
@@ -297,6 +309,29 @@ class AuditLog:
             if stored != digest:
                 return False, seq
         return True, None
+
+    def status(self) -> tuple[bool, str | None]:
+        """``(verified, reason)`` for display. Outside ``APP_ENV=dev`` the chain counts as
+        verified only if the out-of-process scan recorded an ok row within three scan intervals
+        (``AUDIT_FULL_VERIFY_SECONDS``, default 300); no row or an older one is unverified.
+        In dev this is ``verify()``."""
+        if os.environ.get("APP_ENV") == "dev":
+            ok, bad = self.verify()
+            return ok, None if ok else f"chain broken at seq {bad}"
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT ok, first_bad_seq, checked_at < now() - %s * interval '1 second' AS stale"
+                " FROM audit_verify_status WHERE id = 1",
+                (3 * _verify_interval(),),
+            ).fetchone()
+        if row is None:
+            return False, "no full verification result has been recorded"
+        if not row["ok"]:
+            return False, f"chain broken at seq {row['first_bad_seq']}"
+        if row["stale"]:
+            return False, "the last full verification is out of date"
+        ok, bad = self.verify()
+        return ok, None if ok else f"chain broken at seq {bad}"
 
     def _stored_status(self) -> tuple[bool, int | None] | None:
         """``(False, first_bad_seq)`` if the out-of-process scan (``db.verify_audit``) recorded a

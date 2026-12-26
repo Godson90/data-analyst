@@ -57,8 +57,9 @@ export default async function AuditPage({ searchParams }: PageProps<"/audit">) {
               : "bg-red-500/15 text-red-700 dark:text-red-400",
           )}
         >
-          {page.verified ? "Chain verified ✓" : "Chain verification failed ✗"}
+          {page.verified ? "Chain verified ✓" : "Chain not verified ✗"}
         </span>
+        {!page.verified && page.reason && <span className="text-xs text-muted-foreground">{page.reason}</span>}
       </div>
       <KindFilter value={kind} />
       <div className="overflow-x-auto rounded-lg border">

@@ -19,6 +19,16 @@ function chipLabel(c: Citation): string {
   return `${c.source_type.replace(/_/g, " ")} ${c.source_id}${c.page ? ` p.${c.page}` : ""}`;
 }
 
+/** Show the evidence-table row of a cited payment. A payment citation's source_id is
+ *  `payment:<payment_id>` (mcp_servers/ledger.py); the row id is `payment-<payment_id>`. */
+export function showPaymentRow(sourceId: string) {
+  const row = document.getElementById(`payment-${sourceId.replace(/^payment:/, "")}`);
+  if (!row) return;
+  row.scrollIntoView({ block: "center" });
+  row.setAttribute("data-cited", "true");
+  window.setTimeout(() => row.removeAttribute("data-cited"), 3000);
+}
+
 function CitationChip({ caseId, citation }: { caseId: string; citation: Citation }) {
   const label = chipLabel(citation);
   if (citation.source_type === "document") {
@@ -37,7 +47,7 @@ function CitationChip({ caseId, citation }: { caseId: string; citation: Citation
         type="button"
         className={CHIP}
         title={citation.quote ?? "Show this payment in the evidence table"}
-        onClick={() => document.getElementById(`payment-${citation.source_id}`)?.scrollIntoView({ block: "center" })}
+        onClick={() => showPaymentRow(citation.source_id)}
       >
         {label}
       </button>

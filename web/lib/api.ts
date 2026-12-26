@@ -103,7 +103,7 @@ export type AuditRecord = {
   hash: string;
 };
 
-export type AuditPage = { records: AuditRecord[]; verified: boolean };
+export type AuditPage = { records: AuditRecord[]; verified: boolean; reason?: string | null };
 
 const CASE_ID_RE = /^[0-9a-f]{64}$/;
 

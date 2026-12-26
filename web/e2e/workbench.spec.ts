@@ -158,4 +158,13 @@ test("dossier generates with the scripted provider and shows the banner", async 
   });
   await expect(page.getByRole("button", { name: "Re-run" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy workpaper" })).toBeVisible();
+  // A payment citation chip scrolls to its evidence row and marks it.
+  const chip = page.getByRole("button", { name: /^payment payment:/ }).first();
+  await expect(chip).toBeVisible();
+  const sourceId = (await chip.textContent())!.replace(/^payment /, "").trim();
+  const row = page.locator(`[id="payment-${sourceId.replace(/^payment:/, "")}"]`);
+  await expect(row).toHaveCount(1);
+  await chip.click();
+  await expect(row).toHaveAttribute("data-cited", "true");
+  await expect(row).toBeInViewport();
 });

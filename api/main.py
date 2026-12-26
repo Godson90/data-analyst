@@ -382,9 +382,10 @@ def create_app(
         if not p.roles & READ_ALL_ROLES:
             return forbidden(p, "read_audit", "audit")
         records = audit.read(limit=limit, before=before, kind=kind)
-        verified = audit.verify()[0]
+        verified, reason = audit.status()
         return respond(p, "read_audit", "audit", 200,
-                       {"records": records, "verified": verified}, count=len(records))
+                       {"records": records, "verified": verified, "reason": reason},
+                       count=len(records))
 
     @app.get("/cases/{case_id}/evidence")
     def read_evidence(case_id: str, p: Caller):

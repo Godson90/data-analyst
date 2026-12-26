@@ -54,6 +54,19 @@ describe("<DossierPanel>", () => {
     expect(screen.getByText("no source")).toBeTruthy();
   });
 
+  it("a payment citation chip scrolls to and marks the evidence row", () => {
+    const row = document.createElement("tr");
+    row.id = "payment-P000123";
+    row.scrollIntoView = vi.fn();
+    document.body.append(row);
+    const cited = claim({ citations: [{ source_type: "payment", source_id: "payment:P000123" }] });
+    render(<DossierPanel caseId={ID} canWork initial={ready([cited])} />);
+    fireEvent.click(screen.getByRole("button", { name: /payment payment:P000123/ }));
+    expect(row.scrollIntoView).toHaveBeenCalled();
+    expect(row.getAttribute("data-cited")).toBe("true");
+    row.remove();
+  });
+
   it("removed claims hidden until toggled", () => {
     render(<DossierPanel caseId={ID} canWork initial={ready([claim({ text: "Gone", status: "removed", checked: false })])} />);
     expect(screen.queryByText("Gone")).toBeNull();
