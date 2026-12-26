@@ -1,5 +1,5 @@
 """Locust scenario for the case API: 300 users, ~78% reads / 15% writes / 5% dossier runs
-(see README).
+(see README). Task weights are per role (``CaseUser.WEIGHTS``).
 
 Environment:
   LOADTEST_DEV_DIR       directory with tokens.json and users.json (python -m scripts.dev_tokens)
@@ -20,6 +20,7 @@ import os
 import random
 import threading
 from pathlib import Path
+from typing import ClassVar
 
 from locust import HttpUser, between, events, task
 
@@ -85,7 +86,6 @@ class CaseUser(HttpUser):
         self.role = roles[0]
         self.headers = {"Authorization": f"Bearer {token}"}
         self.case_ids: list[str] = []
-        self.referred: set[str] = set()  # cases a referral was tried on or completed
         self.terminal: set[str] = set()  # cases this user knows can take no more dispositions
         self.auditors: list[str] = []
         self._refresh_cases(name="/cases")
@@ -144,36 +144,53 @@ class CaseUser(HttpUser):
     def _read_stats(self) -> None:
         self.client.get("/stats", headers=self.headers, name="/stats")
 
-    # -- reads (78) --------------------------------------------------------------------
-    @task(24)
+    # -- task mix ----------------------------------------------------------------------
+    # One dispatcher with per-role weights (percent of that role's tasks). 300 users are
+    # about 80% auditors, 13% supervisors, 7% oversight, so the weights are set so the whole
+    # run lands near 78% reads / 15% writes / 5% dossier run requests. Oversight is read-only.
+    # A task a user cannot do (no case, every case final) becomes a note, never a /stats read,
+    # so the write share does not collapse. The realised mix is computed from the Locust stats.
+    WEIGHTS: ClassVar[dict[str, dict[str, float]]] = {
+        "auditor": {"list_cases": 24, "read_case": 24, "read_evidence": 14, "stats": 10,
+                    "read_dossier": 5, "add_note": 11, "disposition": 5.5,
+                    "request_dossier": 5.5},
+        "supervisor": {"list_cases": 24, "read_case": 23, "read_evidence": 12, "stats": 8,
+                       "audit_changes": 4, "read_dossier": 6, "add_note": 3.5,
+                       "disposition": 2, "reassign": 1.5, "referral": 10,
+                       "request_dossier": 5.5},
+        "oversight": {"list_cases": 26, "read_case": 26, "read_evidence": 15, "stats": 11,
+                      "audit_changes": 5, "read_dossier": 5},
+    }
+
+    @task
+    def act(self) -> None:
+        weights = self.WEIGHTS.get(self.role) or self.WEIGHTS["oversight"]
+        name = random.choices(list(weights), weights=list(weights.values()))[0]
+        getattr(self, name)()
+
+    # -- reads -------------------------------------------------------------------------
     def list_cases(self) -> None:
         self._refresh_cases()
 
-    @task(24)
     def read_case(self) -> None:
         self._case_request("GET", "", "/cases/{id}")
 
-    @task(14)
     def read_evidence(self) -> None:
         self._case_request("GET", "/evidence", "/cases/{id}/evidence")
 
-    @task(8)
     def stats(self) -> None:
         self._read_stats()
 
-    @task(4)
     def audit_changes(self) -> None:
         if self.role == "auditor":  # auditors may not read the audit log
             self._read_stats()
             return
         self.client.get("/audit?kind=changes", headers=self.headers, name="/audit?kind=changes")
 
-    @task(4)
     def read_dossier(self) -> None:
         self._case_request("GET", "/dossier", "/cases/{id}/dossier")
 
-    # -- writes (15) -------------------------------------------------------------------
-    @task(7)
+    # -- writes ------------------------------------------------------------------------
     def add_note(self) -> None:
         if self.role == "oversight":  # read-only role
             self._read_stats()
@@ -181,16 +198,12 @@ class CaseUser(HttpUser):
         self._case_request("POST", "/notes", "/cases/{id}/notes",
                            json={"text": f"load test note {random.randrange(10**9)}"})
 
-    @task(5)
     def disposition(self) -> None:
         """Read the case state first, then choose a valid next disposition. A 409 can then
         only come from a true race with another user."""
-        if self.role == "oversight":
-            self._read_stats()
-            return
         candidates = [c for c in self.case_ids if c not in self.terminal]
         if not candidates:  # every case this user can see is already final
-            self._read_stats()
+            self.add_note()
             return
         case_id = random.choice(candidates)
         with self.client.get(f"/cases/{case_id}", headers=self.headers, name="/cases/{id}",
@@ -208,7 +221,7 @@ class CaseUser(HttpUser):
         options = _NEXT_DISPOSITIONS.get(state)
         if not options:
             self.terminal.add(case_id)
-            self._read_stats()
+            self.add_note()
             return
         target = random.choice(options)
         with self.client.post(f"/cases/{case_id}/disposition", headers=self.headers,
@@ -231,53 +244,32 @@ class CaseUser(HttpUser):
             else:
                 r.failure(f"/cases/{{id}}/disposition -> {code}")
 
-    @task(1)
     def reassign(self) -> None:
         if self.role != "supervisor" or not self.auditors:
-            self._read_stats()
+            self.add_note()
             return
         self._case_request("POST", "/assignment", "/cases/{id}/assignment",
                            json={"assignee": random.choice(self.auditors)})
 
-    @task(2)
     def referral(self) -> None:
-        """Supervisor second approval on a confirmed case. 409 means the supervisor confirmed
-        it themselves (two-person rule) or another supervisor approved first: expected."""
-        if self.role != "supervisor":
-            self._read_stats()
+        """Supervisor second approval on a case. 409 is expected: the case is not confirmed
+        yet, a supervisor confirmed it themselves (two-person rule), or it is already approved."""
+        if self.role != "supervisor" or not self.case_ids:
+            self.add_note()
             return
-        candidates = [c for c in self.case_ids if c not in self.referred]
-        if not candidates:
-            self._read_stats()
-            return
-        case_id = random.choice(candidates)
-        with self.client.get(f"/cases/{case_id}", headers=self.headers, name="/cases/{id}",
-                             catch_response=True) as r:
-            if r.status_code != 200:
-                r.failure(f"/cases/{{id}} -> {r.status_code}")
-                return
-            state = r.json()["state"]
-            r.success()
-        if state == "referral_approved":
-            self.referred.add(case_id)
-            return
-        if state != "confirmed":
-            return
+        case_id = random.choice(self.case_ids)
         with self.client.post(f"/cases/{case_id}/referral", headers=self.headers,
                               name="/cases/{id}/referral", catch_response=True) as r:
             if r.status_code == 200:
                 _bump("referrals_ok")
-                self.referred.add(case_id)
                 r.success()
             elif r.status_code == 409:
                 _bump("referral_409")
-                self.referred.add(case_id)  # own confirmation or already approved
                 r.success()
             else:
                 r.failure(f"/cases/{{id}}/referral -> {r.status_code}")
 
-    # -- dossier runs (5) --------------------------------------------------------------
-    @task(5)
+    # -- dossier runs ------------------------------------------------------------------
     def request_dossier(self) -> None:
         if self.role not in ("auditor", "supervisor"):
             self._read_stats()
