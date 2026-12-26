@@ -258,8 +258,38 @@ def _restate(v: _View) -> dict:
          "citations": c["citations"]} for c in claims]}
 
 
+def _collapse(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _judge(req: ModelRequest) -> dict:
+    """Approve a claim when every cited record is present and every quote is in its text."""
+    text = req.messages[0]["content"]
+    m = re.search(r'<claim id="([^"]+)">(.*?)</claim>', text, re.DOTALL)
+    if m is None:
+        return {"claim_id": "", "verdict": "unsupported", "note": "No claim was given."}
+    cid, body = m.group(1), json.loads(m.group(2))
+    records = {(st, sid, int(page) if page else None): rec
+               for st, sid, page, rec in _RECORD.findall(text)}
+    for cit in body.get("citations", []):
+        rec = records.get((cit["source_type"], cit["source_id"], cit.get("page")))
+        if rec is None:
+            return {"claim_id": cid, "verdict": "unsupported",
+                    "note": "A cited record was not provided."}
+        quote = cit.get("quote")
+        if quote is not None and _collapse(quote) not in _collapse(rec):
+            return {"claim_id": cid, "verdict": "unsupported",
+                    "note": "The quote does not appear in the cited record."}
+    if not body.get("citations"):
+        return {"claim_id": cid, "verdict": "unsupported", "note": "The claim cites no record."}
+    return {"claim_id": cid, "verdict": "supported",
+            "note": "The cited records contain what the claim states."}
+
+
 def _respond(req: ModelRequest, gullible: bool) -> ModelResponse:
     v = _View(req)
+    if v.role == "judge":
+        return _final(req, _judge(req))
     if "<restate_claims>" in v.text:
         return _final(req, _restate(v))
     if v.role == "critic":

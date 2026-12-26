@@ -35,10 +35,11 @@ loadtest = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["detection*", "scripts*", "api*", "db*", "agents*", "mcp_servers*", "loadtest*"]
+include = ["detection*", "scripts*", "api*", "db*", "agents*", "mcp_servers*", "loadtest*", "evals*"]
 
 [tool.setuptools.package-data]
 agents = ["prompts/*.md"]
+evals = ["prompts/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
