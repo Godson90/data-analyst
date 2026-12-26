@@ -120,7 +120,7 @@ def audit_kind(actor: str, action: str, detail: dict) -> str:
         return "agent"
     if outcome in (401, 403, 404):
         return "denied"
-    if action in CHANGE_ACTIONS and outcome == 200:
+    if action in CHANGE_ACTIONS and outcome in (200, 202):
         return "changes"
     return "read"
 

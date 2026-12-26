@@ -20,18 +20,23 @@ import json
 import logging
 import os
 import re
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
+from agents.gateway import daily_tokens_used, utc_today
+from agents.queue import ActiveJobExists, enqueue
+from api import dossier as dossier_db
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
 from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitted
@@ -41,6 +46,7 @@ from api.users import UserDirectory
 from db.migrate import migrate
 from db.pool import make_pool
 from db.source import load_inputs_to_db, read_manifest
+from db.tx import bound
 
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
@@ -441,6 +447,92 @@ def create_app(
         except AuditWriteError:
             return internal_error()
         return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+
+    def no_pool(p: Principal, action: str, case_id: str):
+        return respond(p, action, case_id, 503, {"detail": "Dossier service not configured"})
+
+    @app.post("/cases/{case_id}/dossier/runs")
+    def request_dossier_run(case_id: str, p: Caller):
+        action = "request_dossier_run"  # the success record is "dossier_run_requested"
+        if not p.roles & DISPOSITION_ROLES:
+            return forbidden(p, action, case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        if not _can_disposition(p, case):
+            return forbidden(p, action, case_id)
+        if pool is None:
+            return no_pool(p, action, case_id)
+        if daily_tokens_used(pool, utc_today()) >= dossier_db.daily_cap():
+            return respond(p, action, case_id, 429, {"detail": dossier_db.CAP_MESSAGE})
+        run_id = str(uuid.uuid4())
+        try:
+            with pool.connection() as conn, bound(conn):
+                job_id = enqueue(pool, "dossier", {"run_id": run_id}, case_id=case_id)
+                conn.execute(
+                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by)"
+                    " VALUES (%s, %s, %s, %s)", (run_id, case_id, job_id, p.user_id))
+                audit.append(p.user_id, "dossier_run_requested", audit_target(case_id),
+                             {"outcome": 202, "run_id": run_id})
+        except ActiveJobExists:
+            return respond(p, action, case_id, 409, {
+                "detail": "A dossier run is already in progress for this case"})
+        except Exception:  # noqa: BLE001 - any failure rolls back run, job and audit together
+            return internal_error()
+        return JSONResponse(status_code=202, content={"run_id": run_id})
+
+    @app.get("/cases/{case_id}/dossier")
+    def read_dossier(case_id: str, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_dossier", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "read_dossier", case_id, 404, NOT_FOUND)
+        if pool is None:
+            return no_pool(p, "read_dossier", case_id)
+        body = {"run": dossier_db.latest_run(pool, case_id),
+                "dossier": dossier_db.latest_dossier(pool, case_id)}
+        return respond(p, "read_dossier", case_id, 200, jsonable_encoder(body))
+
+    @app.get("/cases/{case_id}/documents/{doc_id}")
+    def read_document(case_id: str, doc_id: str, p: Caller):
+        if not p.roles & READ_ROLES:
+            return forbidden(p, "read_document", case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, "read_document", case_id, 404, NOT_FOUND)
+        if pool is None:
+            return no_pool(p, "read_document", case_id)
+        not_found = {"detail": "Document not found"}
+        if not dossier_db.DOC_ID_RE.fullmatch(doc_id):
+            return respond(p, "read_document", case_id, 404, not_found)
+        stored = dossier_db.case_document_path(pool, list(case.finding.evidence_ids), doc_id)
+        file = dossier_db.safe_document_file(stored) if stored else None
+        if file is None:
+            return respond(p, "read_document", case_id, 404, not_found, doc_id=doc_id)
+        data = file.read_bytes()
+        audit.append(p.user_id, "read_document", audit_target(case_id),
+                     {"outcome": 200, "doc_id": doc_id})
+        return Response(content=data, media_type="application/pdf",
+                        headers={"Content-Disposition": f'inline; filename="{doc_id}.pdf"'})
+
+    @app.get("/cases/{case_id}/dossier/runs/{run_id}/steps")
+    def read_run_steps(case_id: str, run_id: str, p: Caller):
+        if not p.roles & READ_ALL_ROLES:
+            return forbidden(p, "read_run_steps", case_id)
+        if store.get(case_id) is None:
+            return respond(p, "read_run_steps", case_id, 404, NOT_FOUND)
+        if pool is None:
+            return no_pool(p, "read_run_steps", case_id)
+        try:
+            run_uuid = str(uuid.UUID(run_id))
+        except ValueError:
+            return respond(p, "read_run_steps", case_id, 404, {"detail": "Run not found"})
+        if not dossier_db.run_in_case(pool, case_id, run_uuid):
+            return respond(p, "read_run_steps", case_id, 404, {"detail": "Run not found"})
+        steps = dossier_db.run_steps(pool, run_uuid)
+        return respond(p, "read_run_steps", case_id, 200, jsonable_encoder(steps),
+                       run_id=run_uuid, count=len(steps))
 
     return app
 
