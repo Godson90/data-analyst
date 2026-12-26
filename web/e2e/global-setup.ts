@@ -53,7 +53,7 @@ export default async function globalSetup() {
   const dir = mkdtempSync(path.join(tmpdir(), "workbench-e2e-"));
   const env = { ...process.env, PYTHONPATH: REPO };
   const py = (...args: string[]) => execFileSync(PYTHON, args, { cwd: dir, env, stdio: "inherit" });
-  py("-m", "scripts.synth", "--out", "out/synth");
+  py("-m", "scripts.synth", "--out", "out/synth", "--docs-out", "out/docs");
   py("-m", "detection.run", "--input", "out/synth", "--out", "out/runs");
   py("-m", "scripts.dev_tokens", "--out", "out/dev");
   // Fresh database for every run (db.reset creates audit_e2e if absent; dev only).
@@ -74,8 +74,17 @@ export default async function globalSetup() {
     APP_ENV: "dev",
     DATABASE_URL: databaseUrl,
     DEV_INPUT_DIR: path.join(dir, "out", "synth"),
+    DEV_DOCS_DIR: path.join(dir, "out", "docs"),
     DEV_JWT_PUBLIC_KEY: read("dev_public.txt"),
     DEV_USERS: read("users.json"),
+  });
+  // The dossier job worker: the scripted model and in-process tools, so no model or MCP servers.
+  start("worker", PYTHON, ["-m", "agents.worker", "--url", databaseUrl], dir, {
+    APP_ENV: "dev",
+    MODEL_PROVIDER: "scripted",
+    AGENT_TOOLS: "inprocess",
+    MCP_RUN_TOKEN_SECRET: "e2e-run-token-secret",
+    AGENT_WORKERS: "1",
   });
   start("web", "npx", ["next", "dev", "-p", "3765"], WEB, {
     APP_ENV: "dev",
@@ -91,7 +100,7 @@ export default async function globalSetup() {
     await waitFor(`${API}/me`, (s) => s === 401, "API");
     await waitFor(`${SITE}/`, (s) => s === 200, "web app");
   } catch (e) {
-    for (const name of ["api", "web"]) {
+    for (const name of ["api", "worker", "web"]) {
       const tail = readFileSync(path.join(dir, `${name}.log`), "utf8").split("\n").slice(-30).join("\n");
       console.error(`--- ${name} log (tail) ---\n${tail}`);
     }

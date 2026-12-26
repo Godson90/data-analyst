@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { CaseHeader } from "@/components/case/case-header";
+import { DossierPanel } from "@/components/case/dossier-panel";
 import { EvidenceTable, hasHighlights } from "@/components/case/evidence-table";
 import { NotesPanel } from "@/components/case/notes-panel";
 import { Timeline } from "@/components/case/timeline";
@@ -9,7 +10,7 @@ import { Panel } from "@/components/dashboard/panel";
 import { FlagBanner } from "@/components/flag-banner";
 import { Notice } from "@/components/notice";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { ApiError, getCase, getEvidence, getMe, listUsers, type CaseDetail, type Me } from "@/lib/api";
+import { ApiError, getCase, getDossier, getEvidence, getMe, listUsers, type CaseDetail, type Me } from "@/lib/api";
 import { canWorkCase } from "@/lib/pending";
 
 export default async function CasePage({ params }: PageProps<"/cases/[id]">) {
@@ -38,9 +39,10 @@ export default async function CasePage({ params }: PageProps<"/cases/[id]">) {
   }
 
   // Each of these degrades on its own: names fall back to ids, evidence to its panel's error.
-  const [users, evidence] = await Promise.all([
+  const [users, evidence, dossier] = await Promise.all([
     listUsers().catch(() => []),
     getEvidence(id).catch(() => null),
+    getDossier(id).catch(() => null),
   ]);
   const names = Object.fromEntries(users.map((u) => [u.user_id, u.display_name]));
   const payments = evidence?.payments.length ?? 0;
@@ -58,6 +60,7 @@ export default async function CasePage({ params }: PageProps<"/cases/[id]">) {
           >
             {evidence && <EvidenceTable evidence={evidence} />}
           </Panel>
+          <DossierPanel caseId={c.case_id} canWork={canWorkCase(me, c)} initial={dossier} />
           <Card size="sm" className="min-w-0">
             <CardHeader>
               <CardTitle>Why this was flagged</CardTitle>
