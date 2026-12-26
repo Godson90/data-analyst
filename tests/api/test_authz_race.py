@@ -24,7 +24,8 @@ def stale_get(store, case_ids, monkeypatch):
 
 
 def _assert_denied_untouched(store, audit, case_id, action, outcome):
-    case = next(c for c in store.list() if c.case_id == case_id)
+    with store._pool.connection() as conn:  # store.get is patched to a stale snapshot here
+        case = store._load(conn, case_id)[0]
     assert case.state is CaseState.open and case.confirmed_by is None
     assert [h.get("event") for h in case.history] == ["assignment"]  # only the reassignment
     assert case.notes == []

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import threading
 from collections import Counter
@@ -782,3 +783,42 @@ def test_dev_app_without_documents_continues(dev_env, clean_db, monkeypatch, cap
     assert "no invoice documents loaded" in caplog.text
     with clean_db.connection() as conn:
         assert conn.execute("SELECT count(*) AS n FROM documents").fetchone()["n"] == 0
+
+
+def test_list_and_stats_ignore_notes_and_history(client, store, case_ids, auth, monkeypatch):
+    """store.list() skips case_notes and case_history; /cases and /stats bodies are unchanged
+    by notes and history, and the detail view still returns them."""
+    sup = auth("supervisor-1", "supervisor")
+    before = (client.get("/cases", headers=sup).json(), client.get("/stats", headers=sup).json())
+    cid = case_ids["a1"]
+    note = client.post(f"/cases/{cid}/notes", json={"text": "hello"}, headers=auth("auditor-1", "auditor"))
+    assert note.status_code == 200
+    store.reassign(cid, "auditor-1", "supervisor-1")  # writes a history entry; assignees unchanged
+    assert store.get(cid).history and store.get(cid).notes
+    assert client.get("/cases", headers=sup).json() == before[0]
+    assert client.get("/stats", headers=sup).json() == before[1]
+    detail = client.get(f"/cases/{cid}", headers=sup).json()
+    assert detail["notes"] and detail["history"]
+
+    seen: list[str] = []
+    real = store._pool.connection
+
+    class _Spy:
+        def __init__(self, conn):
+            self._c = conn
+
+        def execute(self, query, *a, **k):
+            seen.append(str(query))
+            return self._c.execute(query, *a, **k)
+
+        def __getattr__(self, name):
+            return getattr(self._c, name)
+
+    @contextlib.contextmanager
+    def spied():
+        with real() as conn:
+            yield _Spy(conn)
+
+    monkeypatch.setattr(store._pool, "connection", spied, raising=False)
+    store.list()
+    assert seen and not any("case_notes" in q or "case_history" in q for q in seen)
