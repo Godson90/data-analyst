@@ -8,6 +8,7 @@ from pathlib import Path
 
 DOC_ID_RE = re.compile(r"^D\d{5}$")
 DAILY_CAP_DEFAULT = "3000000"
+EVAL_REQUESTER = "system:eval"  # eval judge runs: never a case's dossier run
 CAP_MESSAGE = "The daily AI usage limit has been reached. Try again after 00:00 UTC."
 
 
@@ -35,8 +36,9 @@ def latest_run(pool, case_id: str) -> dict | None:
             " j.status AS job_status,"
             " EXISTS (SELECT 1 FROM dossiers d WHERE d.run_id = r.run_id) AS has_dossier"
             " FROM agent_runs r LEFT JOIN jobs j ON j.id = r.job_id"
-            " WHERE r.case_id = %s ORDER BY r.created_at DESC, r.run_id LIMIT 1",
-            (case_id,),
+            " WHERE r.case_id = %s AND r.requested_by <> %s"
+            " ORDER BY r.created_at DESC, r.run_id LIMIT 1",
+            (case_id, EVAL_REQUESTER),
         ).fetchone()
     if r is None:
         return None

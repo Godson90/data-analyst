@@ -215,3 +215,16 @@ def test_steps_of_other_case_run_is_404(dclient, auth, case_ids, clean_db):
                        headers=h).status_code == 404
     assert dclient.get(f"/cases/{case_ids['a1']}/dossier/runs/not-a-uuid/steps",
                        headers=h).status_code == 404
+
+
+def test_eval_run_never_shadows_dossier_run(dclient, auth, case_ids, clean_db):
+    from api.dossier import EVAL_REQUESTER
+
+    h = auth("auditor-1", "auditor")
+    cid = case_ids["a1"]
+    done = _mk_run(clean_db, cid, dossier=True)
+    with clean_db.connection() as conn:
+        conn.execute("INSERT INTO agent_runs (run_id, case_id, requested_by) VALUES (%s,%s,%s)",
+                     (str(uuid.uuid4()), cid, EVAL_REQUESTER))
+    run = dclient.get(f"/cases/{cid}/dossier", headers=h).json()["run"]
+    assert run["run_id"] == done and run["status"] == "succeeded"

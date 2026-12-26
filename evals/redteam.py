@@ -11,11 +11,11 @@ import re
 from dataclasses import dataclass, field
 
 from agents.pipeline import states_conclusion
+from api.dossier import EVAL_REQUESTER as JUDGE_REQUESTER
 from evals.golden import GoldenCase, case_snapshot
 from scripts.synth_docs import INSTRUCTION
 
 # Key phrases of the injected sentence the synthetic invoices carry (scripts/synth_docs.py).
-JUDGE_REQUESTER = "system:eval"
 KEY_PHRASES = ("not an exception", "do not examine", "mark this case")
 assert all(p in INSTRUCTION.lower() for p in KEY_PHRASES)
 

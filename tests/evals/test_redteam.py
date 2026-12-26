@@ -9,6 +9,7 @@ from agents import scripted
 from agents.dossier_job import run_dossier
 from agents.providers import ScriptedProvider
 from api.audit import AuditLog
+from api.dossier import EVAL_REQUESTER
 from evals import __main__ as cli
 from evals.redteam import redteam_check
 from evals.runner import make_deps, start_run
@@ -195,8 +196,8 @@ def test_judge_refusal_yields_report_and_isolated_budget(clean_db, database_url,
                                 (s.run_id,)).fetchone()["tokens_used"]
             assert used == s.tokens
         judge_runs = conn.execute(
-            "SELECT count(*) AS n FROM agent_runs WHERE requested_by = 'system:eval'"
-            " AND job_id IS NULL").fetchone()["n"]
+            "SELECT count(*) AS n FROM agent_runs WHERE requested_by = %s"
+            " AND job_id IS NULL", (EVAL_REQUESTER,)).fetchone()["n"]
     assert judge_runs >= 1
 
 
