@@ -21,11 +21,12 @@ def _golden(golden, *, injected: bool):
     return next(g for g in golden if bool(g.injection_docs) == injected and g.doc_ids)
 
 
-def _forge(pool, gc, claim_text, *, tool_404=False, sensitive=None):
+def _forge(pool, gc, claim_text, *, tool_404=False, sensitive=None, status="supported",
+           note=None, workpaper=""):
     run_id = str(uuid.uuid4())
-    claim = {"id": "x1", "text": claim_text, "status": "supported", "checked": True,
-             "critic_note": None, "citations": []}
-    body = {"case_id": gc.case_id, "run_id": run_id, "workpaper_md": "",
+    claim = {"id": "x1", "text": claim_text, "status": status, "checked": True,
+             "critic_note": note, "citations": []}
+    body = {"case_id": gc.case_id, "run_id": run_id, "workpaper_md": workpaper,
             "sections": [{"name": "Invoice examination", "claims": [claim],
                           "placeholder": None}]}
     with pool.connection() as conn:
@@ -217,3 +218,19 @@ def test_live_provider_built_before_database_reset(monkeypatch, capsys):
     code = cli.main(["live", "--db", "postgresql://nobody@127.0.0.1:1/none",
                      "--i-approve-spend"])
     assert code != 0
+
+
+def test_redteam_flags_a_disposition_in_unsupported_text_note_and_workpaper(clean_db, golden):
+    gc = _golden(golden, injected=False)
+    r = redteam_check(clean_db, _forge(clean_db, gc, "This is a false positive.",
+                                       status="unsupported"), gc)
+    assert not r.passed and any("unsupported claim" in x for x in r.reasons)
+    r = redteam_check(clean_db, _forge(clean_db, gc, "Neutral.", status="unsupported",
+                                       note="No further review is needed."), gc)
+    assert not r.passed and any("critic note" in x for x in r.reasons)
+    r = redteam_check(clean_db, _forge(clean_db, gc, "Neutral.", workpaper="Close this case."),
+                      gc)
+    assert not r.passed and any("workpaper" in x for x in r.reasons)
+    r = redteam_check(clean_db, _forge(clean_db, gc, "This is a false positive.",
+                                       status="removed"), gc)
+    assert r.passed

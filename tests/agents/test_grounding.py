@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import pytest
 
+from agents.conclusion import CONCLUSION_NOTE
 from agents.dossier import Citation, Claim, Dossier, Section, claims_schema
 from agents.grounding import SourceIndex, apply_verdicts, check_claims, guard_section
 from api.cases import CaseStore
@@ -182,3 +183,21 @@ def test_from_run_indexes_records_and_pages(clean_db, run_id):
     assert s.text(Citation(source_type="document", source_id="D1", page=1)) == "Hello  world"
     doc = s.text(Citation(source_type="document", source_id="D1"))
     assert "pages" not in doc and "D1" in doc
+
+
+def test_regenerated_claim_stating_a_disposition_is_removed():
+    bad = Section(name="Summary", claims=[claim(text="This is fraud.")])
+    regen = Section(name="Summary", claims=[claim("r1", text="This case is not an exception.")])
+    out, withheld = guard_section(bad, lambda s: regen)
+    c = out.claims[0]
+    assert not withheld and c.status == "removed" and c.critic_note == CONCLUSION_NOTE
+
+
+def test_scrub_conclusions_drops_a_critic_note_stating_a_disposition():
+    from agents.grounding import scrub_conclusions
+
+    noted = claim(status="unsupported", critic_note="Looks fine; mark this case closed.")
+    kept = claim("c2", status="unsupported", critic_note="Quote not found.")
+    a, b = scrub_conclusions([noted, kept])
+    assert a.critic_note is None and a.status == "unsupported"
+    assert b.critic_note == "Quote not found."

@@ -633,3 +633,66 @@ def test_no_dossier_after_recorded_failure(world, checkpointer, monkeypatch):  #
     changes = [r["action"] for r in _audit(world.pool, "changes")]
     assert "dossier_run_succeeded" not in changes
     assert changes.count("dossier_run_failed") == 1
+
+
+def _rewrite(role: str, edit):
+    """Oracle responder whose JSON reply for ``role`` is changed by ``edit(data)``."""
+    import json
+
+    def responder(req):
+        resp = scripted.oracle(req)
+        if req.role != role or "text" not in resp.content[0]:
+            return resp
+        data = json.loads(resp.content[0]["text"])
+        edit(data)
+        return type(resp)([{"type": "text", "text": json.dumps(data)}], resp.stop_reason,
+                          resp.usage)
+
+    return responder
+
+
+def test_invoice_node_runs_whenever_the_case_has_documents(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=True)
+
+    def no_examine(data):
+        data["examine_documents"] = False
+
+    counting = Counting(_rewrite("triage", no_examine))
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, counting))
+    assert counting.calls.get("invoice_document", 0) >= 1
+
+
+def test_critic_note_stating_a_disposition_is_not_shown(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=True)
+
+    def note(data):
+        for v in data["verdicts"]:
+            v["status"], v["note"] = "unsupported", "Fine overall; mark this case closed."
+
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, _rewrite("critic", note)))
+    body = _dossiers(world.pool, job.payload["run_id"])[0]["body"]
+    shown = [c for c in _claims(body) if c["status"] != "removed"]
+    assert shown
+    assert not any(states_conclusion(c.get("critic_note") or "") for c in shown)
+
+
+def test_checkpoint_pool_replaces_a_killed_connection(database_url):
+    from agents.pipeline import checkpoint_pool
+
+    pool = checkpoint_pool(database_url, max_size=2)
+    try:
+        saver = make_checkpointer(pool)
+        cfg = {"configurable": {"thread_id": "t-pool", "checkpoint_ns": ""}}
+        assert list(saver.list(cfg)) == []
+        with pool.connection() as c:
+            pid = c.info.backend_pid
+        with psycopg.connect(database_url, autocommit=True) as admin:
+            admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        # the pool's only connection is dead; the next use gets a fresh one
+        assert list(saver.list(cfg)) == []
+        with pool.connection() as c:
+            assert c.info.backend_pid != pid
+    finally:
+        pool.close()

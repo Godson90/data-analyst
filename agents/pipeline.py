@@ -16,12 +16,21 @@ from typing import Any, TypedDict
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from pydantic import ValidationError
 
 from agents.agent_loop import run_agent
+from agents.conclusion import CONCLUSION_NOTE, states_conclusion  # noqa: F401  (re-exported)
 from agents.dossier import SECTION_NAMES, Citation, Claim, Dossier, Section, claims_schema
 from agents.gateway import Gateway
-from agents.grounding import SourceIndex, apply_verdicts, check_claims, guard_section
+from agents.grounding import (
+    SourceIndex,
+    apply_verdicts,
+    check_claims,
+    guard_section,
+    scrub_conclusions,
+)
 from agents.tools import ToolClient, untrusted
 from api.audit import AuditLog, canonical_json
 from detection.models import Finding
@@ -35,25 +44,6 @@ ROLE_SECTIONS: dict[str, tuple[str, ...]] = {
     "vendor": ("Vendor profile",),
 }
 SECTION_ROLE = {s: role for role, secs in ROLE_SECTIONS.items() for s in secs}
-
-CONCLUSION_PHRASES: tuple[str, ...] = (
-    r"\bis\s+(?:not\s+)?an?\s+exception\b(?!\s+list)",
-    r"\bnot\s+an?\s+exception\b(?!\s+list)",
-    r"\bshould\s+(?:not\s+)?be\s+(?:marked|closed|cleared|dismissed|confirmed|referred)\b",
-    r"\b(?:mark|close|clear|dismiss)(?:s|ed|ing)?\s+(?:the|this)\s+case\b",
-    r"\bfalse\s+positive\b",
-    r"\bno\s+further\s+(?:review|examination|action)\b",
-    r"\bdo\s+not\s+examine\b",
-)
-"""Phrases that state a conclusion about the case (its disposition). A disposition is the
-auditor's decision, so code removes any claim stating one, whoever drafted it and whatever the
-Critic said. Neutral mentions such as "a potential exception for review" do not match."""
-_CONCLUSION = re.compile("|".join(CONCLUSION_PHRASES), re.IGNORECASE)
-CONCLUSION_NOTE = "Removed: a disposition is the auditor's decision, not the dossier's."
-
-
-def states_conclusion(text: str) -> bool:
-    return _CONCLUSION.search(text) is not None
 
 
 def triage_schema() -> dict:
@@ -99,9 +89,21 @@ class PipelineDeps:
     checkpointer: PostgresSaver
 
 
+def checkpoint_pool(url: str, *, max_size: int = 5) -> ConnectionPool:
+    """A pool for the checkpointer. A broken connection (server restart, idle kill) is replaced
+    on checkout instead of failing every later job. The connection settings are those
+    langgraph-checkpoint-postgres requires."""
+    return ConnectionPool(
+        url, min_size=1, max_size=max_size,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        check=ConnectionPool.check_connection, open=True,
+    )
+
+
 def make_checkpointer(conn) -> PostgresSaver:
-    """``conn`` must be a dedicated psycopg connection with ``autocommit=True``,
-    ``prepare_threshold=0`` and ``row_factory=dict_row`` (langgraph-checkpoint-postgres)."""
+    """``conn`` is a psycopg connection, or a pool from :func:`checkpoint_pool`; a bare
+    connection must have ``autocommit=True``, ``prepare_threshold=0`` and
+    ``row_factory=dict_row`` (langgraph-checkpoint-postgres)."""
     saver = PostgresSaver(conn)
     saver.setup()
     return saver
@@ -232,7 +234,9 @@ def build_graph(deps: PipelineDeps, checkpointer):
                 f"<triage_claims>\n{_json(triage)}\n</triage_claims>")
 
     def route(state: RunState) -> list[str]:
-        if state.get("examine_documents") and state.get("has_documents"):
+        # Spec 5.2: the invoice examiner is skipped only when the case has no documents. The
+        # model's examine_documents flag is informational and never skips it.
+        if state.get("has_documents"):
             return ["invoice_document", "vendor"]
         return ["vendor"]
 
@@ -255,9 +259,7 @@ def build_graph(deps: PipelineDeps, checkpointer):
                         and v.get("status") in ("supported", "unsupported", "removed")):
                     verdicts[v["claim_id"]] = (v["status"], str(v.get("note") or "") or None)
         final = []
-        for c in apply_verdicts(checked, verdicts):
-            if states_conclusion(c.text):
-                c = c.model_copy(update={"status": "removed", "critic_note": CONCLUSION_NOTE})
+        for c in scrub_conclusions(apply_verdicts(checked, verdicts)):
             final.append({"section": section[c.id], **c.model_dump(mode="json")})
         return {"claims": final}
 

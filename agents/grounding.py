@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from agents.conclusion import CONCLUSION_NOTE, states_conclusion
 from agents.dossier import Citation, Claim, Section
 from api.audit import canonical_json
 from detection.language import AccusatoryLanguageError, assert_neutral
@@ -124,6 +125,19 @@ def apply_verdicts(
     return out
 
 
+def scrub_conclusions(claims: list[Claim]) -> list[Claim]:
+    """A disposition is the auditor's decision. A claim whose text states one is removed; a
+    critic note that states one is dropped (the claim's status is unchanged)."""
+    out = []
+    for c in claims:
+        if states_conclusion(c.text):
+            c = c.model_copy(update={"status": "removed", "critic_note": CONCLUSION_NOTE})
+        elif c.critic_note and states_conclusion(c.critic_note):
+            c = c.model_copy(update={"critic_note": None})
+        out.append(c)
+    return out
+
+
 def _violates(section: Section) -> bool:
     try:
         for c in section.claims:
@@ -154,5 +168,5 @@ def guard_section(
             )
             for c in retry.claims
         ]
-        return retry.model_copy(update={"claims": reset}), False
+        return retry.model_copy(update={"claims": scrub_conclusions(reset)}), False
     return Section(name=section.name, claims=[], placeholder=WITHHELD), True
