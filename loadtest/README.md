@@ -39,7 +39,17 @@ with another user (counted as success, as `expected_409`; successes as `disposit
 403/404, drops it from its list and counts it as `stale_case_access` (success). Everything
 else non-2xx is a failure. The run is failed (exit code 1) if `stale_case_access` exceeds
 the number of reassignments performed, since each reassignment strands at most one auditor. Roles that cannot perform a task (e.g. oversight writing) read
-`/stats` instead. Dossier requests and referrals (supervisor two-person approval) are deferred to Plan B.
+`/stats` instead. Dossier mix (Plan B): reads 78 (adds `GET /cases/{id}/dossier` 4), writes 15 (notes 7,
+dispositions 5, referrals 2, reassignments 1), `POST /cases/{id}/dossier/runs` 5 (auditors and
+supervisors on their own cases; 202 success, 409 active run and 429 daily cap counted as expected).
+A referral is a supervisor reading a case and approving it when confirmed; 409 (own confirmation)
+is expected. Run it against the API plus `python -m agents.worker` with `MODEL_PROVIDER=scripted`,
+`AGENT_WORKERS=4`, `AGENT_TOOLS=http`, `AUDIT_FULL_VERIFY_SECONDS=60`, the three MCP servers
+(`python -m mcp_servers.ledger|vendor|docs --port 8711|8712|8713`, same `MCP_RUN_TOKEN_SECRET`),
+docs from `synth --docs-out out/docs` (`DEV_DOCS_DIR`) and a raised `AGENT_DAILY_TOKEN_CAP`. The
+worker also writes audit rows (`agent:*`, `system:*` actors); `loadtest.check` excludes them from
+the request match and reports them as `agent_rows`. After the run, poll until every `agent_runs`
+row with a `job_id` has `error` set or a `dossiers` row. Results: `docs/loadtest/2026-12-25-agents.md`.
 `AUDIT_FULL_VERIFY_SECONDS` (default 300) sets how often each API worker runs its forced full
 verify; the recorded run used 60 so it fires several times.
 

@@ -4,6 +4,11 @@
 the hash chain verifies (full rescan), ``seq`` runs 1..N without gaps, and the number of audit
 rows equals ``audited_requests`` from the locustfile (plus ``--baseline`` rows written before
 the test; seeding writes none). ``--url`` is the Postgres URL the API ran against.
+
+Request-driven rows include 202 dossier run requests and their 409/429 refusals: every API
+response below 500 is one row. The dossier worker also writes rows (actors ``agent:*`` and
+``system:*``: model and tool calls, run outcomes); they are not requests, so they are excluded
+from the match and reported separately as ``agent_rows``.
 """
 
 from __future__ import annotations
@@ -24,14 +29,17 @@ def check(url: str, requests_file: Path, baseline: int = 0) -> tuple[bool, str]:
         verified, bad = audit.verify(force=True)
         with pool.connection() as conn:
             row = conn.execute(
-                "SELECT count(*) AS n, min(seq) AS lo, max(seq) AS hi FROM audit_log"
+                "SELECT count(*) AS n, min(seq) AS lo, max(seq) AS hi,"
+                " count(*) FILTER (WHERE actor LIKE 'agent:%%' OR actor LIKE 'system:%%')"
+                " AS agent_rows FROM audit_log"
             ).fetchone()
         rows, lo, hi = row["n"], row["lo"], row["hi"]
+        agent_rows = row["agent_rows"]
         gap_free = rows == 0 or (lo == 1 and hi == rows)
-        counted = rows == expected
+        counted = rows - agent_rows == expected
         ok = verified and gap_free and counted
         msg = (f"audit check {'PASS' if ok else 'FAIL'}: verify={'ok' if verified else f'bad@{bad}'} "
-               f"rows={rows} seq={lo}..{hi} gap_free={gap_free} "
+               f"rows={rows} agent_rows={agent_rows} seq={lo}..{hi} gap_free={gap_free} "
                f"expected_audited_requests={expected} match={counted}")
         return ok, msg
     finally:

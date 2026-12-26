@@ -1,4 +1,5 @@
-"""Locust scenario for the case API: 300 users, 80% reads / 15% writes (see README).
+"""Locust scenario for the case API: 300 users, ~78% reads / 15% writes / 5% dossier runs
+(see README).
 
 Environment:
   LOADTEST_DEV_DIR       directory with tokens.json and users.json (python -m scripts.dev_tokens)
@@ -27,7 +28,8 @@ REQUESTS_FILE = Path(os.environ.get("LOADTEST_REQUESTS_FILE", "out/loadtest/requ
 
 _lock = threading.Lock()
 _counts = {"audited_requests": 0, "no_response": 0, "expected_409": 0, "stale_case_access": 0,
-           "reassignments": 0, "dispositions_ok": 0}
+           "reassignments": 0, "dispositions_ok": 0, "dossier_202": 0, "dossier_409": 0,
+           "dossier_429": 0, "referrals_ok": 0, "referral_409": 0}
 # Valid next dispositions by current case state (api.cases.DISPOSITION_TRANSITIONS).
 _NEXT_DISPOSITIONS = {
     "open": ["confirmed", "not_an_exception", "needs_follow_up"],
@@ -83,6 +85,7 @@ class CaseUser(HttpUser):
         self.role = roles[0]
         self.headers = {"Authorization": f"Bearer {token}"}
         self.case_ids: list[str] = []
+        self.referred: set[str] = set()  # cases a referral was tried on or completed
         self.terminal: set[str] = set()  # cases this user knows can take no more dispositions
         self.auditors: list[str] = []
         self._refresh_cases(name="/cases")
@@ -120,6 +123,13 @@ class CaseUser(HttpUser):
             if 200 <= code < 300:
                 if name.endswith("/assignment"):
                     _bump("reassignments")
+                elif name.endswith("/dossier/runs"):
+                    _bump("dossier_202")
+                r.success()
+            elif code in (409, 429) and name.endswith("/dossier/runs"):
+                # 409: a run is already active for the case; 429: the daily token cap is hit.
+                # Both are expected, audited outcomes of the endpoint.
+                _bump("dossier_409" if code == 409 else "dossier_429")
                 r.success()
             elif code == 409 and name.endswith("/disposition"):
                 _bump("expected_409")
@@ -134,32 +144,36 @@ class CaseUser(HttpUser):
     def _read_stats(self) -> None:
         self.client.get("/stats", headers=self.headers, name="/stats")
 
-    # -- reads (80) --------------------------------------------------------------------
-    @task(25)
+    # -- reads (78) --------------------------------------------------------------------
+    @task(24)
     def list_cases(self) -> None:
         self._refresh_cases()
 
-    @task(25)
+    @task(24)
     def read_case(self) -> None:
         self._case_request("GET", "", "/cases/{id}")
 
-    @task(15)
+    @task(14)
     def read_evidence(self) -> None:
         self._case_request("GET", "/evidence", "/cases/{id}/evidence")
 
-    @task(10)
+    @task(8)
     def stats(self) -> None:
         self._read_stats()
 
-    @task(5)
+    @task(4)
     def audit_changes(self) -> None:
         if self.role == "auditor":  # auditors may not read the audit log
             self._read_stats()
             return
         self.client.get("/audit?kind=changes", headers=self.headers, name="/audit?kind=changes")
 
+    @task(4)
+    def read_dossier(self) -> None:
+        self._case_request("GET", "/dossier", "/cases/{id}/dossier")
+
     # -- writes (15) -------------------------------------------------------------------
-    @task(8)
+    @task(7)
     def add_note(self) -> None:
         if self.role == "oversight":  # read-only role
             self._read_stats()
@@ -217,10 +231,55 @@ class CaseUser(HttpUser):
             else:
                 r.failure(f"/cases/{{id}}/disposition -> {code}")
 
-    @task(2)
+    @task(1)
     def reassign(self) -> None:
         if self.role != "supervisor" or not self.auditors:
             self._read_stats()
             return
         self._case_request("POST", "/assignment", "/cases/{id}/assignment",
                            json={"assignee": random.choice(self.auditors)})
+
+    @task(2)
+    def referral(self) -> None:
+        """Supervisor second approval on a confirmed case. 409 means the supervisor confirmed
+        it themselves (two-person rule) or another supervisor approved first: expected."""
+        if self.role != "supervisor":
+            self._read_stats()
+            return
+        candidates = [c for c in self.case_ids if c not in self.referred]
+        if not candidates:
+            self._read_stats()
+            return
+        case_id = random.choice(candidates)
+        with self.client.get(f"/cases/{case_id}", headers=self.headers, name="/cases/{id}",
+                             catch_response=True) as r:
+            if r.status_code != 200:
+                r.failure(f"/cases/{{id}} -> {r.status_code}")
+                return
+            state = r.json()["state"]
+            r.success()
+        if state == "referral_approved":
+            self.referred.add(case_id)
+            return
+        if state != "confirmed":
+            return
+        with self.client.post(f"/cases/{case_id}/referral", headers=self.headers,
+                              name="/cases/{id}/referral", catch_response=True) as r:
+            if r.status_code == 200:
+                _bump("referrals_ok")
+                self.referred.add(case_id)
+                r.success()
+            elif r.status_code == 409:
+                _bump("referral_409")
+                self.referred.add(case_id)  # own confirmation or already approved
+                r.success()
+            else:
+                r.failure(f"/cases/{{id}}/referral -> {r.status_code}")
+
+    # -- dossier runs (5) --------------------------------------------------------------
+    @task(5)
+    def request_dossier(self) -> None:
+        if self.role not in ("auditor", "supervisor"):
+            self._read_stats()
+            return
+        self._case_request("POST", "/dossier/runs", "/cases/{id}/dossier/runs")
