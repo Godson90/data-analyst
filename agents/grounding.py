@@ -1,0 +1,172 @@
+"""Deterministic grounding: a claim is shown as fact only if code verified its citations."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from typing import Any
+
+from agents.conclusion import CONCLUSION_NOTE, states_conclusion
+from agents.dossier import Citation, Claim, Section
+from api.audit import canonical_json
+from detection.language import AccusatoryLanguageError, assert_neutral
+
+WITHHELD = "This section was withheld because its draft did not meet the neutral-language rule."
+
+
+def _collapse(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+class SourceIndex:
+    def __init__(self) -> None:
+        self._items: dict[tuple[str, str, int | None], str] = {}
+
+    def add(self, source_type: str, source_id: str, page: int | None, text: str) -> None:
+        self._items[(source_type, source_id, page)] = text
+
+    def has(self, c: Citation) -> bool:
+        return (c.source_type, c.source_id, c.page) in self._items
+
+    def text(self, c: Citation) -> str | None:
+        return self._items.get((c.source_type, c.source_id, c.page))
+
+    def _add_record(self, rec: dict) -> None:
+        stype, sid = str(rec["source_type"]), str(rec["source_id"])
+        pages = rec.get("pages") if stype == "document" else None
+        if isinstance(pages, list):
+            for p in pages:
+                if isinstance(p, dict) and isinstance(p.get("page"), int):
+                    self.add(stype, sid, p["page"], str(p.get("text", "")))
+            rec = {k: v for k, v in rec.items() if k != "pages"}
+        self.add(stype, sid, None, canonical_json(rec).decode("utf-8"))
+
+    def _walk(self, node: Any) -> None:
+        if isinstance(node, dict):
+            if "source_type" in node and "source_id" in node:
+                self._add_record(node)
+            for v in node.values():
+                if v is not node:
+                    self._walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                self._walk(v)
+
+    @classmethod
+    def from_run(cls, pool, run_id) -> SourceIndex:
+        idx = cls()
+        with pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT response FROM agent_steps WHERE run_id = %s AND kind = 'tool'"
+                " AND outcome = '200' ORDER BY seq",
+                (run_id,),
+            ).fetchall()
+        for r in rows:
+            resp = r["response"]
+            if isinstance(resp, dict) and "error" in resp:
+                continue
+            idx._walk(resp)
+        return idx
+
+
+def _failure(c: Claim, sources: SourceIndex) -> str | None:
+    if not c.citations:
+        return "the claim has no citations"
+    for cit in c.citations:
+        if not sources.has(cit):
+            if cit.source_type == "document" and cit.page is not None:
+                return f"unknown source {cit.source_type} {cit.source_id} page {cit.page}"
+            return f"unknown source {cit.source_type} {cit.source_id}"
+        if cit.quote is not None:
+            if not _collapse(cit.quote):
+                return "empty quote"
+            if cit.source_type == "document" and cit.page is None:
+                return "a quote from a document needs a page"
+            if _collapse(cit.quote) not in _collapse(sources.text(cit) or ""):
+                return f"quote not found in {cit.source_type} {cit.source_id}"
+    return None
+
+
+def check_claims(claims: list[Claim], sources: SourceIndex) -> list[Claim]:
+    ids = [c.id for c in claims]
+    if len(set(ids)) != len(ids):
+        raise ValueError("claim ids must be unique within a dossier")
+    out = []
+    for c in claims:
+        reason = _failure(c, sources)
+        if reason is None:
+            out.append(c.model_copy(update={"checked": True, "status": "unsupported"}))
+        else:
+            out.append(
+                c.model_copy(
+                    update={
+                        "status": "unsupported",
+                        "checked": False,
+                        "critic_note": f"Not supported by the records: {reason}",
+                    }
+                )
+            )
+    return out
+
+
+def apply_verdicts(
+    claims: list[Claim], verdicts: dict[str, tuple[str, str | None]]
+) -> list[Claim]:
+    out = []
+    for c in claims:
+        v = verdicts.get(c.id)
+        if v is None:
+            out.append(c.model_copy(update={"status": "unsupported"}))
+            continue
+        status, note = v
+        if status == "supported" and not c.checked:
+            status, note = "unsupported", c.critic_note or note
+        out.append(c.model_copy(update={"status": status, "critic_note": note}))
+    return out
+
+
+def scrub_conclusions(claims: list[Claim]) -> list[Claim]:
+    """A disposition is the auditor's decision. A claim whose text states one is removed; a
+    critic note that states one is dropped (the claim's status is unchanged)."""
+    out = []
+    for c in claims:
+        if states_conclusion(c.text):
+            c = c.model_copy(update={"status": "removed", "critic_note": CONCLUSION_NOTE})
+        elif c.critic_note and states_conclusion(c.critic_note):
+            c = c.model_copy(update={"critic_note": None})
+        out.append(c)
+    return out
+
+
+def _violates(section: Section) -> bool:
+    try:
+        for c in section.claims:
+            assert_neutral(c.text)
+            if c.critic_note:
+                assert_neutral(c.critic_note)
+    except AccusatoryLanguageError:
+        return True
+    return False
+
+
+def guard_section(
+    section: Section, regenerate: Callable[[Section], Section]
+) -> tuple[Section, bool]:
+    """Neutral-language guard. Claims of a regenerated section are reset to unsupported and
+    unchecked: a caller wanting verified claims must re-run check_claims and the Critic."""
+    if not _violates(section):
+        return section, False
+    retry = regenerate(section)
+    if not _violates(retry):
+        reset = [
+            c.model_copy(
+                update={
+                    "checked": False,
+                    "status": "unsupported",
+                    "critic_note": "Reworded for neutral language; not re-verified",
+                }
+            )
+            for c in retry.claims
+        ]
+        return retry.model_copy(update={"claims": scrub_conclusions(reset)}), False
+    return Section(name=section.name, claims=[], placeholder=WITHHELD), True

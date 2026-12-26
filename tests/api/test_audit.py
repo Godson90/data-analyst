@@ -311,37 +311,6 @@ def test_cache_is_bounded_not_per_row(log):
     assert log.verify(expected_head=(99, "f" * 64)) == (False, 99)
 
 
-def test_periodic_full_verify_detects_old_row_edit(log, tamper):
-    import time
-
-    _seed(log, 3)
-    assert log.verify() == (True, None)
-    _tamper(tamper, 2)
-    log.append("a", "x", "t", {})
-    assert log.verify() == (True, None)
-    stop = log.start_periodic_verify(0.05)
-    try:
-        deadline = time.monotonic() + 3
-        while log.verify() != (False, 2) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert log.verify() == (False, 2)
-    finally:
-        stop()
-
-
-def test_periodic_verify_thread_stops_and_survives_errors(log):
-    import threading
-
-    def boom(*a, **k):
-        raise RuntimeError("db down")
-
-    log.verify = boom
-    stop = log.start_periodic_verify(0.01)
-    assert any(t.name == "audit-full-verify" for t in threading.enumerate())
-    stop()
-    assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
-
-
 def test_stale_good_forced_scan_cannot_erase_bad_result(log, tamper):
     _seed(log, 3)
     assert log.verify() == (True, None)
@@ -386,3 +355,33 @@ def test_audit_log_rejects_update_and_delete(log, clean_db):
     assert log.verify(force=True) == (True, None)
     log.append("a", "x", "t", {})  # appends are unaffected
     assert log.head()[0] == 3
+
+
+def _status_row(pool, *, ok=True, age_seconds=0, bad=None):
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM audit_verify_status")
+        conn.execute(
+            "INSERT INTO audit_verify_status (id, ok, first_bad_seq, rows_checked, head_seq,"
+            " checked_at) VALUES (1, %s, %s, 0, 0, now() - %s * interval '1 second')",
+            (ok, bad, age_seconds))
+
+
+def test_status_outside_dev_needs_a_fresh_ok_row(log, clean_db, monkeypatch):
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "60")
+    _seed(log, 2)
+    verified, reason = log.status()
+    assert verified is False and "no full verification" in reason
+    _status_row(clean_db, age_seconds=179)
+    assert log.status() == (True, None)
+    _status_row(clean_db, age_seconds=181)
+    verified, reason = log.status()
+    assert verified is False and "out of date" in reason
+    _status_row(clean_db, ok=False, bad=2)
+    assert log.status() == (False, "chain broken at seq 2")
+
+
+def test_status_in_dev_keeps_scanning_without_a_row(log, monkeypatch):
+    monkeypatch.setenv("APP_ENV", "dev")
+    _seed(log, 2)
+    assert log.status() == (True, None)

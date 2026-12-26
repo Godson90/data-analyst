@@ -179,8 +179,11 @@ class CaseStore:
         return store
 
     @staticmethod
-    def _load(conn, case_id: str | None = None, *, lock: bool = False) -> list[Case]:
-        """Load one case (or all) with assignees, history and notes in four queries."""
+    def _load(conn, case_id: str | None = None, *, lock: bool = False,
+              children: bool = True) -> list[Case]:
+        """Load one case (or all) with assignees, history and notes in four queries.
+
+        ``children=False`` skips history and notes (two queries), leaving them empty."""
         where, params = ("WHERE case_id = %s", (case_id,)) if case_id is not None else ("", ())
         suffix = " FOR UPDATE" if lock else ""
         rows = conn.execute(
@@ -197,15 +200,17 @@ class CaseStore:
         ):
             assignees.setdefault(r["case_id"], []).append(r["user_id"])
         history: dict[str, list[dict]] = {}
-        for r in conn.execute(
-            f"SELECT case_id, entry FROM case_history {scope} ORDER BY id", params
-        ):
-            history.setdefault(r["case_id"], []).append(r["entry"])
         notes: dict[str, list[dict]] = {}
-        for r in conn.execute(
-            f"SELECT case_id, author, created_at, text FROM case_notes {scope} ORDER BY id", params
-        ):
-            notes.setdefault(r["case_id"], []).append(_note_json(r))
+        if children:
+            for r in conn.execute(
+                f"SELECT case_id, entry FROM case_history {scope} ORDER BY id", params
+            ):
+                history.setdefault(r["case_id"], []).append(r["entry"])
+            for r in conn.execute(
+                f"SELECT case_id, author, created_at, text FROM case_notes {scope} ORDER BY id",
+                params,
+            ):
+                notes.setdefault(r["case_id"], []).append(_note_json(r))
         return [
             _case_from_rows(
                 r, assignees.get(r["case_id"], ()), history.get(r["case_id"], ()),
@@ -220,8 +225,10 @@ class CaseStore:
         return found[0] if found else None
 
     def list(self) -> list[Case]:
+        """All cases without history or notes (their lists are empty): the list and stats
+        endpoints use neither, and loading them grows with every note written."""
         with self._pool.connection() as conn:
-            return self._load(conn)
+            return self._load(conn, children=False)
 
     def _mutate(
         self, case_id: str, audit: AuditHook | None, validate, apply,

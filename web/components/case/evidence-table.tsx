@@ -82,7 +82,7 @@ export function EvidenceTable({ evidence }: { evidence: Evidence }) {
             </thead>
             <tbody>
               {evidence.payments.map((p) => (
-                <tr key={p.payment_id} className="border-b last:border-0">
+                <tr key={p.payment_id} id={`payment-${p.payment_id}`} className="border-b last:border-0 target:bg-muted data-[cited=true]:bg-muted">
                   {COLUMNS.map((col) => {
                     const hit = matching.has(col.field);
                     return (

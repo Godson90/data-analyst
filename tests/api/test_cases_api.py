@@ -1,3 +1,4 @@
+import contextlib
 import json
 import threading
 from collections import Counter
@@ -738,3 +739,86 @@ def test_create_app_runs_periodic_verify_and_closes_pool(store, audit, verifier,
         assert len(running()) == before + 1
     assert len(running()) == before
     assert Pool.closed == 1
+
+
+def test_create_app_starts_no_scan_by_default(store, audit, verifier, monkeypatch):
+    import threading
+
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    monkeypatch.delenv("AUDIT_FULL_VERIFY_SECONDS", raising=False)
+
+    def running():
+        return [t for t in threading.enumerate() if t.name == "audit-full-verify"]
+
+    class Pool:
+        closed = 0
+
+        def close(self):
+            Pool.closed += 1
+
+    before = len(running())
+    with TestClient(create_app(store, audit, verifier, pool=Pool())):
+        assert len(running()) == before
+    assert Pool.closed == 1
+
+
+def test_dev_app_loads_documents_when_present(dev_env, clean_db, monkeypatch):
+    from scripts.synth import generate
+    from scripts.synth_docs import generate_documents
+
+    docs_dir = Path("custom_docs")
+    generate_documents(generate(7), seed=7, out_dir=docs_dir)
+    monkeypatch.setenv("DEV_DOCS_DIR", str(docs_dir))
+    dev_app()
+    with clean_db.connection() as conn:
+        n = conn.execute("SELECT count(*) AS n FROM documents").fetchone()["n"]
+        pages = conn.execute("SELECT count(*) AS n FROM document_pages").fetchone()["n"]
+    assert n > 0 and pages >= n
+
+
+def test_dev_app_without_documents_continues(dev_env, clean_db, monkeypatch, caplog):
+    monkeypatch.delenv("DEV_DOCS_DIR", raising=False)
+    with caplog.at_level("INFO"):
+        dev_app()
+    assert "no invoice documents loaded" in caplog.text
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM documents").fetchone()["n"] == 0
+
+
+def test_list_and_stats_ignore_notes_and_history(client, store, case_ids, auth, monkeypatch):
+    """store.list() skips case_notes and case_history; /cases and /stats bodies are unchanged
+    by notes and history, and the detail view still returns them."""
+    sup = auth("supervisor-1", "supervisor")
+    before = (client.get("/cases", headers=sup).json(), client.get("/stats", headers=sup).json())
+    cid = case_ids["a1"]
+    note = client.post(f"/cases/{cid}/notes", json={"text": "hello"}, headers=auth("auditor-1", "auditor"))
+    assert note.status_code == 200
+    store.reassign(cid, "auditor-1", "supervisor-1")  # writes a history entry; assignees unchanged
+    assert store.get(cid).history and store.get(cid).notes
+    assert client.get("/cases", headers=sup).json() == before[0]
+    assert client.get("/stats", headers=sup).json() == before[1]
+    detail = client.get(f"/cases/{cid}", headers=sup).json()
+    assert detail["notes"] and detail["history"]
+
+    seen: list[str] = []
+    real = store._pool.connection
+
+    class _Spy:
+        def __init__(self, conn):
+            self._c = conn
+
+        def execute(self, query, *a, **k):
+            seen.append(str(query))
+            return self._c.execute(query, *a, **k)
+
+        def __getattr__(self, name):
+            return getattr(self._c, name)
+
+    @contextlib.contextmanager
+    def spied():
+        with real() as conn:
+            yield _Spy(conn)
+
+    monkeypatch.setattr(store._pool, "connection", spied, raising=False)
+    store.list()
+    assert seen and not any("case_notes" in q or "case_history" in q for q in seen)

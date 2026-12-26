@@ -103,7 +103,7 @@ export type AuditRecord = {
   hash: string;
 };
 
-export type AuditPage = { records: AuditRecord[]; verified: boolean };
+export type AuditPage = { records: AuditRecord[]; verified: boolean; reason?: string | null };
 
 const CASE_ID_RE = /^[0-9a-f]{64}$/;
 
@@ -164,3 +164,48 @@ export const postNote = async (id: string, text: string) =>
   request<CaseDetail>(casePath(id, "/notes"), { method: "POST", body: { text } });
 export const postAssignment = async (id: string, assignee: string) =>
   request<CaseDetail>(casePath(id, "/assignment"), { method: "POST", body: { assignee } });
+
+export type Citation = {
+  source_type: "payment" | "vendor" | "employee_match" | "exclusion" | "document";
+  source_id: string;
+  page?: number | null;
+  quote?: string | null;
+};
+export type Claim = {
+  id: string;
+  text: string;
+  citations: Citation[];
+  status: "supported" | "unsupported" | "removed";
+  checked: boolean;
+  critic_note?: string | null;
+};
+export type DossierSection = { name: string; claims: Claim[]; placeholder?: string | null };
+export type Dossier = { run_id: string; created_at: string; sections: DossierSection[]; workpaper_md: string };
+export type DossierRun = {
+  run_id: string;
+  status: "queued" | "running" | "succeeded" | "failed";
+  current_step: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+};
+export type DossierState = { run: DossierRun | null; dossier: Dossier | null };
+
+export const getDossier = async (id: string) => request<DossierState>(casePath(id, "/dossier"));
+export const postDossierRun = async (id: string) =>
+  request<{ run_id: string }>(casePath(id, "/dossier/runs"), { method: "POST" });
+
+const DOC_ID_RE = /^D\d{5}$/;
+
+/** The raw PDF response (the caller streams it on); throws ApiError for any non-2xx answer. */
+export async function fetchDocument(id: string, docId: string): Promise<Response> {
+  if (!DOC_ID_RE.test(docId)) throw new ApiError(404);
+  const session = await getSession();
+  if (!session) throw new ApiError(401);
+  const res = await fetch(`${session.apiBase.replace(/\/+$/, "")}${casePath(id, `/documents/${docId}`)}`, {
+    headers: { Authorization: `Bearer ${session.token}`, Accept: "application/pdf" },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  return res;
+}

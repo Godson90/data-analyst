@@ -26,13 +26,15 @@ Dev only. Each step runs from the repo root, in order:
 docker compose up -d db
 export DATABASE_URL=postgresql://audit:audit@127.0.0.1:5433/audit
 # 1. synthetic data
-.venv/bin/python -m scripts.synth --out out/synth
+.venv/bin/python -m scripts.synth --out out/synth --docs-out out/docs   # --docs-out also writes invoice PDFs
 # 2. detection run
 .venv/bin/python -m detection.run --input out/synth --out out/runs
 # 3. dev public key, user tokens and user list (the signing key is never written to disk)
 .venv/bin/python -m scripts.dev_tokens --out out/dev
 # 4. the API: migrates, loads DEV_INPUT_DIR into Postgres on first start (refuses if it is not
-#    the data the run used), seeds cases; any number of workers may start together
+#    the data the run used), loads the invoice PDFs from DEV_DOCS_DIR (default out/docs, if it
+#    has an index.csv) when the documents table is empty, seeds cases; any number of workers
+#    may start together. To load documents by hand: python -m db.load_documents --url "$DATABASE_URL" --dir out/docs
 APP_ENV=dev DEV_INPUT_DIR=out/synth DEV_JWT_PUBLIC_KEY="$(cat out/dev/dev_public.txt)" \
   DEV_USERS="$(cat out/dev/users.json)" .venv/bin/uvicorn api.main:dev_app --factory --port 8000 --workers 2
 # 5. the web app
@@ -42,6 +44,22 @@ APP_ENV=dev API_BASE_URL=http://127.0.0.1:8000 DEV_TOKENS="$(cat out/dev/tokens.
 Tokens last 8 hours; rerun step 3 and restart both servers to refresh them. To start over with empty data:
 `APP_ENV=dev .venv/bin/python -m db.reset --url "$DATABASE_URL"`. Cases are
 assigned round-robin to the auditors in `DEV_USERS`.
+
+The API workers do not scan the whole audit chain. One process does, and records the result in
+`audit_verify_status`, which every API worker reads: run `python -m agents.worker --url "$DATABASE_URL"`
+(scans every `AUDIT_FULL_VERIFY_SECONDS`, default 300, `0` turns it off) or
+`python -m db.verify_audit --url "$DATABASE_URL" [--every SECONDS]` (once, or in a loop). A bad result
+is sticky. Setting `AUDIT_FULL_VERIFY_SECONDS` > 0 on the API also starts the scan in each API worker, which
+you should not do in production.
+
+### Model provider (Foundry)
+
+Copy `.env.example` to `.env` and fill in your own values locally (never commit `.env`). `MODEL_PROVIDER` is
+`foundry`, `replay`, `scripted` or `bedrock` (a Phase 3+ stub); tests and CI use `scripted` or `replay`
+and need no secret. For `foundry` the Anthropic SDK's `AnthropicFoundry` client reads
+`ANTHROPIC_FOUNDRY_API_KEY` plus `ANTHROPIC_FOUNDRY_RESOURCE` (or `ANTHROPIC_FOUNDRY_BASE_URL`).
+Per-role deployments come from `FOUNDRY_DEPLOYMENT_<ROLE>`; spend limits from `AGENT_RUN_TOKEN_BUDGET`
+(default 150000) and `AGENT_DAILY_TOKEN_CAP` (default 3000000 a day, UTC).
 
 End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It needs `DATABASE_URL` (the server; it uses and resets the `audit_e2e` database there), builds its own
 data in a temp dir and starts the API (8765) and web app (3765) itself, so stop other copies on those ports first.

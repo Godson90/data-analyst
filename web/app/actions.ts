@@ -5,6 +5,7 @@ import { revalidatePath } from "next/cache";
 import {
   ApiError,
   postAssignment,
+  postDossierRun,
   postDisposition,
   postNote,
   postReferral,
@@ -63,4 +64,18 @@ export async function addNote(id: string, text: string): Promise<ActionResult> {
 
 export async function reassignCase(id: string, assignee: string): Promise<ActionResult> {
   return mutate(id, () => postAssignment(id, assignee));
+}
+
+export type DossierRequestResult = { ok: boolean; status: number; message: string };
+
+/** Ask for a dossier run. The API enforces access, the in-progress guard and the daily cap. */
+export async function requestDossier(id: string): Promise<DossierRequestResult> {
+  try {
+    await postDossierRun(id);
+    return { ok: true, status: 202, message: "Dossier requested." };
+  } catch (e) {
+    return e instanceof ApiError
+      ? { ok: false, status: e.status, message: e.detail ?? "The dossier could not be requested." }
+      : { ok: false, status: 0, message: "The dossier could not be requested." };
+  }
 }

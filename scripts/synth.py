@@ -199,11 +199,19 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--out", default="data/synth")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--payments", type=int, default=5000, help="background payment rows")
+    ap.add_argument("--docs-out", default=None,
+                    help="also write invoice PDFs here (and truth_documents.csv under --out)")
     args = ap.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    for name, df in generate(args.seed, args.payments).items():
+    data = generate(args.seed, args.payments)
+    for name, df in data.items():
         df.to_csv(out / f"{name}.csv", index=False)
+    if args.docs_out:
+        from scripts.synth_docs import generate_documents
+
+        truth_docs = generate_documents(data, seed=args.seed, out_dir=Path(args.docs_out))
+        truth_docs.to_csv(out / "truth_documents.csv", index=False)
 
 
 if __name__ == "__main__":

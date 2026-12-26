@@ -227,7 +227,8 @@ def test_me_audit_target_is_me(client_ev, auth, audit):
     assert audit.read(limit=1)[0]["target"] == "me"
 
 
-def test_audit_read_supervisor_only(client_ev, auth):
+def test_audit_read_supervisor_only(client_ev, auth, monkeypatch):
+    monkeypatch.setenv("APP_ENV", "dev")
     assert client_ev.get("/audit", headers=auth("auditor-1", "auditor")).status_code == 403
     r = client_ev.get("/audit", headers=auth("ov-1", "oversight"))
     assert r.status_code == 200

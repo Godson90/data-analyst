@@ -149,3 +149,22 @@ test("audit log defaults to Changes and All reveals reads", async ({ page }) => 
   await page.waitForURL(/kind=all/);
   await expect(tableRows(page).filter({ hasText: "Read case" }).first()).toBeVisible();
 });
+
+test("dossier generates with the scripted provider and shows the banner", async ({ page }) => {
+  await openFirstOpenCase(page);
+  await page.getByRole("button", { name: "Generate dossier" }).click();
+  await expect(page.getByText("AI-drafted from the records below. Verify before relying on it.")).toBeVisible({
+    timeout: 45_000,
+  });
+  await expect(page.getByRole("button", { name: "Re-run" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy workpaper" })).toBeVisible();
+  // A payment citation chip scrolls to its evidence row and marks it.
+  const chip = page.getByRole("button", { name: /^payment payment:/ }).first();
+  await expect(chip).toBeVisible();
+  const sourceId = (await chip.textContent())!.replace(/^payment /, "").trim();
+  const row = page.locator(`[id="payment-${sourceId.replace(/^payment:/, "")}"]`);
+  await expect(row).toHaveCount(1);
+  await chip.click();
+  await expect(row).toHaveAttribute("data-cited", "true");
+  await expect(row).toBeInViewport();
+});
