@@ -8,8 +8,6 @@ import os
 import threading
 from collections.abc import Callable
 
-import psycopg
-from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from agents.queue import Job, claim, complete, fail, heartbeat
@@ -35,16 +33,16 @@ def _on_expired(row: dict) -> None:
 
 
 def configure_dossier(pool: ConnectionPool, url: str) -> Callable[[], None]:
-    """Register the ``dossier`` job: checkpointer on a dedicated connection (``setup()`` runs
+    """Register the ``dossier`` job: checkpointer on its own connection pool (``setup()`` runs
     here), gateway from env, tool client per ``AGENT_TOOLS``. Returns a close function."""
     from agents.dossier_job import record_expired, run_dossier
     from agents.gateway import Gateway
-    from agents.pipeline import PipelineDeps, make_checkpointer
+    from agents.pipeline import PipelineDeps, checkpoint_pool, make_checkpointer
     from agents.providers import provider_from_env
     from agents.tools import tool_client_from_env
     from api.audit import AuditLog
 
-    conn = psycopg.connect(url, autocommit=True, prepare_threshold=0, row_factory=dict_row)
+    conn = checkpoint_pool(url, max_size=int(os.environ.get("AGENT_WORKERS", "4")) + 1)
     try:
         saver = make_checkpointer(conn)
         audit = AuditLog(pool)
