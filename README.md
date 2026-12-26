@@ -54,7 +54,7 @@ you should not do in production.
 
 ### Model provider (Foundry)
 
-Copy the example env file to your own local env file and fill in values yourself. `MODEL_PROVIDER` is
+Set the variables below in your own local environment (there is deliberately no example env file). `MODEL_PROVIDER` is
 `foundry`, `replay`, `scripted` or `bedrock` (a Phase 3+ stub); tests and CI use `scripted` or `replay`
 and need no secret. For `foundry` the Anthropic SDK's `AnthropicFoundry` client reads
 `ANTHROPIC_FOUNDRY_API_KEY` plus `ANTHROPIC_FOUNDRY_RESOURCE` (or `ANTHROPIC_FOUNDRY_BASE_URL`).

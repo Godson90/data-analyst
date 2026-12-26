@@ -116,7 +116,7 @@ class FoundryProvider:
     """Anthropic on Azure AI Foundry via ``anthropic.AnthropicFoundry``.
 
     The SDK itself reads the Foundry credential and resource variables listed in
-    ``.env.example``; missing settings fail with the SDK's own error.
+    the README (Model provider section); missing settings fail with the SDK's own error.
     """
 
     def __init__(self, client: Any | None = None):
