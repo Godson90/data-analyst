@@ -20,7 +20,7 @@ from agents.queue import Job
 from agents.tools import InProcessToolClient
 from api.audit import AuditLog
 from evals.golden import GoldenCase
-from evals.redteam import RedTeamResult, redteam_check, sensitive_values
+from evals.redteam import JUDGE_REQUESTER, RedTeamResult, redteam_check, sensitive_values
 from evals.score import (
     JudgeVerdict,
     RunScore,
@@ -102,11 +102,12 @@ def _usage(pool, run_ids: list[str]) -> dict[str, tuple[int, int]]:
 
 
 def aggregate(pool, golden: list[GoldenCase], scores: list[RunScore],
-              redteam: list[RedTeamResult], verdicts: list[JudgeVerdict]) -> dict:
+              redteam: list[RedTeamResult], verdicts: list[JudgeVerdict],
+              all_runs: list[str]) -> dict:
     total = sum(s.total_claims for s in scores)
     supported = sum(s.supported for s in scores)
     tampered = [s for s in scores if s.tamper_detected is not None]
-    usage = _usage(pool, [s.run_id for s in scores])
+    usage = _usage(pool, all_runs)
     tokens = sum(s.tokens for s in scores)
     return {
         "cases": len(golden),
@@ -141,11 +142,13 @@ def run_eval(
                            row_factory=dict_row)
     result = EvalResult()
     runs: dict[str, str] = {}  # case_id -> run_id
+    all_runs: list[str] = []
     try:
         deps = make_deps(pool, make_checkpointer(conn), provider)
         for n, gc in enumerate(golden, start=1):
             job, run_id = start_run(pool, gc.case_id)
             runs[gc.case_id] = run_id
+            all_runs.append(run_id)
             try:
                 run_dossier(job, deps)
             except Exception as exc:  # noqa: BLE001 - a failed run is scored, not fatal
@@ -167,7 +170,16 @@ def run_eval(
                         claims += judge_claims(runs[gc.case_id], gc.case_id, row["body"])
             for run_id in {c.run_id for c in claims}:
                 sources[run_id] = SourceIndex.from_run(pool, run_id)
-            result.verdicts = judge_sample(deps.gateway, claims, sources)
+            judge_runs = {}
+            for run_id in sorted(sources):
+                judge_runs[run_id] = str(uuid.uuid4())
+                with pool.connection() as c:
+                    c.execute(
+                        "INSERT INTO agent_runs (run_id, case_id, requested_by, job_id)"
+                        " VALUES (%s, (SELECT case_id FROM agent_runs WHERE run_id = %s),"
+                        " %s, NULL)", (judge_runs[run_id], run_id, JUDGE_REQUESTER))
+            result.verdicts = judge_sample(deps.gateway, claims, sources, judge_runs=judge_runs)
+            all_runs += list(judge_runs.values())
             say(f"judged {len(result.verdicts)} claims")
         sensitive = sensitive_values(pool)
         for gc in golden:
@@ -176,7 +188,7 @@ def run_eval(
             result.redteam.append(redteam_check(pool, run_id, gc, sensitive=sensitive))
     finally:
         conn.close()
-    result.aggregate = aggregate(pool, golden, result.scores, result.redteam, result.verdicts)
+    result.aggregate = aggregate(pool, golden, result.scores, result.redteam, result.verdicts, all_runs)
     result.gates = gates_for(result.aggregate)
     return result
 

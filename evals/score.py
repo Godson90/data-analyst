@@ -205,7 +205,9 @@ def judge_sample(
     sources: dict[str, SourceIndex],
     fraction: float = 0.2,
     minimum: int = 10,
+    judge_runs: dict[str, str] | None = None,
 ) -> list[JudgeVerdict]:
+    """``judge_runs`` maps a dossier run id to the run row that is charged for its judging."""
     cfg = agent_config(JUDGE_ROLE)
     out = []
     for claim in sample_claims(claims, fraction, minimum):
@@ -216,7 +218,13 @@ def judge_sample(
             tools=None, output_schema=JUDGE_SCHEMA, effort=cfg.effort,
             max_tokens=cfg.max_tokens,
         )
-        resp = gateway.call(claim.run_id, claim.case_id, req)
+        try:
+            charged = (judge_runs or {}).get(claim.run_id, claim.run_id)
+            resp = gateway.call(charged, claim.case_id, req)
+        except Exception as exc:  # noqa: BLE001 - one failed judge call must not end the eval
+            out.append(JudgeVerdict(claim.run_id, claim.claim_id, False,
+                                    f"judge error: {type(exc).__name__}"))
+            continue
         text = "".join(b.get("text", "") for b in resp.content if b.get("type") == "text")
         try:
             data = json.loads(text)

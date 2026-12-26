@@ -143,6 +143,12 @@ def main(argv: list[str] | None = None) -> int:
     from db.pool import make_pool
     from db.reset import reset
 
+    try:  # build the provider first: missing credentials must not wipe the database
+        provider = _provider(mode, getattr(args, "record", False))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Refusing to run: the {mode} provider could not be built "
+              f"({type(exc).__name__}).", file=sys.stderr)
+        return 2
     reset(args.db)
     pool = make_pool(args.db)
     try:
@@ -152,8 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             if mode == "live":
                 print(f"{len(golden)} cases; token ceiling {len(golden) * run_budget()}.")
             start = time.monotonic()
-            result = run_eval(pool, args.db, _provider(mode, getattr(args, "record", False)),
-                              golden, progress=print)
+            result = run_eval(pool, args.db, provider, golden, progress=print)
             runtime = time.monotonic() - start
     finally:
         pool.close()

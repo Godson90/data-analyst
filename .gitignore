@@ -13,3 +13,5 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.py-E
+evals/recordings/*
+!evals/recordings/.gitkeep

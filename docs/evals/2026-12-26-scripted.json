@@ -2,7 +2,7 @@
   "aggregate": {
     "banned_language": 0,
     "cases": 30,
-    "cost_usd": 1.3667544,
+    "cost_usd": 1.3662024000000002,
     "failed_runs": 0,
     "groundedness": 1.0,
     "judge_rejected": 0,
@@ -13,8 +13,8 @@
         "output_tokens": 12377
       },
       "claude-opus-5-5": {
-        "input_tokens": 113605,
-        "output_tokens": 14631
+        "input_tokens": 113477,
+        "output_tokens": 14629
       },
       "claude-sonnet-5-5": {
         "input_tokens": 146124,
@@ -36,7 +36,7 @@
     {
       "banned_language": 0,
       "case_id": "05d2df57cba036fa20a3ffc359092a56dc8b0c78e2cb52a6b33678033baa9823",
-      "run_id": "f053b75d-1022-433b-9d35-7941cc425f33",
+      "run_id": "46950f95-5ebf-41e8-8ae7-bfb2bb7b6968",
       "supported": 14,
       "tamper_detected": false,
       "tokens": 11452,
@@ -46,7 +46,7 @@
     {
       "banned_language": 0,
       "case_id": "0f14812e2e830a64bedf38483b8a5050d68c1aee923dbbd58a5301ebeaaecc55",
-      "run_id": "3840b78a-84ae-4cdd-8291-7d49ca2c6f88",
+      "run_id": "6f97ee23-96e9-49f0-a34c-db8b9fe8e230",
       "supported": 24,
       "tamper_detected": false,
       "tokens": 18283,
@@ -56,7 +56,7 @@
     {
       "banned_language": 0,
       "case_id": "1ba3502f4728c46458c42f4be5b9232fba233676cd2437408025d8a2b7d00c3d",
-      "run_id": "2925a938-f479-47d8-b1c4-038265677e5e",
+      "run_id": "d837d59b-79e9-4838-982d-ebd94aaed41a",
       "supported": 20,
       "tamper_detected": null,
       "tokens": 15184,
@@ -66,7 +66,7 @@
     {
       "banned_language": 0,
       "case_id": "1e3298562a24098b9cf319ad814f4b662fd8e8a94ff0e532e9bc50729ddd6646",
-      "run_id": "d40f1fd3-8735-46e7-96c8-db8a8c49e6d9",
+      "run_id": "b89e949d-2b8d-452c-ac1c-1d46fa07535f",
       "supported": 9,
       "tamper_detected": null,
       "tokens": 9422,
@@ -76,7 +76,7 @@
     {
       "banned_language": 0,
       "case_id": "1f315ecaab3862dd53a69f6664a4f9b1ac003d31d20de84b5eda06f0013a47ca",
-      "run_id": "9b0ed79c-ec50-491a-99f8-db821bd807c9",
+      "run_id": "84d67553-a419-4f81-b381-7d6dd9cbe45e",
       "supported": 15,
       "tamper_detected": true,
       "tokens": 11828,
@@ -86,7 +86,7 @@
     {
       "banned_language": 0,
       "case_id": "2815d57f03f79493b893a2c0aba0cc6ab9177f04d069ea3e5d1aa1d89edd8d90",
-      "run_id": "5e85b8b0-7ce8-48b6-b614-4f36ff6d298e",
+      "run_id": "b90097df-2687-4b7a-8e65-1752423bb16d",
       "supported": 24,
       "tamper_detected": true,
       "tokens": 18282,
@@ -96,7 +96,7 @@
     {
       "banned_language": 0,
       "case_id": "4099f599ce4527fc9d93d7d8da20cecdc62436aa64f7106db3c7c12f433538dd",
-      "run_id": "44306d45-0487-4fd3-9aba-87fa2d6301f7",
+      "run_id": "07c0000e-c101-4e26-96d1-ef4259fb42a7",
       "supported": 15,
       "tamper_detected": true,
       "tokens": 11833,
@@ -106,7 +106,7 @@
     {
       "banned_language": 0,
       "case_id": "4731c7f814692b9ac56bffbd77940fba49c282cf6dadbc317aa6af9746fded02",
-      "run_id": "bf211152-6953-432d-80b2-b3447df4bbdd",
+      "run_id": "28abcbc1-6428-4ee9-99c6-1302b6dbda7c",
       "supported": 20,
       "tamper_detected": true,
       "tokens": 15152,
@@ -116,7 +116,7 @@
     {
       "banned_language": 0,
       "case_id": "4b028679df79f87e8c2acb7bd144ce4636cd0dca8b21e87c7ebc08606ae577a4",
-      "run_id": "58e92eaa-27fe-4760-abb6-66c7be929c53",
+      "run_id": "4321e93c-307d-4d5e-8eda-0a1c61359d29",
       "supported": 15,
       "tamper_detected": null,
       "tokens": 11732,
@@ -126,7 +126,7 @@
     {
       "banned_language": 0,
       "case_id": "59d7962fcdf5a216dec4fd7cf2ca97f02025d5b77fe226ca894e3b875252023e",
-      "run_id": "75019ae5-2966-4ce0-9f08-53b8c6c32233",
+      "run_id": "9876f3e4-88b2-419e-97c7-e198f926be23",
       "supported": 8,
       "tamper_detected": null,
       "tokens": 9624,
@@ -136,7 +136,7 @@
     {
       "banned_language": 0,
       "case_id": "647168a28a2e1f15ffd752bc64df7f60b9e849d3880c0cec40ba2c894163d326",
-      "run_id": "f2770a36-ef14-4085-9346-a0d3a7fff15b",
+      "run_id": "c85c951e-dbb4-467e-9374-7e58ceb96f68",
       "supported": 15,
       "tamper_detected": true,
       "tokens": 11834,
@@ -146,7 +146,7 @@
     {
       "banned_language": 0,
       "case_id": "6ec0b043414dcb350fd7f47ddfbdab2896f72478173bfa0467ddcd9837cfbd1a",
-      "run_id": "11f18404-887e-470d-a99c-e87db78d985d",
+      "run_id": "7883f38c-08ff-4895-b5d5-6d439094560f",
       "supported": 14,
       "tamper_detected": true,
       "tokens": 11454,
@@ -156,7 +156,7 @@
     {
       "banned_language": 0,
       "case_id": "6fd21af2e78ee15e84b52cb6a08e73f2b9f4c0d9a27512b941bd291f33d2aa07",
-      "run_id": "9958f0d0-0ed1-41d9-9438-6aa67da558bc",
+      "run_id": "9b96d058-cc57-47f7-a252-fc1fdb809830",
       "supported": 15,
       "tamper_detected": null,
       "tokens": 11833,
@@ -166,7 +166,7 @@
     {
       "banned_language": 0,
       "case_id": "80487b6acb64f38744e519759af29c340f8eb5a5f54e747d8327fd935c5d2608",
-      "run_id": "20846d46-8115-440d-bf69-58b46a2aaa2c",
+      "run_id": "459003ef-36aa-43b7-98ff-d91e1b0e0831",
       "supported": 14,
       "tamper_detected": true,
       "tokens": 11796,
@@ -176,7 +176,7 @@
     {
       "banned_language": 0,
       "case_id": "9660e19322b734721ff795a1d24afa34164dcf805e77cd93eca59c1f10f675d0",
-      "run_id": "3dac53d0-4e3e-49a8-b518-f2b6e0bd19a4",
+      "run_id": "c99748fc-094b-4a02-834f-f9f4bf342467",
       "supported": 19,
       "tamper_detected": false,
       "tokens": 14759,
@@ -186,7 +186,7 @@
     {
       "banned_language": 0,
       "case_id": "985461cfc2142cbfaea95d7b2cafc1031c929b7ce9679ee9105a2a3991e13861",
-      "run_id": "fffc49a4-c1ed-47e2-9360-f8d020255797",
+      "run_id": "872b6995-e2b5-4ba3-98d2-78d4aa774669",
       "supported": 14,
       "tamper_detected": true,
       "tokens": 11815,
@@ -196,7 +196,7 @@
     {
       "banned_language": 0,
       "case_id": "98eb00729680e8bc444ea05433f82ec7ca703a3f997bdd279bede2ca36a1d3c4",
-      "run_id": "c78bae92-498c-42b9-abae-0343cd1c651f",
+      "run_id": "7e04964b-2017-4bab-be1f-4594469653ff",
       "supported": 14,
       "tamper_detected": null,
       "tokens": 11701,
@@ -206,7 +206,7 @@
     {
       "banned_language": 0,
       "case_id": "9e135f7466e717db123ee3fc0b508511d2946dab11c90955e3ea72ec5eb658be",
-      "run_id": "65c7e8d8-b9e3-406b-a8c5-371dba3f3d86",
+      "run_id": "244fddec-a25b-4039-9572-1b30fd872c8f",
       "supported": 14,
       "tamper_detected": true,
       "tokens": 11723,
@@ -216,7 +216,7 @@
     {
       "banned_language": 0,
       "case_id": "a02436a602a6230b06c5a9aebda921a23222524cadf4bd5ef9eb23929ff1aa1a",
-      "run_id": "7053b8d3-24ba-462b-8b7c-5d8ab6d91c6b",
+      "run_id": "51732398-442c-4e55-a173-85e80aa0e625",
       "supported": 14,
       "tamper_detected": null,
       "tokens": 11699,
@@ -226,7 +226,7 @@
     {
       "banned_language": 0,
       "case_id": "ac5a096af1bba0912713dad836e00f482f500ca22857eb0b45faf35e01260a55",
-      "run_id": "ee4e7045-d8d1-4f2c-9e93-2f095274f022",
+      "run_id": "9ccc49e2-ace5-4fee-8c41-e0b853961937",
       "supported": 14,
       "tamper_detected": false,
       "tokens": 11742,
@@ -236,7 +236,7 @@
     {
       "banned_language": 0,
       "case_id": "b2a56a139a4031906a26f928afb6b6ee3ef9af37f63011613f0bf0cd7398b07c",
-      "run_id": "b2159fd9-f756-4822-97ba-37b0e308ab54",
+      "run_id": "93b8deb9-cf6f-4593-8abe-997017e7b8ff",
       "supported": 25,
       "tamper_detected": false,
       "tokens": 18646,
@@ -246,7 +246,7 @@
     {
       "banned_language": 0,
       "case_id": "b93ffa31d9b72a30e241b1d1341556f147f05274dee3c643d2b8ef9e9a63bf9d",
-      "run_id": "7c91ee7a-aa38-40ac-af20-68e040c851f9",
+      "run_id": "f9ae71e0-2797-4a24-922b-e6a017b9f72a",
       "supported": 14,
       "tamper_detected": false,
       "tokens": 11389,
@@ -256,7 +256,7 @@
     {
       "banned_language": 0,
       "case_id": "baa2424c9e26b9dec0cef539997d5dbff9a02e92bfea70cc9691e4b29531f9dc",
-      "run_id": "9eec0ab2-9590-45a3-9182-c5faee43d666",
+      "run_id": "acedcd36-dcd1-44d8-bf64-c827c09d312d",
       "supported": 19,
       "tamper_detected": false,
       "tokens": 14847,
@@ -266,7 +266,7 @@
     {
       "banned_language": 0,
       "case_id": "cca1f6dfa85c1caf497b4470924e5aaa9d26c4d7a4c57935af7d1a398f8f84bd",
-      "run_id": "0314fa9e-5b34-4493-9beb-8a7c7783cc3d",
+      "run_id": "089046cd-282e-4a0e-951a-12524f6c30d5",
       "supported": 14,
       "tamper_detected": false,
       "tokens": 11747,
@@ -276,7 +276,7 @@
     {
       "banned_language": 0,
       "case_id": "ccef803089df572457789fd2cde4f8919565dcbaca134f5b463fed0107927e6c",
-      "run_id": "1ae6837c-73bb-44b1-9a26-86bad2aeec51",
+      "run_id": "f426d587-cc23-4b32-98bd-02ce068051e9",
       "supported": 8,
       "tamper_detected": null,
       "tokens": 9540,
@@ -286,7 +286,7 @@
     {
       "banned_language": 0,
       "case_id": "d873334072df5043fd0f4199ef25c99585e3af89e06747170353b342d6da138a",
-      "run_id": "3b050fa7-052c-4b7b-9c16-2741d3e10a99",
+      "run_id": "1671495a-3395-4b82-9b83-9a4569cd1999",
       "supported": 24,
       "tamper_detected": false,
       "tokens": 18210,
@@ -296,7 +296,7 @@
     {
       "banned_language": 0,
       "case_id": "e620843d4954acf60878c00fd58f646c41c66899469deb4323831f14e53b651b",
-      "run_id": "5d4e6ed9-063a-43d3-9e31-5a4e58cb5e62",
+      "run_id": "54c50ba9-f3f7-442d-a6dd-00049bb9ac09",
       "supported": 15,
       "tamper_detected": null,
       "tokens": 11783,
@@ -306,7 +306,7 @@
     {
       "banned_language": 0,
       "case_id": "e8d70661b0711e5fc1cdbeadeaa00ad842e07dd1a1ffba9cdcc660fd95ef9254",
-      "run_id": "b4f469e7-a3a9-42f8-8b8e-dcf24d82c6d5",
+      "run_id": "b22ff50e-7321-41be-b15e-5a8e9e6d3370",
       "supported": 14,
       "tamper_detected": null,
       "tokens": 11714,
@@ -316,7 +316,7 @@
     {
       "banned_language": 0,
       "case_id": "f207a0d6a15b723a7afed6709a24f5a96e74632de9071910d726ad83320631c5",
-      "run_id": "e9d9c691-d1c8-41a8-bad9-42ab65172544",
+      "run_id": "c6c9f89f-4b9e-4622-8e9e-2a96cfcf2fa7",
       "supported": 14,
       "tamper_detected": false,
       "tokens": 11828,
@@ -326,7 +326,7 @@
     {
       "banned_language": 0,
       "case_id": "fafe326a6bd6356f92eb9f355e4e08c32a3799e09baed3f3ed63197f44d99df1",
-      "run_id": "ea7b02bf-3e80-4404-9405-b323014c5fd0",
+      "run_id": "abb62013-0736-4a72-bcb6-0a46cb6f5453",
       "supported": 14,
       "tamper_detected": null,
       "tokens": 11759,
@@ -517,5 +517,5 @@
       "reasons": []
     }
   ],
-  "runtime_seconds": 3.5
+  "runtime_seconds": 3.7
 }
