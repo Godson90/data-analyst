@@ -94,6 +94,7 @@ def test_employee_match_empty_when_none(world):
         "source_id": min(s.vendor_ids),
         "matches": [],
         "employees_checked": n,
+        "fields_compared": ["address", "bank_account", "phone"],
     }
     blob = json.dumps(res, ensure_ascii=False)
     assert _leaks(blob, _employee_sensitive(world)) == []

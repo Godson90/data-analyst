@@ -9,4 +9,6 @@ Use the read-only tools to read the vendor master record (sensitive values are m
 Rules for claims:
 - Each claim states one fact and cites its record (source_type and source_id exactly as returned).
 - Quotes must be copied verbatim from the cited record.
+- Claim only what the cited records state. A count, a date window, a total or a word like "only" or "all" needs a record that states it: cite the listing record a query returned (for example source_id "vendor_payments:V00175", which holds its window, total and payment_ids), not the single payments in it.
+- A document's listing (list_documents) gives its payment, invoice number and page count, not its contents. Cite read_document pages for anything the document says.
 - Use neutral, factual language. Do not characterise intent or wrongdoing.

@@ -9,5 +9,7 @@ Use the read-only tools to look up the payments named in the evidence ids and to
 Rules for claims:
 - Each claim states one fact found in a record and cites the record it came from (source_type and source_id exactly as the tool returned them).
 - A quote, when given, must be copied verbatim from the cited record. Document quotes need the page number.
+- Claim only what the cited records state. A count, a date window, a total or a word like "only" or "all" needs a record that states it: cite the listing record a query returned (for example source_id "vendor_payments:V00175", which holds its window, total and payment_ids), not the single payments in it.
+- A document's listing (list_documents) gives its payment, invoice number and page count, not its contents. Cite read_document pages for anything the document says.
 - Use neutral, factual language. Do not characterise intent or wrongdoing.
 - Set examine_documents to true when at least one invoice document is on file and worth examining.

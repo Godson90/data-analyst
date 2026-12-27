@@ -91,3 +91,20 @@ def test_results_capped_at_50(world):
     by_inv = ledger.payments_by_invoice(world.pool, s, invoice_no="INV-X")
     assert len(by_inv["records"]) == 50 and by_inv["total"] == 60 and by_inv["truncated"]
     assert all(r["source_type"] == "payment" and r["source_id"] for r in res["records"])
+
+
+def test_payment_listings_are_citable_records_with_window_and_total(world):
+    # Live eval 2026-12-27: claims about a query's window or count cited single payment records,
+    # which hold neither; the listing itself must be a record the claim can cite.
+    f = world.dup_case()
+    s = world.scope(f)
+    v = min(s.vendor_ids)
+    res = ledger.vendor_payments(world.pool, s, vendor_id=v)
+    assert res["source_type"] == "payment" and res["source_id"] == f"vendor_payments:{v}"
+    assert res["total"] == len(res["records"]) and res["window"]["start"]
+    assert res["payment_ids"] == [r["payment_id"] for r in res["records"]]
+    inv = ledger.get_payment(world.pool, s, payment_id=min(s.payment_ids))["invoice_no"]
+    byinv = ledger.payments_by_invoice(world.pool, s, invoice_no=inv)
+    assert byinv["source_type"] == "payment"
+    assert byinv["source_id"] == f"payments_by_invoice:{inv}"
+    assert byinv["payment_ids"] == [r["payment_id"] for r in byinv["records"]]

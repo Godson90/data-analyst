@@ -228,3 +228,29 @@ def test_only_the_citations_own_type_prefix_is_ignored():
     other_prefix = Citation(source_type="payment", source_id="vendor:P1")
     out = check_claims([claim("a", [ok]), claim("b", [wrong_type]), claim("c", [other_prefix])], s)
     assert [c.checked for c in out] == [True, False, False]
+
+
+def test_later_record_for_same_source_adds_to_earlier_one():
+    # list_documents gives a document's metadata; read_document later returns the same source
+    # with only pages. The page-less entry must keep the metadata, not be overwritten by a stub.
+    s = SourceIndex()
+    s._walk({"records": [{"source_type": "document", "source_id": "D1", "payment_id": "P9",
+                          "invoice_no": "INV-1", "page_count": 2}]})
+    s._walk({"source_type": "document", "source_id": "D1", "truncated": False,
+             "pages": [{"page": 1, "text": "Total due 10.00"}]})
+    meta = Citation(source_type="document", source_id="D1", quote='"page_count":2')
+    page = Citation(source_type="document", source_id="D1", page=1, quote="Total due 10.00")
+    out = check_claims([claim("a", [meta]), claim("b", [page])], s)
+    assert out[1].checked
+    assert "a quote from a document needs a page" in out[0].critic_note  # rule unchanged
+    assert '"invoice_no":"INV-1"' in s.text(Citation(source_type="document", source_id="D1"))
+
+
+def test_listing_record_is_citable_for_its_total():
+    s = SourceIndex()
+    s._walk({"source_type": "payment", "source_id": "vendor_payments:V1", "total": 2,
+             "window": {"start": "2025-01-01", "end": "2025-12-31"},
+             "records": [{"source_type": "payment", "source_id": "payment:P1"}]})
+    c = Citation(source_type="payment", source_id="vendor_payments:V1", quote='"total":2')
+    assert check_claims([claim(cites=[c])], s)[0].checked
+    assert s.has(Citation(source_type="payment", source_id="P1"))

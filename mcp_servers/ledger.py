@@ -55,9 +55,15 @@ def payment_record(r: dict) -> dict:
     }
 
 
-def _listing(rows: list[dict], **extra) -> dict:
+def _listing(rows: list[dict], source_id: str, **extra) -> dict:
+    """A query result that is itself a citable record: claims about how many payments a query
+    returned, or over which window, cite it (the single payment records hold neither)."""
+    records = [payment_record(r) for r in rows[:MAX_RECORDS]]
     return {
-        "records": [payment_record(r) for r in rows[:MAX_RECORDS]],
+        "source_type": "payment",
+        "source_id": source_id,
+        "payment_ids": [r["payment_id"] for r in records],
+        "records": records,
         "total": len(rows),
         "truncated": len(rows) > MAX_RECORDS,
         **extra,
@@ -121,7 +127,8 @@ def vendor_payments(
             " AND pay_date >= %s AND pay_date <= %s ORDER BY pay_date, payment_id",
             (vendor_id, s.isoformat(), e.isoformat()),
         ).fetchall()
-    return _listing(rows, window={"start": s.isoformat(), "end": e.isoformat()})
+    return _listing(rows, f"vendor_payments:{vendor_id}",
+                    window={"start": s.isoformat(), "end": e.isoformat()})
 
 
 def payments_by_invoice(pool, scope: Scope, *, invoice_no: str) -> dict:
@@ -131,7 +138,7 @@ def payments_by_invoice(pool, scope: Scope, *, invoice_no: str) -> dict:
             " ORDER BY pay_date, payment_id",
             (invoice_no, sorted(scope.vendor_ids)),
         ).fetchall()
-    return _listing(rows)
+    return _listing(rows, f"payments_by_invoice:{invoice_no}")
 
 
 TOOLS = {

@@ -34,7 +34,11 @@ class SourceIndex:
         return (source_type, canonical_source_id(source_type, source_id), page)
 
     def add(self, source_type: str, source_id: str, page: int | None, text: str) -> None:
-        self._items[self._key(source_type, source_id, page)] = text
+        """A later record for the same source adds to the earlier text instead of replacing it
+        (list_documents' metadata must survive read_document's page-less entry)."""
+        key = self._key(source_type, source_id, page)
+        old = self._items.get(key)
+        self._items[key] = text if old is None or text in old else f"{old}\n{text}"
 
     def has(self, c: Citation) -> bool:
         return self._key(c.source_type, c.source_id, c.page) in self._items

@@ -95,6 +95,7 @@ def employee_match(pool, scope: Scope, *, vendor_id: str) -> dict:
         "source_id": vendor_id,
         "matches": matches,
         "employees_checked": len(emps),
+        "fields_compared": [f for f, _ in VEND_EMP_FIELDS],
     }
 
 
