@@ -29,12 +29,12 @@ from agents.grounding import (
     SourceIndex,
     apply_verdicts,
     check_claims,
+    finding_record,
     guard_section,
     scrub_conclusions,
 )
 from agents.tools import ToolClient, untrusted
 from api.audit import AuditLog, canonical_json
-from detection.models import Finding
 from mcp_servers.scope import load_scope
 
 BANNER = "AI-drafted from the records below. Verify before relying on it."
@@ -110,14 +110,7 @@ def make_checkpointer(conn) -> PostgresSaver:
     return saver
 
 
-def run_input(f: Finding) -> dict:
-    """The only case data sent to a model: the finding. Never notes."""
-    return {
-        "rule_id": f.rule_id,
-        "reason": f.reason,
-        "evidence_ids": list(f.evidence_ids),
-        "amount_at_risk": str(f.amount_at_risk),
-    }
+run_input = finding_record  # the only case data sent to a model: the finding, never notes
 
 
 def _json(obj: Any) -> str:
@@ -250,7 +243,6 @@ def build_graph(deps: PipelineDeps, checkpointer):
                   *state.get("vendor_claims", [])]
         section = {d["id"]: d["section"] for d in drafts}
         sources = SourceIndex.from_run(pool, run_id)
-        sources.add_finding(state["finding"])
         checked = check_claims([_claim(d) for d in drafts], sources)
         review = [c for c in checked if c.checked]
         verdicts: dict[str, tuple[str, str | None]] = {}

@@ -9,7 +9,9 @@ from typing import Any
 from agents.conclusion import CONCLUSION_NOTE, states_conclusion
 from agents.dossier import Citation, Claim, Section
 from api.audit import canonical_json
+from api.cases import finding_from_json
 from detection.language import AccusatoryLanguageError, assert_neutral
+from detection.models import Finding
 
 WITHHELD = "This section was withheld because its draft did not meet the neutral-language rule."
 
@@ -28,6 +30,16 @@ def canonical_source_id(source_type: str, source_id: str) -> str:
 FINDING_SOURCE = ("finding", "case")
 """The case's own finding (rule id, reason, evidence ids, amount at risk), as agents cite it.
 It is the deterministic rule's output, so a claim about what the rule flagged can rest on it."""
+
+
+def finding_record(f: Finding) -> dict:
+    """The only case data sent to a model, and the text of the finding source: never notes."""
+    return {
+        "rule_id": f.rule_id,
+        "reason": f.reason,
+        "evidence_ids": list(f.evidence_ids),
+        "amount_at_risk": str(f.amount_at_risk),
+    }
 
 
 class SourceIndex:
@@ -77,8 +89,14 @@ class SourceIndex:
 
     @classmethod
     def from_run(cls, pool, run_id) -> SourceIndex:
+        """The run's successful tool results plus its case's finding (the Critic and the eval
+        judge both read sources from here)."""
         idx = cls()
         with pool.connection() as conn:
+            case = conn.execute(
+                "SELECT c.finding FROM agent_runs r JOIN cases c USING (case_id)"
+                " WHERE r.run_id = %s", (run_id,),
+            ).fetchone()
             rows = conn.execute(
                 "SELECT response FROM agent_steps WHERE run_id = %s AND kind = 'tool'"
                 " AND outcome = '200' ORDER BY seq",
@@ -89,6 +107,8 @@ class SourceIndex:
             if isinstance(resp, dict) and "error" in resp:
                 continue
             idx._walk(resp)
+        if case is not None:
+            idx.add_finding(finding_record(finding_from_json(case["finding"])))
         return idx
 
 

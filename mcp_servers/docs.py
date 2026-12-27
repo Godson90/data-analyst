@@ -44,9 +44,14 @@ def read_document(pool, scope: Scope, *, doc_id: str) -> dict:
     if doc_id not in scope.doc_ids:
         return not_found()
     with pool.connection() as conn:
+        meta = conn.execute(
+            "SELECT payment_id, vendor_id, page_count FROM documents WHERE doc_id = %s", (doc_id,)
+        ).fetchone()
         rows = conn.execute(
             "SELECT page, text FROM document_pages WHERE doc_id = %s ORDER BY page", (doc_id,)
         ).fetchall()
+    if meta is None:
+        return not_found()
     pages, used, truncated = [], 0, False
     for r in rows:
         room = MAX_CHARS - used
@@ -58,7 +63,15 @@ def read_document(pool, scope: Scope, *, doc_id: str) -> dict:
             text, truncated = text[:room], True
         pages.append({"page": r["page"], "text": text})
         used += len(text)
-    return {"source_type": "document", "source_id": doc_id, "pages": pages, "truncated": truncated}
+    return {
+        "source_type": "document",
+        "source_id": doc_id,
+        "payment_id": meta["payment_id"],  # which payment and vendor the document belongs to
+        "vendor_id": meta["vendor_id"],
+        "page_count": meta["page_count"],
+        "pages": pages,
+        "truncated": truncated,
+    }
 
 
 TOOLS = {"list_documents": list_documents, "read_document": read_document}
