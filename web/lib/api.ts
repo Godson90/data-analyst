@@ -166,7 +166,7 @@ export const postAssignment = async (id: string, assignee: string) =>
   request<CaseDetail>(casePath(id, "/assignment"), { method: "POST", body: { assignee } });
 
 export type Citation = {
-  source_type: "payment" | "vendor" | "employee_match" | "exclusion" | "document";
+  source_type: "payment" | "vendor" | "employee_match" | "exclusion" | "document" | "finding";
   source_id: string;
   page?: number | null;
   quote?: string | null;

@@ -412,8 +412,8 @@ def test_tool_definitions_are_strict_and_tokenless():
     expected = {
         "triage": {"get_payment", "vendor_payments", "payments_by_invoice", "list_documents"},
         "invoice_document": {"list_documents", "read_document", "get_payment"},
-        "vendor": {"vendor_record", "exclusion_check", "employee_match", "compare_remit_to",
-                   "vendor_payments"},
+        "vendor": {"vendor_record", "exclusion_check", "employee_match", "list_documents",
+                   "compare_remit_to", "vendor_payments"},
         "critic": set(),
         "workpaper": set(),
     }
@@ -696,3 +696,23 @@ def test_checkpoint_pool_replaces_a_killed_connection(database_url):
             assert c.info.backend_pid != pid
     finally:
         pool.close()
+
+
+def test_case_finding_is_a_citable_source(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=True)
+
+    def cite_finding(data):
+        data["claims"].append({
+            "id": "x", "section": "Summary", "text": f"Rule {f.rule_id} flagged this case.",
+            "citations": [{"source_type": "finding", "source_id": "case", "page": None,
+                           "quote": f.rule_id}],
+        })
+
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, _rewrite("triage", cite_finding)))
+    run_id = job.payload["run_id"]
+    claim = next(c for c in _claims(_dossiers(world.pool, run_id)[0]["body"])
+                 if c["text"] == f"Rule {f.rule_id} flagged this case.")
+    assert claim["checked"] is True
+    sent = "\n".join(_requests(world.pool, run_id))
+    assert r'<case_finding source_type=\"finding\" source_id=\"case\">' in sent

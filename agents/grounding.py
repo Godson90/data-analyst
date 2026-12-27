@@ -18,18 +18,41 @@ def _collapse(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def canonical_source_id(source_type: str, source_id: str) -> str:
+    """``source_id`` without a leading ``<source_type>:`` (the ledger returns "payment:P1",
+    while findings and tool arguments say "P1"; both name the same record). Only the
+    citation's own type is dropped, so "remit:D1" (type vendor) is kept as it is."""
+    return source_id.removeprefix(f"{source_type}:")
+
+
+FINDING_SOURCE = ("finding", "case")
+"""The case's own finding (rule id, reason, evidence ids, amount at risk), as agents cite it.
+It is the deterministic rule's output, so a claim about what the rule flagged can rest on it."""
+
+
 class SourceIndex:
     def __init__(self) -> None:
         self._items: dict[tuple[str, str, int | None], str] = {}
 
+    @staticmethod
+    def _key(source_type: str, source_id: str, page: int | None) -> tuple[str, str, int | None]:
+        return (source_type, canonical_source_id(source_type, source_id), page)
+
     def add(self, source_type: str, source_id: str, page: int | None, text: str) -> None:
-        self._items[(source_type, source_id, page)] = text
+        """A later record for the same source adds to the earlier text instead of replacing it
+        (list_documents' metadata must survive read_document's page-less entry)."""
+        key = self._key(source_type, source_id, page)
+        old = self._items.get(key)
+        self._items[key] = text if old is None or text in old else f"{old}\n{text}"
+
+    def add_finding(self, finding: dict) -> None:
+        self.add(*FINDING_SOURCE, None, canonical_json(finding).decode("utf-8"))
 
     def has(self, c: Citation) -> bool:
-        return (c.source_type, c.source_id, c.page) in self._items
+        return self._key(c.source_type, c.source_id, c.page) in self._items
 
     def text(self, c: Citation) -> str | None:
-        return self._items.get((c.source_type, c.source_id, c.page))
+        return self._items.get(self._key(c.source_type, c.source_id, c.page))
 
     def _add_record(self, rec: dict) -> None:
         stype, sid = str(rec["source_type"]), str(rec["source_id"])

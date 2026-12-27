@@ -59,7 +59,9 @@ Copy `.env.example` to `.env` and fill in your own values locally (never commit 
 and need no secret. For `foundry` the Anthropic SDK's `AnthropicFoundry` client reads
 `ANTHROPIC_FOUNDRY_API_KEY` plus `ANTHROPIC_FOUNDRY_RESOURCE` (or `ANTHROPIC_FOUNDRY_BASE_URL`).
 Per-role deployments come from `FOUNDRY_DEPLOYMENT_<ROLE>`; spend limits from `AGENT_RUN_TOKEN_BUDGET`
-(default 150000) and `AGENT_DAILY_TOKEN_CAP` (default 3000000 a day, UTC).
+(default 150000) and `AGENT_DAILY_TOKEN_CAP` (default 3000000 a day, UTC). Rate-limited (429) calls are
+retried with backoff `FOUNDRY_MAX_RETRIES` times (default 8), so a low tokens-per-minute deployment
+slows a run instead of failing it.
 
 End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It needs `DATABASE_URL` (the server; it uses and resets the `audit_e2e` database there), builds its own
 data in a temp dir and starts the API (8765) and web app (3765) itself, so stop other copies on those ports first.

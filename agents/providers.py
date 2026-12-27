@@ -112,18 +112,33 @@ class RecordingProvider:
         return resp
 
 
+DEFAULT_FOUNDRY_MAX_RETRIES = 8
+
+
+def foundry_max_retries() -> int:
+    """SDK retry count for Foundry calls (``FOUNDRY_MAX_RETRIES``, default 8, never negative)."""
+    raw = os.environ.get("FOUNDRY_MAX_RETRIES", "").strip()
+    try:
+        return max(0, int(raw)) if raw else DEFAULT_FOUNDRY_MAX_RETRIES
+    except ValueError:
+        return DEFAULT_FOUNDRY_MAX_RETRIES
+
+
 class FoundryProvider:
     """Anthropic on Azure AI Foundry via ``anthropic.AnthropicFoundry``.
 
     The SDK itself reads the Foundry credential and resource variables listed in
     the README (Model provider section); missing settings fail with the SDK's own error.
+    Rate-limited (429) and overloaded responses are retried by the SDK with backoff that
+    honours ``retry-after``; ``FOUNDRY_MAX_RETRIES`` (default 8) sets how many times, so a
+    low tokens-per-minute deployment slows a run down instead of failing it.
     """
 
     def __init__(self, client: Any | None = None):
         if client is None:
             from anthropic import AnthropicFoundry
 
-            client = AnthropicFoundry()
+            client = AnthropicFoundry(max_retries=foundry_max_retries())
         self._client = client
 
     @staticmethod

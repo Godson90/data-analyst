@@ -34,7 +34,7 @@ _CLAIM_ID = re.compile(r'<claim id="([^"]+)">')
 
 
 def _block(text: str, tag: str):
-    m = re.search(rf"<{tag}>\n(.*?)\n</{tag}>", text, re.DOTALL)
+    m = re.search(rf"<{tag}(?: [^>]*)?>\n(.*?)\n</{tag}>", text, re.DOTALL)
     return json.loads(m.group(1)) if m else None
 
 
@@ -129,7 +129,7 @@ def _triage(v: _View) -> ModelResponse | dict:
             if e.startswith("vendor:"):
                 calls.append(("vendor_payments", {"vendor_id": e[7:], "start": None, "end": None}))
         return calls  # type: ignore[return-value]
-    pays = v.json_records("payment")
+    pays = [p for p in v.json_records("payment") if "payment_id" in p]  # not query listings
     docs = v.json_records("document")
     claims = []
     if pays:

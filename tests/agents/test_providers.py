@@ -167,3 +167,31 @@ def test_provider_from_env(monkeypatch, tmp_path):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(Exception, match="credentials"):
         provider_from_env()
+
+
+def test_foundry_max_retries_defaults_and_overrides(monkeypatch):
+    from agents.providers import DEFAULT_FOUNDRY_MAX_RETRIES, foundry_max_retries
+
+    monkeypatch.delenv("FOUNDRY_MAX_RETRIES", raising=False)
+    assert foundry_max_retries() == DEFAULT_FOUNDRY_MAX_RETRIES == 8
+    monkeypatch.setenv("FOUNDRY_MAX_RETRIES", "3")
+    assert foundry_max_retries() == 3
+    monkeypatch.setenv("FOUNDRY_MAX_RETRIES", "-1")
+    assert foundry_max_retries() == 0
+    monkeypatch.setenv("FOUNDRY_MAX_RETRIES", "lots")
+    assert foundry_max_retries() == 8
+
+
+def test_foundry_client_gets_retry_count(monkeypatch):
+    import anthropic
+
+    seen = {}
+
+    class FakeFoundry:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr(anthropic, "AnthropicFoundry", FakeFoundry)
+    monkeypatch.setenv("FOUNDRY_MAX_RETRIES", "5")
+    FoundryProvider()
+    assert seen == {"max_retries": 5}

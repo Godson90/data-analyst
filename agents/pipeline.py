@@ -25,6 +25,7 @@ from agents.conclusion import CONCLUSION_NOTE, states_conclusion  # noqa: F401  
 from agents.dossier import SECTION_NAMES, Citation, Claim, Dossier, Section, claims_schema
 from agents.gateway import Gateway
 from agents.grounding import (
+    FINDING_SOURCE,
     SourceIndex,
     apply_verdicts,
     check_claims,
@@ -124,7 +125,9 @@ def _json(obj: Any) -> str:
 
 
 def _finding_block(finding: dict) -> str:
-    return f"<case_finding>\n{_json(finding)}\n</case_finding>"
+    stype, sid = FINDING_SOURCE
+    return (f'<case_finding source_type="{stype}" source_id="{sid}">\n'
+            f"{_json(finding)}\n</case_finding>")
 
 
 def _drafts(role: str, data: dict, *, prefix: str = "", section: str | None = None) -> list[dict]:
@@ -247,6 +250,7 @@ def build_graph(deps: PipelineDeps, checkpointer):
                   *state.get("vendor_claims", [])]
         section = {d["id"]: d["section"] for d in drafts}
         sources = SourceIndex.from_run(pool, run_id)
+        sources.add_finding(state["finding"])
         checked = check_claims([_claim(d) for d in drafts], sources)
         review = [c for c in checked if c.checked]
         verdicts: dict[str, tuple[str, str | None]] = {}
