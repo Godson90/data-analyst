@@ -34,7 +34,7 @@ _CLAIM_ID = re.compile(r'<claim id="([^"]+)">')
 
 
 def _block(text: str, tag: str):
-    m = re.search(rf"<{tag}>\n(.*?)\n</{tag}>", text, re.DOTALL)
+    m = re.search(rf"<{tag}(?: [^>]*)?>\n(.*?)\n</{tag}>", text, re.DOTALL)
     return json.loads(m.group(1)) if m else None
 
 

@@ -254,3 +254,16 @@ def test_listing_record_is_citable_for_its_total():
     c = Citation(source_type="payment", source_id="vendor_payments:V1", quote='"total":2')
     assert check_claims([claim(cites=[c])], s)[0].checked
     assert s.has(Citation(source_type="payment", source_id="P1"))
+
+
+def test_case_finding_is_citable_for_what_the_rule_states():
+    s = SourceIndex()
+    s.add_finding({"rule_id": "EXCL_MATCH", "reason": "TIN match", "evidence_ids":
+                   ["exclusion:SAM:31"], "amount_at_risk": "2321.44"})
+    good = Claim(id="a", text="EXCL_MATCH flagged entry SAM:31.", citations=[
+        Citation(source_type="finding", source_id="case", quote="exclusion:SAM:31")])
+    prefixed = Claim(id="b", text="Amount at risk 2321.44.", citations=[
+        Citation(source_type="finding", source_id="finding:case", quote="2321.44")])
+    assert [c.checked for c in check_claims([good, prefixed], s)] == [True, True]
+    assert "finding" in claims_schema()["properties"]["claims"]["items"]["properties"][
+        "citations"]["items"]["properties"]["source_type"]["enum"]

@@ -25,6 +25,11 @@ def canonical_source_id(source_type: str, source_id: str) -> str:
     return source_id.removeprefix(f"{source_type}:")
 
 
+FINDING_SOURCE = ("finding", "case")
+"""The case's own finding (rule id, reason, evidence ids, amount at risk), as agents cite it.
+It is the deterministic rule's output, so a claim about what the rule flagged can rest on it."""
+
+
 class SourceIndex:
     def __init__(self) -> None:
         self._items: dict[tuple[str, str, int | None], str] = {}
@@ -39,6 +44,9 @@ class SourceIndex:
         key = self._key(source_type, source_id, page)
         old = self._items.get(key)
         self._items[key] = text if old is None or text in old else f"{old}\n{text}"
+
+    def add_finding(self, finding: dict) -> None:
+        self.add(*FINDING_SOURCE, None, canonical_json(finding).decode("utf-8"))
 
     def has(self, c: Citation) -> bool:
         return self._key(c.source_type, c.source_id, c.page) in self._items

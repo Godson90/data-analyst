@@ -16,7 +16,7 @@ SECTION_NAMES = (
 
 
 class Citation(BaseModel):
-    source_type: Literal["payment", "vendor", "employee_match", "exclusion", "document"]
+    source_type: Literal["payment", "vendor", "employee_match", "exclusion", "document", "finding"]
     source_id: str
     page: int | None = None
     quote: str | None = None
@@ -57,7 +57,7 @@ def claims_schema() -> dict:
         "properties": {
             "source_type": {
                 "type": "string",
-                "enum": ["payment", "vendor", "employee_match", "exclusion", "document"],
+                "enum": ["payment", "vendor", "employee_match", "exclusion", "document", "finding"],
             },
             "source_id": {"type": "string"},
             "page": {"type": ["integer", "null"]},
