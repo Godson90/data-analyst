@@ -20,6 +20,10 @@ from mcp_servers.scope import load_scope
 
 _STR = {"type": "string"}
 _OPT_DATE = {"type": ["string", "null"], "description": "ISO date YYYY-MM-DD, or null"}
+_DOC_ID = {
+    "type": "string",
+    "description": "Document id such as D00254, as returned by list_documents. Not a payment id.",
+}
 
 # tool -> (server, description, properties)
 _SPECS: dict[str, tuple[str, str, dict[str, dict]]] = {
@@ -34,7 +38,7 @@ _SPECS: dict[str, tuple[str, str, dict[str, dict]]] = {
     ),
     "list_documents": ("docs", "Invoice documents on file for a payment.", {"payment_id": _STR}),
     "read_document": (
-        "docs", "Extracted text of an invoice document, page by page.", {"doc_id": _STR}
+        "docs", "Extracted text of an invoice document, page by page.", {"doc_id": _DOC_ID}
     ),
     "vendor_record": (
         "vendor", "Vendor master record; sensitive values are masked.", {"vendor_id": _STR}
@@ -50,7 +54,7 @@ _SPECS: dict[str, tuple[str, str, dict[str, dict]]] = {
     "compare_remit_to": (
         "vendor",
         "Invoice remit-to details compared with the vendor master (match flags only).",
-        {"doc_id": _STR},
+        {"doc_id": _DOC_ID},
     ),
 }
 
@@ -58,8 +62,8 @@ ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     "triage": ("get_payment", "vendor_payments", "payments_by_invoice", "list_documents"),
     "invoice_document": ("list_documents", "read_document", "get_payment"),
     "vendor": (
-        "vendor_record", "exclusion_check", "employee_match", "compare_remit_to",
-        "vendor_payments",
+        "vendor_record", "exclusion_check", "employee_match", "list_documents",
+        "compare_remit_to", "vendor_payments",
     ),
     "critic": (),
     "workpaper": (),

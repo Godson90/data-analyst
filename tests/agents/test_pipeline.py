@@ -412,8 +412,8 @@ def test_tool_definitions_are_strict_and_tokenless():
     expected = {
         "triage": {"get_payment", "vendor_payments", "payments_by_invoice", "list_documents"},
         "invoice_document": {"list_documents", "read_document", "get_payment"},
-        "vendor": {"vendor_record", "exclusion_check", "employee_match", "compare_remit_to",
-                   "vendor_payments"},
+        "vendor": {"vendor_record", "exclusion_check", "employee_match", "list_documents",
+                   "compare_remit_to", "vendor_payments"},
         "critic": set(),
         "workpaper": set(),
     }

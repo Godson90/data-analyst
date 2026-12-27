@@ -201,3 +201,30 @@ def test_scrub_conclusions_drops_a_critic_note_stating_a_disposition():
     a, b = scrub_conclusions([noted, kept])
     assert a.critic_note is None and a.status == "unsupported"
     assert b.critic_note == "Quote not found."
+
+
+def test_payment_id_matches_with_or_without_type_prefix():
+    # Live eval 2026-12-27: the ledger returns source_id "payment:P…" while the case finding and
+    # tool arguments use bare "P…"; models cite both forms. They name the same record.
+    s = SourceIndex()
+    s._walk({"source_type": "payment", "source_id": "payment:P005054", "amount": "4163.82"})
+    bare = Citation(source_type="payment", source_id="P005054", quote="4163.82")
+    prefixed = Citation(source_type="payment", source_id="payment:P005054", quote="4163.82")
+    out = check_claims([claim("a", [bare]), claim("b", [prefixed])], s)
+    assert [c.checked for c in out] == [True, True]
+
+    s2 = SourceIndex()
+    s2.add("payment", "P7", None, '{"amount":"1.00"}')
+    assert check_claims([claim(cites=[Citation(source_type="payment",
+                                               source_id="payment:P7")])], s2)[0].checked
+
+
+def test_only_the_citations_own_type_prefix_is_ignored():
+    s = SourceIndex()
+    s._walk({"source_type": "vendor", "source_id": "remit:D00254", "fields": []})
+    s._walk({"source_type": "payment", "source_id": "payment:P1"})
+    ok = Citation(source_type="vendor", source_id="remit:D00254")
+    wrong_type = Citation(source_type="vendor", source_id="P1")
+    other_prefix = Citation(source_type="payment", source_id="vendor:P1")
+    out = check_claims([claim("a", [ok]), claim("b", [wrong_type]), claim("c", [other_prefix])], s)
+    assert [c.checked for c in out] == [True, False, False]
