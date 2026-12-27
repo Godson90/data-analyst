@@ -114,7 +114,7 @@ class SourceIndex:
 
 
 _ID = re.compile(
-    r"(?<![\w-])(?:P\d{6}|V\d{5}|D\d{5}|E\d{5}|PO\d{6}|INV-\d{5}"
+    r"(?<![\w-])(?:P\d{6}|V\d{5}|D\d{5}|E\d{5}|PO\d{6}|INV-\d{5,}"
     r"|(?:SAM|OIG-LEIE|STATE-DEBAR):\d+)(?!\w)"
 )
 """Record ids a claim can name: payments, vendors, documents, employees, purchase orders,
@@ -159,8 +159,15 @@ def _cited_text(c: Claim, sources: SourceIndex) -> str:
     return "\n".join(f"{x.source_id}\n{sources.text(x) or ''}" for x in c.citations)
 
 
+_INVOICE_NO = re.compile(
+    r"\binvoice(?:\s+(?:number|no\.?|#))?\s+(\d{4,})(?![\w.,]\d|\w)", re.IGNORECASE
+)
+"""A bare invoice number (some invoices are numbered "112726", not "INV-00112726"), which
+only its wording ("invoice 112726", "invoice number 112726") marks as an id."""
+
+
 def _unnamed_ids(c: Claim, cited: str) -> list[str]:
-    named = dict.fromkeys(_ID.findall(c.text))
+    named = dict.fromkeys([*_ID.findall(c.text), *_INVOICE_NO.findall(c.text)])
     return [i for i in named if not re.search(rf"(?<![\w-]){re.escape(i)}(?!\w)", cited)]
 
 
