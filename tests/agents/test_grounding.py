@@ -274,3 +274,107 @@ def test_case_finding_is_citable_for_what_the_rule_states():
     assert [c.checked for c in check_claims([good, prefixed], s)] == [True, True]
     assert "finding" in claims_schema()["properties"]["claims"]["items"]["properties"][
         "citations"]["items"]["properties"]["source_type"]["enum"]
+
+
+# ---- every id and amount a claim names must be in a cited record -----------------------
+
+
+def _rec_idx() -> SourceIndex:
+    s = SourceIndex()
+    s.add("payment", "payment:P005089", None,
+          '{"amount":"1,250.00","payment_id":"P005089","vendor_id":"V00187"}')
+    s.add("document", "D00289", None,
+          '{"doc_id":"D00289","payment_id":"P005089","vendor_id":"V00187"}')
+    s.add("document", "D00289", 1,
+          "Consulting hours | 1 | 568.07 | 568.07\nMaterials | 2 | 284.03 | 568.06\n"
+          "Freight | 1 | 757.43 | 757.43\nTotal: 1893.56")
+    s.add_finding({"rule_id": "EXCL_MATCH", "reason": "TIN match", "amount_at_risk": "2321.44",
+                   "evidence_ids": ["vendor:V00192", "exclusion:SAM:31", "P005099"]})
+    return s
+
+
+def _pay(sid="payment:P005089"):
+    return Citation(source_type="payment", source_id=sid)
+
+
+def _doc(page=None):
+    return Citation(source_type="document", source_id="D00289", page=page)
+
+
+FINDING = Citation(source_type="finding", source_id="case")
+
+
+def test_claim_naming_an_id_no_cited_record_contains_is_unsupported():
+    # Live eval run 4: the finding names payments, not the documents the claim names.
+    c = claim(text="Suggested procedure: examine documents D00289 and D00290.", cites=[FINDING])
+    out = check_claims([c], _rec_idx())[0]
+    assert not out.checked
+    assert "D00289" in out.critic_note and "D00290" in out.critic_note
+
+
+def test_ids_found_in_cited_records_or_cited_source_ids_pass():
+    ok = [
+        claim("a", [_doc()], "Document D00289 is on file for payment P005089, vendor V00187."),
+        claim("b", [_doc(1)], "Document D00289 page 1 shows a total of 1893.56."),
+        claim("c", [FINDING], "The rule matched vendor V00192 to exclusion entry SAM:31."),
+        claim("d", [_pay()], "Payment P005089 is recorded."),
+    ]
+    assert [r.checked for r in check_claims(ok, _rec_idx())] == [True] * 4
+
+
+def test_exclusion_entry_must_be_in_a_cited_record():
+    c = claim(text="Verify the TIN match against exclusion entry SAM:31.", cites=[_doc()])
+    out = check_claims([c], _rec_idx())[0]
+    assert not out.checked and "SAM:31" in out.critic_note
+
+
+def test_amount_not_in_cited_records_is_unsupported():
+    c = claim(text="Payment P005089 was for $1,520.00.", cites=[_pay()])
+    out = check_claims([c], _rec_idx())[0]
+    assert not out.checked and "1,520.00" in out.critic_note
+
+
+def test_amounts_stated_or_derived_from_cited_records_pass():
+    ok = [
+        claim("a", [_pay()], "Payment P005089 was for $1,250.00."),
+        claim("b", [_pay()], "Payment P005089 was for 1250.00."),
+        claim("c", [_doc(1)], "The line items 568.07, 568.06 and 757.43 sum to 1,893.56."),
+        claim("d", [_doc(1)], "Materials were 2 x 284.03 = 568.06."),
+        claim("e", [_doc(1), _pay()], "The invoice total exceeds the payment by $643.56."),
+        claim("f", [FINDING], "The amount at risk is $2,321.44."),
+    ]
+    res = check_claims(ok, _rec_idx())
+    assert [r.critic_note for r in res] == [None] * 6
+
+
+def test_amount_sum_needs_its_parts_in_cited_records():
+    # 568.07 + 757.43 = 1325.50 is derivable from page 1, but not from the payment record.
+    c = claim(text="Consulting and freight total 1325.50.", cites=[_pay()])
+    assert not check_claims([c], _rec_idx())[0].checked
+
+
+def test_dates_counts_and_percentages_are_not_treated_as_amounts():
+    c = claim(text="Payment P005089 was paid on 2026-03-04, 1 of 2 payments, 12.50% of the total.",
+              cites=[_pay()])
+    assert check_claims([c], _rec_idx())[0].checked
+
+
+def test_empty_document_listing_is_citable_for_no_documents_on_file():
+    s = SourceIndex()
+    s._walk({"source_type": "payment", "source_id": "documents:P005089",
+             "payment_id": "P005089", "doc_ids": [], "records": [], "total": 0,
+             "truncated": False})
+    c = claim(text="No invoice documents are on file for payment P005089.",
+              cites=[Citation(source_type="payment", source_id="documents:P005089")])
+    assert check_claims([c], s)[0].checked
+
+
+def test_difference_between_a_sum_of_line_amounts_and_a_stated_total_is_derivable():
+    # Live eval run 4, invoice_document-19: a correct comparison the first version rejected.
+    s = SourceIndex()
+    s.add("document", "D00286", 1, "Services | 1 | 626.45 | 626.45\n"
+          "Supplies | 1 | 1461.71 | 1461.71\nTotal: 1826.16")
+    c = claim(text="The two line amounts on D00286 (626.45 and 1461.71) sum to 2088.16, which "
+                   "differs from the stated total of 1826.16 by 262.00.",
+              cites=[Citation(source_type="document", source_id="D00286", page=1)])
+    assert check_claims([c], s)[0].checked

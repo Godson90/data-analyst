@@ -223,7 +223,15 @@ def render_result(result: dict) -> str:
         return canonical_json(result).decode("utf-8")
     parts: list[str] = []
     if "source_type" in result and "source_id" in result:
-        _record(result, parts)
+        nested = result.get("records")
+        if isinstance(nested, list):  # a citable listing: itself, then each of its records
+            meta = {k: v for k, v in result.items() if k != "records"}
+            _record(meta, parts)
+            for r in nested:
+                if isinstance(r, dict) and "source_type" in r and "source_id" in r:
+                    _record(r, parts)
+        else:
+            _record(result, parts)
     elif isinstance(result.get("records"), list):
         for r in result["records"]:
             if isinstance(r, dict):

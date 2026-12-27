@@ -716,3 +716,103 @@ def test_case_finding_is_a_citable_source(world, checkpointer):  # noqa: F811
     assert claim["checked"] is True
     sent = "\n".join(_requests(world.pool, run_id))
     assert r'<case_finding source_type=\"finding\" source_id=\"case\">' in sent
+
+
+def test_render_result_tags_a_citable_listing_and_each_of_its_records():
+    listing = {"source_type": "payment", "source_id": "documents:P1", "payment_id": "P1",
+               "doc_ids": ["D1"], "total": 1, "truncated": False,
+               "records": [{"source_type": "document", "source_id": "D1", "page_count": 2}]}
+    out = render_result(listing)
+    assert '<untrusted_record source_type="payment" source_id="documents:P1">' in out
+    assert '<untrusted_record source_type="document" source_id="D1">' in out
+    assert out.count("page_count") == 1  # the listing's tag does not repeat its records
+
+
+def _repair_case(world):  # noqa: F811
+    f = _case(world, docs=True)
+    doc = min(world.scope(f).doc_ids)
+    text = f"Suggested procedure: examine document {doc}."
+    return f, doc, text
+
+
+def _repairing(text: str, reply):
+    """Oracle whose triage adds ``text`` citing only the finding (so the id check fails),
+    and whose triage answers a repair request with ``reply(claim)``."""
+    import json
+
+    def add(data):
+        data["claims"].append({"id": "x", "section": "Open questions / suggested procedures",
+                               "text": text, "citations": [
+                                   {"source_type": "finding", "source_id": "case",
+                                    "page": None, "quote": None}]})
+
+    base = _rewrite("triage", add)
+
+    def responder(req):
+        first = req.messages[0]["content"] if req.messages else ""
+        if req.role == "triage" and isinstance(first, str) and "<repair_claims>" in first:
+            claims = scripted._block(first, "repair_claims")
+            data = {"repairs": [reply(c) for c in claims]}
+            return type(scripted.oracle(req))(
+                [{"type": "text", "text": json.dumps(data)}], "end_turn",
+                {"input_tokens": 1, "output_tokens": 1})
+        return base(req)
+
+    return responder
+
+
+def test_unsupported_claim_fixed_on_repair_is_supported(world, checkpointer):  # noqa: F811
+    f, doc, text = _repair_case(world)
+
+    def fix(c):
+        return {"claim_id": c["id"], "action": "fix", "text": c["text"], "citations": [
+            {"source_type": "document", "source_id": doc, "page": None, "quote": None}]}
+
+    counting = Counting(_repairing(text, fix))
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, counting))
+    body = _dossiers(world.pool, job.payload["run_id"])[0]["body"]
+    c = next(c for c in _claims(body) if c["text"] == text)
+    assert c["status"] == "supported" and c["checked"]
+    assert [x["source_id"] for x in c["citations"]] == [doc]
+    assert counting.calls["critic"] == 2  # the fix was reviewed again
+    assert text in body["workpaper_md"]
+
+
+def test_unsupported_claim_dropped_on_repair_is_removed_with_its_reason(world, checkpointer):  # noqa: F811
+    f, doc, text = _repair_case(world)
+
+    def drop(c):
+        return {"claim_id": c["id"], "action": "drop", "text": "", "citations": []}
+
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, _repairing(text, drop)))
+    body = _dossiers(world.pool, job.payload["run_id"])[0]["body"]
+    c = next(c for c in _claims(body) if c["text"] == text)
+    assert c["status"] == "removed"
+    assert c["critic_note"].startswith("Withdrawn on review by the agent that drafted it.")
+    assert doc in c["critic_note"]  # the reason it was not supported stays visible
+    assert text not in body["workpaper_md"]
+
+
+def test_claim_resubmitted_unchanged_on_repair_stays_unsupported(world, checkpointer):  # noqa: F811
+    f, doc, text = _repair_case(world)
+    counting = Counting(_repairing(text, lambda c: {
+        "claim_id": c["id"], "action": "fix", "text": c["text"], "citations": c["citations"]}))
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, counting))
+    body = _dossiers(world.pool, job.payload["run_id"])[0]["body"]
+    c = next(c for c in _claims(body) if c["text"] == text)
+    assert c["status"] == "unsupported" and not c["checked"]
+    assert doc in c["critic_note"]
+    assert counting.calls["critic"] == 1  # nothing passed the code check, so no second review
+
+
+def test_repair_reply_for_another_claim_id_is_ignored(world, checkpointer):  # noqa: F811
+    f, _doc, text = _repair_case(world)
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, _repairing(text, lambda c: {
+        "claim_id": "triage-1", "action": "drop", "text": "", "citations": []})))
+    body = _dossiers(world.pool, job.payload["run_id"])[0]["body"]
+    assert next(c for c in _claims(body) if c["id"] == "triage-1")["status"] == "supported"
+    assert next(c for c in _claims(body) if c["text"] == text)["status"] == "unsupported"

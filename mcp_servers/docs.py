@@ -22,7 +22,14 @@ def list_documents(pool, scope: Scope, *, payment_id: str) -> dict:
             " WHERE payment_id = %s AND doc_id = ANY(%s) ORDER BY doc_id",
             (payment_id, sorted(scope.doc_ids)),
         ).fetchall()
+    shown = rows[:MAX_RECORDS]
+    # The listing is itself a citable record (like the ledger's query listings), so a claim
+    # that a payment has no documents on file, or how many it has, can cite it.
     return {
+        "source_type": "payment",
+        "source_id": f"documents:{payment_id}",
+        "payment_id": payment_id,
+        "doc_ids": [r["doc_id"] for r in shown],
         "records": [
             {
                 "source_type": "document",
@@ -33,7 +40,7 @@ def list_documents(pool, scope: Scope, *, payment_id: str) -> dict:
                 "invoice_no": r["invoice_no"],
                 "page_count": r["page_count"],
             }
-            for r in rows[:MAX_RECORDS]
+            for r in shown
         ],
         "total": len(rows),
         "truncated": len(rows) > MAX_RECORDS,
