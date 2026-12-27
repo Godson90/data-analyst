@@ -14,5 +14,6 @@ Rules for claims:
 - What the rule flagged (its rule id, reason, limit, window, total, amount at risk and evidence ids, such as an exclusion entry or an employee id) is stated by the case finding: cite it as source_type "finding", source_id "case".
 - To say which payment or vendor a document belongs to, cite a record that names both: the document record without a page (from list_documents or read_document) or its remit-to comparison. A page's text alone does not name the payment.
 - A claim that compares records (for example "differs from P005054" or "unlike the other invoices") cites every record it compares.
+- A suggested procedure is a claim like any other: every document, payment, vendor, employee or list entry it names is cited through the record that names it. To suggest examining a document, cite that document's record. To refer to what the rule matched (such as a TIN match or an exclusion entry), cite the case finding.
 - Use neutral, factual language. Do not characterise intent or wrongdoing.
 - Set examine_documents to true when at least one invoice document is on file and worth examining.
