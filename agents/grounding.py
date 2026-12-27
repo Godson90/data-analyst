@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
 
 from agents.conclusion import CONCLUSION_NOTE, states_conclusion
@@ -112,6 +113,65 @@ class SourceIndex:
         return idx
 
 
+_ID = re.compile(
+    r"(?<![\w-])(?:P\d{6}|V\d{5}|D\d{5}|E\d{5}|PO\d{6}|INV-\d{5}"
+    r"|(?:SAM|OIG-LEIE|STATE-DEBAR):\d+)(?!\w)"
+)
+"""Record ids a claim can name: payments, vendors, documents, employees, purchase orders,
+invoice numbers and exclusion entries (scripts/synth.py, scripts/synth_docs.py)."""
+
+_GROUPED = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+_AMOUNT = re.compile(
+    rf"(?<![\w.,]){_GROUPED}\.\d{{2}}(?![\d%])"  # 1,893.56 or $1893.56 (the $ is outside)
+    rf"|(?<=\$){_GROUPED}(?![\d%]|[.,]\d)"  # $500 or $5,000
+)
+"""Money a claim states. Dates, counts, page numbers and percentages are not amounts."""
+_NUMBER = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])\d+(?:\.\d+)?")
+_MAX_SUMS = 50_000
+_CENT = Decimal("0.01")
+
+
+def _dec(s: str) -> Decimal:
+    return Decimal(s.replace(",", "")).quantize(_CENT)
+
+
+def _derivable(values: list[Decimal]) -> set[Decimal]:
+    """Amounts a claim may state from these record values: a value itself, the difference of
+    two, a sum of several money values, such a sum's difference from a money value, or a
+    money value times a whole quantity."""
+    money = [v for v in values if v != v.to_integral_value()]
+    out = set(values)
+    out |= {abs(a - b) for a in values for b in values}
+    sums: set[Decimal] = {Decimal(0)}
+    for v in money:
+        if len(sums) > _MAX_SUMS:
+            break
+        sums |= {s + v for s in sums}
+    out |= sums
+    if len(sums) * len(money) <= _MAX_SUMS:  # e.g. line items' sum minus the printed total
+        out |= {abs(t - m) for t in sums for m in money}
+    qty = [v for v in values if v == v.to_integral_value() and 0 < v <= 1000]
+    out |= {q * m for q in qty for m in money}
+    return {v.quantize(_CENT) for v in out}
+
+
+def _cited_text(c: Claim, sources: SourceIndex) -> str:
+    return "\n".join(f"{x.source_id}\n{sources.text(x) or ''}" for x in c.citations)
+
+
+def _unnamed_ids(c: Claim, cited: str) -> list[str]:
+    named = dict.fromkeys(_ID.findall(c.text))
+    return [i for i in named if not re.search(rf"(?<![\w-]){re.escape(i)}(?!\w)", cited)]
+
+
+def _underived_amounts(c: Claim, cited: str) -> list[str]:
+    stated = list(dict.fromkeys(_AMOUNT.findall(c.text)))
+    if not stated:
+        return []
+    allowed = _derivable([_dec(n) for n in _NUMBER.findall(cited)])
+    return [a for a in stated if _dec(a) not in allowed]
+
+
 def _failure(c: Claim, sources: SourceIndex) -> str | None:
     if not c.citations:
         return "the claim has no citations"
@@ -127,6 +187,14 @@ def _failure(c: Claim, sources: SourceIndex) -> str | None:
                 return "a quote from a document needs a page"
             if _collapse(cit.quote) not in _collapse(sources.text(cit) or ""):
                 return f"quote not found in {cit.source_type} {cit.source_id}"
+    cited = _cited_text(c, sources)
+    ids = _unnamed_ids(c, cited)
+    if ids:
+        return f"it names {', '.join(ids)}, which no cited record contains"
+    amounts = _underived_amounts(c, cited)
+    if amounts:
+        return (f"it states {', '.join(amounts)}, which the cited records neither contain"
+                " nor add up to")
     return None
 
 

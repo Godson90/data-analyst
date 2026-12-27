@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+
 from mcp_servers import docs
 
 NOT_FOUND = {"error": "not_found", "detail": "No such record in this case's records"}
@@ -62,3 +64,19 @@ def test_read_document_truncates_at_30000_chars(world):
                      ("x" * 40000, doc_id))
     res = docs.read_document(world.pool, s, doc_id=doc_id)
     assert res["truncated"] and sum(len(p["text"]) for p in res["pages"]) == 30000
+
+
+def test_list_documents_is_itself_a_citable_record_even_when_empty(world):
+    # "No documents are on file for P..." needs a record that says so.
+    f = world.dup_case()
+    s = world.scope(f)
+    for pid in sorted(s.payment_ids):
+        res = docs.list_documents(world.pool, s, payment_id=pid)
+        assert res["source_type"] == "payment"
+        assert res["source_id"] == f"documents:{pid}"
+        assert res["payment_id"] == pid
+        assert res["doc_ids"] == [r["doc_id"] for r in res["records"]]
+        assert res["total"] == len(res["doc_ids"])
+    empty = dataclasses.replace(s, doc_ids=frozenset())
+    res = docs.list_documents(world.pool, empty, payment_id=min(s.payment_ids))
+    assert res["doc_ids"] == [] and res["total"] == 0 and res["records"] == []

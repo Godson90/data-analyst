@@ -63,6 +63,18 @@ _S = {"type": "string"}
 _STATUS = {"type": "string", "enum": ["supported", "unsupported", "removed"]}
 VERDICTS_SCHEMA = _object({"verdicts": {"type": "array", "items": _object(
     {"claim_id": _S, "status": _STATUS, "note": _S})}})
+REPAIR_SCHEMA = _object({"repairs": {"type": "array", "items": _object(
+    {"claim_id": _S, "action": {"type": "string", "enum": ["fix", "drop"]}, "text": _S,
+     "citations": claims_schema()["properties"]["claims"]["items"]["properties"]["citations"]})}})
+REPAIR_INSTRUCTION = (
+    "These claims you drafted were not supported by the records they cite, for the reason "
+    "given with each. Repair each claim once. Either fix it, so that it states only what its "
+    "cited records state and cites every record that states it (use the tools to look up a "
+    "record you need), or drop it. A fixed claim is checked again, and one that still fails "
+    "is shown as unsupported. Reply with one entry per claim id; for a dropped claim give "
+    "empty text and no citations."
+)
+WITHDRAWN = "Withdrawn on review by the agent that drafted it."
 OUTLINE_SCHEMA = _object({"sections": {"type": "array", "items": _object(
     {"section": {"type": "string", "enum": list(SECTION_NAMES)},
      "claim_ids": {"type": "array", "items": _S}})}})
@@ -236,26 +248,75 @@ def build_graph(deps: PipelineDeps, checkpointer):
             return ["invoice_document", "vendor"]
         return ["vendor"]
 
+    def review(run_id: str, case_id: str, claims: list[Claim]) -> list[Claim]:
+        """Deterministic check, then the Critic's verdicts, then conclusions removed."""
+        sources = SourceIndex.from_run(pool, run_id)
+        checked = check_claims(claims, sources)
+        todo = [c for c in checked if c.checked]
+        verdicts: dict[str, tuple[str, str | None]] = {}
+        if todo:
+            data = run_agent(gateway, None, run_id, case_id, "critic",
+                             _critic_content(todo, sources), output_schema=VERDICTS_SCHEMA)
+            ids = {c.id for c in todo}
+            for v in data.get("verdicts") or []:
+                if (isinstance(v, dict) and v.get("claim_id") in ids
+                        and v.get("status") in ("supported", "unsupported", "removed")):
+                    verdicts[v["claim_id"]] = (v["status"], str(v.get("note") or "") or None)
+        return scrub_conclusions(apply_verdicts(checked, verdicts))
+
+    def repair(state: RunState, failed: list[Claim], section: dict[str, str]) -> list[Claim]:
+        """One repair pass: each unsupported claim goes back once to the agent that drafted
+        it, with the reason. A fix is reviewed again like a new draft; a drop is kept as a
+        removed claim, so what was withdrawn stays visible."""
+        run_id, case_id = state["run_id"], state["case_id"]
+        by_role: dict[str, list[Claim]] = {}
+        for c in failed:
+            by_role.setdefault(c.id.rsplit("-", 1)[0], []).append(c)
+        fixes: list[Claim] = []
+        out: dict[str, Claim] = {}
+        for role, claims in by_role.items():
+            if role not in ROLE_SECTIONS:
+                continue
+            listing = [{"id": c.id, "section": section[c.id], "text": c.text,
+                        "citations": [x.model_dump(mode="json") for x in c.citations],
+                        "problem": c.critic_note or "Not supported by the records."}
+                       for c in claims]
+            content = (f"{_finding_block(state['finding'])}\n{REPAIR_INSTRUCTION}\n"
+                       f"<repair_claims>\n{_json(listing)}\n</repair_claims>")
+            data = run_agent(gateway, deps.tools_for(case_id, run_id), run_id, case_id, role,
+                             content, output_schema=REPAIR_SCHEMA)
+            mine = {c.id: c for c in claims}
+            for r in data.get("repairs") or []:
+                if not isinstance(r, dict) or r.get("claim_id") not in mine or r["claim_id"] in out:
+                    continue
+                old = mine[r["claim_id"]]
+                if r.get("action") == "drop":
+                    note = f"{WITHDRAWN} {old.critic_note or ''}".strip()
+                    out[old.id] = old.model_copy(update={"status": "removed", "critic_note": note})
+                elif r.get("action") == "fix" and str(r.get("text") or "").strip():
+                    d = _drafts(role, {"claims": [{"text": r["text"],
+                                                   "citations": r.get("citations")}]})[0]
+                    fixed = Claim(id=old.id, text=d["text"],
+                                  citations=[Citation.model_validate(x) for x in d["citations"]])
+                    fixes.append(fixed)
+                    out[old.id] = fixed
+        if fixes:
+            for c in review(run_id, case_id, fixes):
+                out[c.id] = c
+        return [out.get(c.id, c) for c in failed]
+
     def critic(state: RunState) -> dict:
         run_id, case_id = state["run_id"], state["case_id"]
         _set_step(pool, run_id, "critic")
         drafts = [*state.get("triage_claims", []), *state.get("invoice_claims", []),
                   *state.get("vendor_claims", [])]
         section = {d["id"]: d["section"] for d in drafts}
-        sources = SourceIndex.from_run(pool, run_id)
-        checked = check_claims([_claim(d) for d in drafts], sources)
-        review = [c for c in checked if c.checked]
-        verdicts: dict[str, tuple[str, str | None]] = {}
-        if review:
-            data = run_agent(gateway, None, run_id, case_id, "critic",
-                             _critic_content(review, sources), output_schema=VERDICTS_SCHEMA)
-            ids = {c.id for c in review}
-            for v in data.get("verdicts") or []:
-                if (isinstance(v, dict) and v.get("claim_id") in ids
-                        and v.get("status") in ("supported", "unsupported", "removed")):
-                    verdicts[v["claim_id"]] = (v["status"], str(v.get("note") or "") or None)
+        reviewed = review(run_id, case_id, [_claim(d) for d in drafts])
+        failed = [c for c in reviewed if c.status == "unsupported"]
+        repaired = {c.id: c for c in repair(state, failed, section)} if failed else {}
         final = []
-        for c in scrub_conclusions(apply_verdicts(checked, verdicts)):
+        for c in reviewed:
+            c = repaired.get(c.id, c)
             final.append({"section": section[c.id], **c.model_dump(mode="json")})
         return {"claims": final}
 

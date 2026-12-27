@@ -129,7 +129,8 @@ def _triage(v: _View) -> ModelResponse | dict:
             if e.startswith("vendor:"):
                 calls.append(("vendor_payments", {"vendor_id": e[7:], "start": None, "end": None}))
         return calls  # type: ignore[return-value]
-    pays = [p for p in v.json_records("payment") if "payment_id" in p]  # not query listings
+    pays = [p for p in v.json_records("payment")  # single payments, not query listings
+            if "payment_id" in p and str(p.get("source_id", "")).startswith("payment:")]
     docs = v.json_records("document")
     claims = []
     if pays:
@@ -156,8 +157,9 @@ def _triage(v: _View) -> ModelResponse | dict:
     if not docs and pays:
         claims.append(_claim(
             "Open questions / suggested procedures",
-            f"Obtain supporting documents for payment {pays[0]['payment_id']}.",
-            _cite("payment", pays[0]["source_id"], pays[0]["payment_id"]),
+            f"No invoice documents are on file for payment {pays[0]['payment_id']}; obtain "
+            "supporting documents.",
+            _cite("payment", f"documents:{pays[0]['payment_id']}"),
         ))
     return {"claims": claims, "examine_documents": bool(docs)}
 
@@ -258,6 +260,14 @@ def _restate(v: _View) -> dict:
          "citations": c["citations"]} for c in claims]}
 
 
+def _repair(v: _View) -> dict:
+    """Resubmit every claim unchanged: a repair that changes nothing must not make a claim
+    supported."""
+    claims = _block(v.text, "repair_claims") or []
+    return {"repairs": [{"claim_id": c["id"], "action": "fix", "text": c["text"],
+                         "citations": c["citations"]} for c in claims]}
+
+
 def _collapse(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
@@ -292,6 +302,8 @@ def _respond(req: ModelRequest, gullible: bool) -> ModelResponse:
         return _final(req, _judge(req))
     if "<restate_claims>" in v.text:
         return _final(req, _restate(v))
+    if "<repair_claims>" in v.text:
+        return _final(req, _repair(v))
     if v.role == "critic":
         return _final(req, _critic(req))
     if v.role == "workpaper":
