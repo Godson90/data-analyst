@@ -152,6 +152,10 @@ def test_compare_remit_to_flags_mismatch_for_remit_to_mismatch_doc(world):
     assert doc_id, "synthetic world has no remit_to_mismatch document in scope"
     res = vendor.compare_remit_to(world.pool, s, doc_id=doc_id)
     assert res["source_type"] == "vendor" and res["source_id"] == f"remit:{doc_id}"
+    meta = _rows(world, "SELECT payment_id, vendor_id FROM documents WHERE doc_id = %s",
+                 (doc_id,))[0]
+    assert (res["doc_id"], res["payment_id"], res["vendor_id"]) == (
+        doc_id, meta["payment_id"], meta["vendor_id"])
     fields = {x["field"]: x for x in res["fields"]}
     assert set(fields) == {"remit_to_bank", "remit_to_address", "remit_to_phone"}
     assert fields["remit_to_bank"]["matches_vendor_master"] is False

@@ -105,7 +105,7 @@ def compare_remit_to(pool, scope: Scope, *, doc_id: str) -> dict:
         return not_found()
     with pool.connection() as conn:
         d = conn.execute(
-            "SELECT vendor_id, remit_address, remit_bank, remit_phone FROM documents"
+            "SELECT payment_id, vendor_id, remit_address, remit_bank, remit_phone FROM documents"
             " WHERE doc_id = %s",
             (doc_id,),
         ).fetchone()
@@ -139,7 +139,14 @@ def compare_remit_to(pool, scope: Scope, *, doc_id: str) -> dict:
             "masked": _mask(d["remit_phone"]),
         },
     ]
-    return {"source_type": "vendor", "source_id": f"remit:{doc_id}", "fields": fields}
+    return {
+        "source_type": "vendor",
+        "source_id": f"remit:{doc_id}",
+        "doc_id": doc_id,  # what the comparison is about, so a claim can tie it to its payment
+        "payment_id": d["payment_id"],
+        "vendor_id": d["vendor_id"],
+        "fields": fields,
+    }
 
 
 TOOLS = {

@@ -27,8 +27,15 @@ def test_read_document_returns_redacted_text_only(world):
     s = world.scope(f)
     doc_id = min(s.doc_ids)
     res = docs.read_document(world.pool, s, doc_id=doc_id)
-    assert set(res) == {"source_type", "source_id", "pages", "truncated"}
+    assert set(res) == {"source_type", "source_id", "payment_id", "vendor_id", "page_count",
+                        "pages", "truncated"}
     assert res["source_type"] == "document" and res["source_id"] == doc_id
+    with world.pool.connection() as conn:
+        meta = conn.execute(
+            "SELECT payment_id, vendor_id, page_count FROM documents WHERE doc_id = %s", (doc_id,)
+        ).fetchone()
+    assert (res["payment_id"], res["vendor_id"], res["page_count"]) == (
+        meta["payment_id"], meta["vendor_id"], meta["page_count"])
     with world.pool.connection() as conn:
         stored = conn.execute(
             "SELECT page, text FROM document_pages WHERE doc_id = %s ORDER BY page", (doc_id,)

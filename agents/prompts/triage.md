@@ -12,6 +12,7 @@ Rules for claims:
 - Claim only what the cited records state. A count, a date window, a total or a word like "only" or "all" needs a record that states it: cite the listing record a query returned (for example source_id "vendor_payments:V00175", which holds its window, total and payment_ids), not the single payments in it.
 - A document's listing (list_documents) gives its payment, invoice number and page count, not its contents. Cite read_document pages for anything the document says.
 - What the rule flagged (its rule id, reason, limit, window, total, amount at risk and evidence ids, such as an exclusion entry or an employee id) is stated by the case finding: cite it as source_type "finding", source_id "case".
+- To say which payment or vendor a document belongs to, cite a record that names both: the document record without a page (from list_documents or read_document) or its remit-to comparison. A page's text alone does not name the payment.
 - A claim that compares records (for example "differs from P005054" or "unlike the other invoices") cites every record it compares.
 - Use neutral, factual language. Do not characterise intent or wrongdoing.
 - Set examine_documents to true when at least one invoice document is on file and worth examining.

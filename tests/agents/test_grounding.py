@@ -185,6 +185,13 @@ def test_from_run_indexes_records_and_pages(clean_db, run_id):
     assert "pages" not in doc and "D1" in doc
 
 
+def test_from_run_includes_the_runs_case_finding(clean_db, run_id):
+    """The Critic and the eval judge both read sources from here, so both see the finding."""
+    finding = SourceIndex.from_run(clean_db, run_id).text(
+        Citation(source_type="finding", source_id="case"))
+    assert finding is not None and '"reason":"reason"' in finding and '"rule_id":"r1"' in finding
+
+
 def test_regenerated_claim_stating_a_disposition_is_removed():
     bad = Section(name="Summary", claims=[claim(text="This is fraud.")])
     regen = Section(name="Summary", claims=[claim("r1", text="This case is not an exception.")])
