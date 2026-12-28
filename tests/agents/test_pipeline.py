@@ -816,3 +816,44 @@ def test_repair_reply_for_another_claim_id_is_ignored(world, checkpointer):  # n
     body = _dossiers(world.pool, job.payload["run_id"])[0]["body"]
     assert next(c for c in _claims(body) if c["id"] == "triage-1")["status"] == "supported"
     assert next(c for c in _claims(body) if c["text"] == text)["status"] == "unsupported"
+
+
+class _RaisingTools(InProcessToolClient):
+    def __init__(self, inner):
+        self._inner = inner
+
+    def definitions(self, role):
+        return self._inner.definitions(role)
+
+    def call(self, tool, args):
+        raise RuntimeError("secret tool failure")
+
+
+def test_tool_exception_is_recorded_and_run_continues(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=True)
+    deps = _deps(world.pool, checkpointer, scripted.oracle)
+    deps.tools_for = lambda case_id, run_id: _RaisingTools(
+        InProcessToolClient(world.pool, load_scope(world.pool, case_id)))
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, deps)
+    run_id = job.payload["run_id"]
+    assert len(_dossiers(world.pool, run_id)) == 1
+    assert _run(world.pool, f.finding_id)["finished_at"] is not None
+    with world.pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT outcome, error_class, response FROM agent_steps"
+            " WHERE run_id = %s AND kind = 'tool'", (run_id,)).fetchall()
+        audit = conn.execute(
+            "SELECT detail FROM audit_log WHERE action = 'tool_call'").fetchall()
+    assert rows and all(r["outcome"] == "500" and r["error_class"] == "RuntimeError" for r in rows)
+    assert rows[0]["response"] == {"error": "tool_exception", "detail": "RuntimeError"}
+    assert all(a["detail"]["outcome"] == 500 and a["detail"]["attempt"] == "tool_exception"
+               for a in audit)
+    assert "secret tool failure" not in str(audit) + str(rows)
+
+
+def test_failure_sets_finished_at(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=True)
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, scripted.oracle, run_budget=1))
+    assert _run(world.pool, f.finding_id)["finished_at"] is not None

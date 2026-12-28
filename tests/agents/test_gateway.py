@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import uuid
 from datetime import date
 from decimal import Decimal
 
+import httpx
 import pytest
 
 from agents.gateway import (
@@ -11,6 +13,7 @@ from agents.gateway import (
     DailyCapReached,
     Gateway,
     ModelRefusal,
+    Outcome,
     daily_tokens_used,
 )
 from agents.providers import ModelRequest, ModelResponse, ScriptedProvider
@@ -97,7 +100,7 @@ def test_seq_increments_per_run(clean_db, case_id):
             "SELECT detail FROM audit_log WHERE action = 'tool_call'").fetchone()["detail"]
     assert [(r["seq"], r["kind"]) for r in rows] == [(1, "model"), (2, "tool"), (3, "model")]
     assert tool_audit["source_count"] == 2 and tool_audit["tool"] == "lookup"
-    assert set(tool_audit) == {"outcome", "run_id", "tool", "args_sha256", "result_sha256",
+    assert set(tool_audit) == {"outcome", "attempt", "run_id", "tool", "args_sha256", "result_sha256",
                                "source_count"}
 
 
@@ -150,14 +153,134 @@ def test_refusal_recorded_then_raises(clean_db, case_id):
     assert step["outcome"] == "refusal" and n == 1
 
 
-def test_provider_failure_records_nothing(clean_db, case_id):
+class _Status(Exception):
+    status_code = 529
+
+
+def _boom(exc):
+    def f(r):
+        raise exc
+    return f
+
+
+def _rows(pool):
+    with pool.connection() as conn:
+        steps = conn.execute("SELECT * FROM agent_steps ORDER BY id").fetchall()
+        audit = conn.execute("SELECT * FROM audit_log ORDER BY seq").fetchall()
+    return steps, audit
+
+
+def _call_then_rollback(gw, run, case_id):
+    """The call happens inside a caller transaction that then rolls back."""
+    with pytest.raises(RuntimeError, match="caller rollback"), gw._pool.connection():
+        with contextlib.suppress(Exception):
+            gw.call(run, case_id, make_req())
+        raise RuntimeError("caller rollback")
+
+
+FAILURES = [
+    ("provider_error", _boom(RuntimeError("secret msg")), 502, "RuntimeError", None),
+    ("provider_error", _boom(_Status("secret msg")), 502, "_Status", 529),
+    ("timeout", _boom(httpx.ReadTimeout("secret msg")), 504, "ReadTimeout", None),
+    ("timeout", _boom(TimeoutError("secret msg")), 504, "TimeoutError", None),
+]
+
+
+@pytest.mark.parametrize(("attempt", "responder", "status", "cls", "http"), FAILURES)
+def test_provider_failures_are_recorded(clean_db, case_id, attempt, responder, status, cls, http):
+    run = new_run(clean_db, case_id)
+    gw = gateway(clean_db, responder)
+    _call_then_rollback(gw, run, case_id)
+    steps, audit = _rows(clean_db)
+    assert len(steps) == 1 and len(audit) == 1
+    assert (steps[0]["outcome"], steps[0]["error_class"], steps[0]["kind"]) == (
+        attempt, cls, "model")
+    assert steps[0]["response"] is None
+    d = audit[0]["detail"]
+    assert (d["attempt"], d["outcome"], d["error_class"]) == (attempt, status, cls)
+    assert d.get("http_status") == http
+    assert "secret msg" not in str(steps) + str(audit)
+
+
+def test_provider_error_reraises_original(clean_db, case_id):
+    run = new_run(clean_db, case_id)
+    with pytest.raises(RuntimeError, match="down"):
+        gateway(clean_db, _boom(RuntimeError("down"))).call(run, case_id, make_req())
+
+
+def test_timeout_after_partial_usage_is_one_row(clean_db, case_id):
     run = new_run(clean_db, case_id)
 
-    def boom(r):
-        raise RuntimeError("down")
+    def slow(r):
+        exc = httpx.ReadTimeout("t")
+        exc.usage = {"input_tokens": 40, "output_tokens": 5}
+        raise exc
 
-    with pytest.raises(RuntimeError):
-        gateway(clean_db, boom).call(run, case_id, make_req())
+    gw = gateway(clean_db, slow)
+    with pytest.raises(httpx.ReadTimeout):
+        gw.call(run, case_id, make_req())
+    steps, audit = _rows(clean_db)
+    assert len(steps) == 1 and len(audit) == 1
+    assert steps[0]["outcome"] == "timeout" and steps[0]["tokens"] == 45
     with clean_db.connection() as conn:
-        assert conn.execute("SELECT count(*) AS n FROM agent_steps").fetchone()["n"] == 0
-        assert conn.execute("SELECT count(*) AS n FROM audit_log").fetchone()["n"] == 0
+        used = conn.execute("SELECT tokens_used FROM agent_runs WHERE run_id = %s",
+                            (run,)).fetchone()["tokens_used"]
+    assert used == 45 and daily_tokens_used(clean_db, DAY1) == 45
+
+
+def test_budget_denial_recorded_without_content(clean_db, case_id):
+    run = new_run(clean_db, case_id, tokens=150_000)
+    gw = gateway(clean_db, lambda r: resp(20))
+    with pytest.raises(BudgetExceeded):
+        gw.call(run, case_id, make_req())
+    steps, audit = _rows(clean_db)
+    assert len(steps) == 1 and len(audit) == 1
+    assert steps[0]["outcome"] == Outcome.budget_denied and steps[0]["kind"] == "model"
+    assert steps[0]["request"] == {"role": "triage", "model": "claude-sonnet-5-5"}
+    assert audit[0]["detail"]["attempt"] == "budget_denied" and audit[0]["detail"]["outcome"] == 429
+    assert "SECRET" not in str(steps) + str(audit)
+
+
+def test_daily_cap_denial_recorded(clean_db, case_id):
+    gw = gateway(clean_db, lambda r: resp(120), cap=100)
+    gw.call(new_run(clean_db, case_id), case_id, make_req())
+    run2 = new_run(clean_db, case_id)
+    with pytest.raises(DailyCapReached):
+        gw.call(run2, case_id, make_req())
+    steps, audit = _rows(clean_db)
+    assert [s["outcome"] for s in steps] == ["ok", "daily_cap_denied"]
+    assert audit[-1]["detail"]["attempt"] == "daily_cap_denied"
+    assert audit[-1]["detail"]["outcome"] == 429
+
+
+def test_denial_survives_caller_rollback(clean_db, case_id):
+    run = new_run(clean_db, case_id, tokens=150_000)
+    _call_then_rollback(gateway(clean_db, lambda r: resp(20)), run, case_id)
+    steps, audit = _rows(clean_db)
+    assert len(steps) == 1 and len(audit) == 1
+
+
+def test_refusal_keeps_existing_outcome(clean_db, case_id):
+    run = new_run(clean_db, case_id)
+    gw = gateway(clean_db, lambda r: resp(30, stop="refusal"))
+    with pytest.raises(ModelRefusal):
+        gw.call(run, case_id, make_req())
+    _, audit = _rows(clean_db)
+    assert audit[0]["detail"]["outcome"] == "refusal"
+    assert audit[0]["detail"]["attempt"] == "refusal"
+
+
+def test_tool_failures_recorded(clean_db, case_id):
+    run = new_run(clean_db, case_id)
+    gw = gateway(clean_db, lambda r: resp(20))
+    gw.record_tool(run, case_id, "vendor", "nope", {}, {"error": "unknown_tool"}, 404,
+                   attempt=Outcome.unknown_tool)
+    gw.record_tool(run, case_id, "vendor", "lookup", {}, {"error": "tool_exception"}, 500,
+                   attempt=Outcome.tool_exception, error_class="ValueError")
+    gw.record_tool(run, case_id, "vendor", "lookup", {}, {"error": "bad"}, 400)
+    steps, audit = _rows(clean_db)
+    assert [a["detail"]["attempt"] for a in audit] == [
+        "unknown_tool", "tool_exception", "tool_error"]
+    assert [a["detail"]["outcome"] for a in audit] == [404, 500, 400]
+    assert audit[1]["detail"]["error_class"] == "ValueError"
+    assert steps[1]["error_class"] == "ValueError"

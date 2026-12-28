@@ -37,7 +37,8 @@ def record_failure(pool, audit: AuditLog, run_id: str, error: str) -> bool:
         # Lock the run row first so the dossier check below sees a concurrent _store's commit.
         conn.execute("SELECT 1 FROM agent_runs WHERE run_id = %s FOR UPDATE", (run_id,))
         row = conn.execute(
-            "UPDATE agent_runs SET error = %s, updated_at = now() WHERE run_id = %s"
+            "UPDATE agent_runs SET error = %s, updated_at = now(), finished_at = now()"
+            " WHERE run_id = %s"
             " AND error IS NULL AND NOT EXISTS (SELECT 1 FROM dossiers WHERE run_id = %s)"
             " RETURNING case_id",
             (error, run_id, run_id),
@@ -86,6 +87,9 @@ def _store(pool, audit: AuditLog, run_id: str, case_id: str, dossier: dict) -> b
             (run_id, case_id, Jsonb(dossier), dossier["workpaper_md"]),
         ).fetchone()
         if inserted is not None:
+            conn.execute(
+                "UPDATE agent_runs SET finished_at = now() WHERE run_id = %s", (run_id,)
+            )
             with bound(conn):
                 audit.append(WORKER_ACTOR, "dossier_run_succeeded", case_id,
                              {"outcome": 200, "run_id": run_id, "tokens": int(tokens)})
