@@ -825,3 +825,15 @@ def test_list_and_stats_ignore_notes_and_history(client, store, case_ids, auth, 
     monkeypatch.setattr(store._pool, "connection", spied, raising=False)
     store.list()
     assert seen and not any("case_notes" in q or "case_history" in q for q in seen)
+
+
+def test_disposition_audit_detail_unchanged_by_hook_order(client, auth, audit, case_ids):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "confirmed", "reason": "checked"})
+    assert r.status_code == 200
+    rec = next(x for x in audit.read(kind="changes") if x["action"] == "disposition")
+    assert rec["detail"] == {
+        "outcome": 200, "from_state": "open", "to_state": "confirmed", "reason": "checked",
+        "reason_sha256": hashlib.sha256(b"checked").hexdigest(),
+    }
+

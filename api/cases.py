@@ -138,6 +138,9 @@ def _case_from_rows(row: dict, assignees, history, notes) -> Case:
     )
 
 
+LOCK_TIMEOUT = "5s"
+STATEMENT_TIMEOUT = "15s"
+
 class CaseStore:
     def __init__(self, pool) -> None:
         self._pool = pool
@@ -234,8 +237,15 @@ class CaseStore:
         self, case_id: str, audit: AuditHook | None, validate, apply,
         authorize: Authorize | None = None,
     ) -> Case:
-        """One transaction: lock, authorize, validate, audit (joined), apply, reload, commit."""
+        """One transaction: timeouts, lock, authorize, validate, apply, audit (joined), reload.
+
+        The audit write comes after the change so the global ``audit_head`` row lock is taken
+        last and held only for the audit insert and commit, not for the whole mutation. A
+        failure anywhere (including the audit write) rolls the change back with it. ``apply``
+        only writes rows; ``case`` stays the locked pre-change snapshot the hook reads."""
         with self._pool.connection() as conn:
+            conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+            conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
             found = self._load(conn, case_id, lock=True)
             if not found:
                 raise CaseNotFound(case_id)
@@ -243,10 +253,10 @@ class CaseStore:
             if authorize is not None:
                 authorize(case)  # on the locked row; raises NotPermitted -> rollback
             validate(case)
+            apply(conn, case)
             if audit is not None:
                 with bound(conn):
                     audit(case)
-            apply(conn, case)
             return self._load(conn, case_id)[0]
 
     @staticmethod

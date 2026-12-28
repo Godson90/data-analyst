@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
+import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -275,6 +276,12 @@ def create_app(
             except Exception as exc:  # any audit failure must veto the change
                 raise AuditWriteError("audit write failed") from exc
         return hook
+
+    @app.exception_handler(psycopg.errors.LockNotAvailable)
+    @app.exception_handler(psycopg.errors.QueryCanceled)
+    async def timed_out(request: Request, exc: Exception):
+        # lock_timeout / statement_timeout fired in a mutation: it rolled back, nothing changed.
+        return internal_error()
 
     @app.exception_handler(RequestValidationError)
     async def audited_validation_error(request: Request, exc: RequestValidationError):
