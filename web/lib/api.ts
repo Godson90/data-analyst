@@ -158,8 +158,8 @@ export const getNotes = async (id: string) => request<Note[]>(casePath(id, "/not
 
 export const postDisposition = async (id: string, state: CaseState, reason: string) =>
   request<CaseDetail>(casePath(id, "/disposition"), { method: "POST", body: { state, reason } });
-export const postReferral = async (id: string) =>
-  request<CaseDetail>(casePath(id, "/referral"), { method: "POST" });
+export const postReferral = async (id: string, reason: string) =>
+  request<CaseDetail>(casePath(id, "/referral"), { method: "POST", body: { reason } });
 export const postNote = async (id: string, text: string) =>
   request<CaseDetail>(casePath(id, "/notes"), { method: "POST", body: { text } });
 export const postAssignment = async (id: string, assignee: string) =>

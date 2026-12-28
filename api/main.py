@@ -42,6 +42,7 @@ from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
 from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitted
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
+from api.text import validate_reason
 from api.users import UserDirectory
 from common.settings import SettingMissing, audit_verify_seconds
 from db.migrate import migrate
@@ -74,6 +75,10 @@ class AuditWriteError(RuntimeError):
     """The audit record for a state change could not be written; the change was vetoed."""
 
 
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _reject_nul(value: str) -> str:
     # Postgres jsonb/text cannot store NUL; refuse it at the edge (422).
     if "\x00" in value:
@@ -83,9 +88,15 @@ def _reject_nul(value: str) -> str:
 
 class DispositionBody(BaseModel):
     state: CaseState
-    reason: str = Field(max_length=2000)
+    reason: str
 
-    _no_nul = field_validator("reason")(_reject_nul)
+    _valid_reason = field_validator("reason")(validate_reason)
+
+
+class ReferralBody(BaseModel):
+    reason: str
+
+    _valid_reason = field_validator("reason")(validate_reason)
 
 
 class AssignBody(BaseModel):
@@ -95,9 +106,9 @@ class AssignBody(BaseModel):
 
 
 class NoteBody(BaseModel):
-    text: str = Field(min_length=1, max_length=2000)
+    text: str
 
-    _no_nul = field_validator("text")(_reject_nul)
+    _valid_text = field_validator("text")(validate_reason)
 
 
 def case_json(case: Case, *, detail: bool = False, evidence: EvidenceIndex | None = None) -> dict:
@@ -309,15 +320,11 @@ def create_app(
             return forbidden(p, "disposition", case_id)
         moves = {"from_state": case.state.value, "to_state": body.state.value,
                  "reason": body.reason}
-        if body.state is CaseState.not_an_exception and not body.reason.strip():
-            return respond(p, "disposition", case_id, 422,
-                           {"detail": "A reason is required to mark a case not_an_exception"},
-                           **moves)
         try:
             updated = store.disposition(
                 case_id, body.state, p.user_id, body.reason,
                 audit=audit_change(p, "disposition", case_id, to_state=body.state.value,
-                                   reason=body.reason),
+                                   reason=body.reason, reason_sha256=_sha256(body.reason)),
                 authorize=lambda locked: authorize_disposition(locked, p),
             )
         except NotPermitted as exc:
@@ -417,9 +424,7 @@ def create_app(
             return respond(p, "add_note", case_id, 404, NOT_FOUND)
         if not _can_disposition(p, case):
             return forbidden(p, "add_note", case_id)
-        text = body.text.strip()
-        if not text:
-            return respond(p, "add_note", case_id, 422, {"detail": "Note text is required"})
+        text = body.text  # stored exactly as entered
         try:
             updated = store.add_note(
                 case_id, p.user_id, text, audit=audit_change(p, "add_note", case_id, note=text),
@@ -432,14 +437,16 @@ def create_app(
         return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
 
     @app.post("/cases/{case_id}/referral")
-    def referral(case_id: str, p: Caller):
+    def referral(case_id: str, body: ReferralBody, p: Caller):
         if Role.supervisor not in p.roles:
             return forbidden(p, "referral", case_id)
         if store.get(case_id) is None:
             return respond(p, "referral", case_id, 404, NOT_FOUND)
         try:
             updated = store.approve_referral(
-                case_id, p.user_id, audit=audit_change(p, "referral", case_id)
+                case_id, p.user_id, body.reason,
+                audit=audit_change(p, "referral", case_id, reason=body.reason,
+                                   reason_sha256=_sha256(body.reason)),
             )
         except InvalidTransition:
             return respond(p, "referral", case_id, 409, {

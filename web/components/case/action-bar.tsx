@@ -17,11 +17,11 @@ const TRANSITIONS: Partial<Record<CaseState, CaseState[]>> = {
   needs_follow_up: ["confirmed", "not_an_exception"],
 };
 
-const CONFIRM: PendingAction = { kind: "disposition", state: "confirmed", reason: "", label: "Confirmed" };
+const CONFIRM: PendingAction = { kind: "disposition", state: "confirmed", reason: "Confirmed", label: "Confirmed" };
 const FOLLOW_UP: PendingAction = {
   kind: "disposition",
   state: "needs_follow_up",
-  reason: "",
+  reason: "Marked for follow-up",
   label: "Marked for follow-up",
 };
 
@@ -52,6 +52,7 @@ export function ActionBar({
   onAction: (action: PendingAction) => void;
 }) {
   const [dismissing, setDismissing] = useState(false);
+  const [referring, setReferring] = useState(false);
   const blockedId = useId();
 
   const canWork = canWorkCase(me, c);
@@ -63,15 +64,15 @@ export function ActionBar({
   const canRefer = supervisor && c.state === "confirmed";
   const referralBlocked = canRefer && me.user_id === c.confirmed_by;
 
-  const keys = useRef({ canConfirm, canDismiss, canFollowUp, dismissing, onAction });
+  const keys = useRef({ canConfirm, canDismiss, canFollowUp, dismissing, referring, onAction });
   useEffect(() => {
-    keys.current = { canConfirm, canDismiss, canFollowUp, dismissing, onAction };
+    keys.current = { canConfirm, canDismiss, canFollowUp, dismissing, referring, onAction };
   });
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const k = keys.current;
-      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || k.dismissing || isTyping(e.target)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || k.dismissing || k.referring || isTyping(e.target)) return;
       // Not while a menu (e.g. Reassign) or a dialog (e.g. the "?" help) has the keys. The dismiss
       // dialog is covered by `dismissing` above and keeps its own typing.
       if (e.target instanceof Element && e.target.closest('[role="menu"], [role="dialog"], [role="alertdialog"]')) return;
@@ -129,8 +130,18 @@ export function ActionBar({
             </span>
           </Tooltip>
         ) : (
-          <Button className={TOUCH} onClick={() => onAction({ kind: "referral", label: "Referral approved" })}>Approve referral</Button>
+          <Button className={TOUCH} onClick={() => setReferring(true)}>Approve referral</Button>
         ))}
+      {canRefer && !referralBlocked && (
+        <DismissDialog
+          open={referring}
+          onOpenChange={setReferring}
+          title="Approve referral"
+          description="Record the basis for approving this referral."
+          required="A reason is required to approve a referral"
+          onSubmit={(reason) => onAction({ kind: "referral", reason, label: "Referral approved" })}
+        />
+      )}
       {canDismiss && (
         <DismissDialog
           open={dismissing}

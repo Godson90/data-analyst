@@ -12,7 +12,7 @@ const PendingContext = createContext<PendingStore | null>(null);
 
 function commit(caseId: string, a: PendingAction) {
   if (a.kind === "disposition") return disposeCase(caseId, a.state, a.reason);
-  if (a.kind === "referral") return approveReferral(caseId);
+  if (a.kind === "referral") return approveReferral(caseId, a.reason);
   return reassignCase(caseId, a.assignee);
 }
 

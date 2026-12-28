@@ -79,7 +79,15 @@ describe("<ActionBar>", () => {
     const approve = button(/^Approve referral/) as HTMLButtonElement;
     expect(approve.disabled).toBe(false);
     await userEvent.click(approve);
-    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ kind: "referral" }));
+    expect(onAction).not.toHaveBeenCalled(); // a reason is required first
+    const dialog = screen.getByRole("dialog");
+    const submit = within(dialog).getByRole("button", { name: "Approve referral" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    await userEvent.type(within(dialog).getByRole("textbox"), "Reviewed workpapers");
+    await userEvent.click(submit);
+    expect(onAction).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "referral", reason: "Reviewed workpapers" }),
+    );
   });
 
   it("shows no action buttons to oversight", () => {

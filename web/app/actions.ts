@@ -54,8 +54,8 @@ export async function disposeCase(id: string, state: CaseState, reason: string):
   return mutate(id, () => postDisposition(id, state, reason));
 }
 
-export async function approveReferral(id: string): Promise<ActionResult> {
-  return mutate(id, () => postReferral(id));
+export async function approveReferral(id: string, reason: string): Promise<ActionResult> {
+  return mutate(id, () => postReferral(id, reason));
 }
 
 export async function addNote(id: string, text: string): Promise<ActionResult> {

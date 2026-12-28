@@ -3,7 +3,7 @@ import type { CaseDetail, CaseState, Me } from "./api";
 /** A case action held back for the undo window before it is sent to the API. */
 export type PendingAction =
   | { kind: "disposition"; state: CaseState; reason: string; label: string }
-  | { kind: "referral"; label: string }
+  | { kind: "referral"; reason: string; label: string }
   | { kind: "reassign"; assignee: string; label: string };
 
 export type CommitFailure = { status: number; message: string };

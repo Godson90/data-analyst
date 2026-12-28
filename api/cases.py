@@ -290,7 +290,7 @@ class CaseStore:
         return self._mutate(case_id, audit, validate, apply, authorize)
 
     def approve_referral(
-        self, case_id: str, approver: str, audit: AuditHook | None = None,
+        self, case_id: str, approver: str, reason: str = "", audit: AuditHook | None = None,
         authorize: Authorize | None = None,
     ) -> Case:
         def validate(case: Case) -> None:
@@ -303,7 +303,7 @@ class CaseStore:
 
         def apply(conn, case: Case) -> None:
             self._record(
-                conn, case, approver, CaseState.referral_approved, "", referred_by=approver
+                conn, case, approver, CaseState.referral_approved, reason, referred_by=approver
             )
 
         return self._mutate(case_id, audit, validate, apply, authorize)

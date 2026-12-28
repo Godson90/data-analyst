@@ -30,13 +30,13 @@ describe("PendingProvider", () => {
       </PendingProvider>,
     );
     act(() => {
-      store.schedule("c1", { kind: "disposition", state: "confirmed", reason: "", label: "Confirmed" });
+      store.schedule("c1", { kind: "disposition", state: "confirmed", reason: "Confirmed", label: "Confirmed" });
     });
     expect(actions.disposeCase).not.toHaveBeenCalled();
     await act(async () => {
       window.dispatchEvent(new Event("app:navigation-start"));
     });
-    expect(actions.disposeCase).toHaveBeenCalledWith("c1", "confirmed", "");
+    expect(actions.disposeCase).toHaveBeenCalledWith("c1", "confirmed", "Confirmed");
     expect(store.hasPending()).toBe(false);
   });
 });

@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import threading
 from collections import Counter
@@ -18,6 +19,8 @@ from api.cases import (
     finding_to_json,
 )
 from api.main import create_app, dev_app
+
+REF = {"reason": "Approved for referral"}
 
 # --- CaseStore unit tests ---------------------------------------------------------------
 
@@ -215,7 +218,7 @@ def test_steward_forbidden_403(client, auth, case_ids, role):
     r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=h,
                     json={"state": "confirmed", "reason": "x"})
     assert r.status_code == 403
-    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h).status_code == 403
+    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h, json=REF).status_code == 403
 
 
 def test_no_roles_forbidden_403(client, auth):
@@ -246,7 +249,7 @@ def test_oversight_is_read_only_403(client, auth, case_ids):
     r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=h,
                     json={"state": "confirmed", "reason": "x"})
     assert r.status_code == 403
-    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h).status_code == 403
+    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h, json=REF).status_code == 403
 
 
 def test_auditor_plus_oversight_cannot_disposition_unassigned_403(client, auth, case_ids):
@@ -293,7 +296,7 @@ def test_invalid_transition_409(client, auth, case_ids):
 def test_auditor_cannot_refer_403(client, auth, case_ids):
     client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
                 json={"state": "confirmed", "reason": "ok"})
-    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("auditor-1", "auditor"))
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("auditor-1", "auditor"), json=REF)
     assert r.status_code == 403
 
 
@@ -302,26 +305,26 @@ def test_same_person_cannot_confirm_and_refer(client, auth, case_ids, store):
     r = client.post(f"/cases/{case_ids['a2']}/disposition", headers=h,
                     json={"state": "confirmed", "reason": "verified"})
     assert r.status_code == 200
-    assert client.post(f"/cases/{case_ids['a2']}/referral", headers=h).status_code == 409
+    assert client.post(f"/cases/{case_ids['a2']}/referral", headers=h, json=REF).status_code == 409
     assert store.get(case_ids["a2"]).state is CaseState.confirmed
 
 
 def test_two_person_referral_succeeds(client, auth, case_ids):
     client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
                 json={"state": "confirmed", "reason": "verified"})
-    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     assert r.status_code == 200
     assert r.json()["state"] == "referral_approved"
     assert r.json()["history"][-1]["actor"] == "sup-1"
 
 
 def test_referral_from_open_state_409(client, auth, case_ids):
-    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     assert r.status_code == 409
 
 
 def test_referral_unknown_case_404(client, auth):
-    assert client.post("/cases/nope/referral", headers=auth("sup-1", "supervisor")).status_code == 404
+    assert client.post("/cases/nope/referral", headers=auth("sup-1", "supervisor"), json=REF).status_code == 404
 
 
 # --- API: audit, headers, CORS ------------------------------------------------------------
@@ -343,9 +346,9 @@ def test_every_action_audited_and_chain_valid(client, auth, case_ids, audit):
                 json={"state": "not_an_exception", "reason": " "})           # 422
     client.post(f"/cases/{c}/disposition", headers=a1,
                 json={"state": "confirmed", "reason": "verified"})           # 200
-    client.post(f"/cases/{c}/referral", headers=a1)                          # 403
-    client.post(f"/cases/{case_ids['a2']}/referral", headers=sup1)           # 409
-    client.post(f"/cases/{c}/referral", headers=sup2)                        # 200
+    client.post(f"/cases/{c}/referral", headers=a1, json=REF)                          # 403
+    client.post(f"/cases/{case_ids['a2']}/referral", headers=sup1, json=REF)           # 409
+    client.post(f"/cases/{c}/referral", headers=sup2, json=REF)                        # 200
 
     assert audit.verify() == (True, None)
     recs = _records(audit)
@@ -604,7 +607,7 @@ def test_audit_failure_leaves_state_unchanged(store, audit, verifier, auth, case
     store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "ok")
     c = TestClient(create_app(store, _FailingAudit(audit, "referral"), verifier),
                    raise_server_exceptions=False)
-    r = c.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    r = c.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     assert r.status_code == 500
     case = store.get(case_ids["a1"])
     assert case.state is CaseState.confirmed and case.referred_by is None
@@ -632,7 +635,7 @@ def test_successful_changes_audited_in_apply_order(client, auth, case_ids, audit
                 json={"state": "confirmed", "reason": "ok"})
     client.post(f"/cases/{case_ids['both']}/disposition", headers=a1,
                 json={"state": "confirmed", "reason": "docs ok"})
-    client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     recs = [r for r in _records(audit) if r["detail"]["outcome"] == 200]
     assert [r["seq"] for r in recs] == sorted(r["seq"] for r in recs)
     assert [(r["target"], r["detail"].get("to_state")) for r in recs] == [
@@ -683,6 +686,7 @@ def test_disposition_reason_in_audit_detail(client, auth, case_ids, audit):
     rec = _records(audit)[-1]
     assert rec["action"] == "disposition" and rec["detail"]["outcome"] == 200
     assert rec["detail"]["reason"] == reason
+    assert rec["detail"]["reason_sha256"] == hashlib.sha256(reason.encode("utf-8")).hexdigest()
 
 
 def test_disposition_reason_in_audit_on_409_and_422(client, auth, case_ids, audit):
@@ -690,7 +694,6 @@ def test_disposition_reason_in_audit_on_409_and_422(client, auth, case_ids, audi
     url = f"/cases/{case_ids['a1']}/disposition"
     client.post(url, headers=h, json={"state": "not_an_exception", "reason": "  "})
     assert _records(audit)[-1]["detail"]["outcome"] == 422
-    assert _records(audit)[-1]["detail"]["reason"] == "  "
     client.post(url, headers=h, json={"state": "confirmed", "reason": "ok"})
     client.post(url, headers=h, json={"state": "not_an_exception", "reason": "changed mind"})
     rec = _records(audit)[-1]

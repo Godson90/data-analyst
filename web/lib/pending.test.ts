@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPendingStore, type CommitResult, type PendingAction } from "./pending";
 
-const CONFIRM: PendingAction = { kind: "disposition", state: "confirmed", reason: "", label: "Confirmed" };
+const CONFIRM: PendingAction = { kind: "disposition", state: "confirmed", reason: "Confirmed", label: "Confirmed" };
 const okResult = { ok: true } as CommitResult;
 
 beforeEach(() => {
@@ -83,7 +83,7 @@ describe("createPendingStore", () => {
     const commit = vi.fn(async () => okResult);
     const store = createPendingStore({ commit });
     store.schedule("c1", CONFIRM);
-    store.schedule("c2", { kind: "referral", label: "Referral approved" });
+    store.schedule("c2", { kind: "referral", reason: "ok", label: "Referral approved" });
     await store.flushAll();
     expect(commit).toHaveBeenCalledTimes(2);
     expect(store.hasPending()).toBe(false);
@@ -139,7 +139,7 @@ describe("createPendingStore", () => {
       },
     });
     store.schedule("c1", CONFIRM);
-    store.schedule("c1", { kind: "referral", label: "Referral approved" });
+    store.schedule("c1", { kind: "referral", reason: "ok", label: "Referral approved" });
     expect(store.pendingFor("c1")?.label).toBe("Referral approved");
     await store.flushAll();
     expect(order).toEqual(["Confirmed", "Referral approved"]);
