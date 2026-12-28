@@ -65,3 +65,29 @@ def test_scope_vend_emp_has_vendor_and_employee(world):
 def test_unknown_case(world):
     with pytest.raises(UnknownCase):
         load_scope(world.pool, "0" * 64)
+
+
+def test_load_scope_runs_as_mcp_reader(world, database_url):
+    """load_scope needs only the mcp_reader grants (cases.finding, src_*, documents)."""
+    import secrets
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from db.pool import make_pool
+    from scripts.provision_db_roles import provision
+
+    login, password = f"mcp_reader_t_{secrets.token_hex(4)}", secrets.token_urlsafe(24)
+    provision(database_url, login=login, member_of="mcp_reader", password=password)
+    pool = make_pool(make_conninfo(database_url, user=login, password=password), max_size=2)
+    try:
+        f = world.dup_case()
+        assert load_scope(pool, f.finding_id) == load_scope(world.pool, f.finding_id)
+        with pytest.raises(UnknownCase):
+            load_scope(pool, "no-such-case")
+    finally:
+        pool.close()
+        with psycopg.connect(database_url, autocommit=True) as conn:
+            conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(login)))
+            conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))

@@ -100,11 +100,15 @@ def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: 
     parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args()
     secret = secret_from_env()  # refuses to start without MCP_RUN_TOKEN_SECRET
-    url = os.environ.get("DATABASE_URL")
+    url = os.environ.get("MCP_DATABASE_URL")
     if not url:
-        raise SystemExit("DATABASE_URL is not set")
+        raise SystemExit("MCP_DATABASE_URL is not set (log in as the mcp_reader role)")
+    from psycopg.conninfo import make_conninfo
+
     from db.pool import make_pool
 
+    # Belt and braces: the role is read-only, and so is every session it opens.
+    url = make_conninfo(url, options="-c default_transaction_read_only=on")
     pool = make_pool(url, min_size=1, max_size=4)
     try:
         make_uvicorn_server(build_server(name, tools, pool=pool, secret=secret), args.port).run()

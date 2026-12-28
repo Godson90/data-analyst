@@ -17,6 +17,13 @@ export DATABASE_URL=postgresql://audit:audit@127.0.0.1:5433/audit_test
 .venv/bin/ruff check .
 ```
 
+## Database roles
+
+Migration 0012 creates NOLOGIN group roles `mcp_reader` (read-only, narrow grants) and `app_runtime`
+(DML, no DDL, append-only `audit_log`). Create logins with
+`MCP_PW=... python -m scripts.provision_db_roles --login mcp_dev --member-of mcp_reader --password-env MCP_PW`.
+The MCP servers read `MCP_DATABASE_URL` (the `mcp_reader` login); the API and worker keep `DATABASE_URL`.
+
 ## Run the workbench locally
 
 Dev only. Each step runs from the repo root, in order:
