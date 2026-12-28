@@ -1,8 +1,15 @@
 import threading
 import time
 
+import pytest
+
 from api.audit import AuditLog
 from db.verify_audit import run_full_verify
+
+
+@pytest.fixture(autouse=True)
+def _interval(monkeypatch):
+    monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "300")
 
 
 def _seed(log, n=4):

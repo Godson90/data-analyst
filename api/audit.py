@@ -53,6 +53,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from common.settings import SettingMissing, audit_verify_seconds
 from db.tx import current_connection
 
 LOG = logging.getLogger(__name__)
@@ -124,11 +125,6 @@ def audit_kind(actor: str, action: str, detail: dict) -> str:
     if action in CHANGE_ACTIONS and outcome in (200, 202):
         return "changes"
     return "read"
-
-
-def _verify_interval() -> float:
-    seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS") or "300")
-    return seconds if seconds > 0 else 300.0
 
 
 class AuditLog:
@@ -313,21 +309,29 @@ class AuditLog:
     def status(self) -> tuple[bool, str | None]:
         """``(verified, reason)`` for display. Outside ``APP_ENV=dev`` the chain counts as
         verified only if the out-of-process scan recorded an ok row within three scan intervals
-        (``AUDIT_FULL_VERIFY_SECONDS``, default 300); no row or an older one is unverified.
+        (``AUDIT_FULL_VERIFY_SECONDS``, required); no row, an older one, a missing setting or a
+        row written with a different interval is unverified.
         In dev this is ``verify()``."""
         if os.environ.get("APP_ENV") == "dev":
             ok, bad = self.verify()
             return ok, None if ok else f"chain broken at seq {bad}"
+        try:
+            interval = audit_verify_seconds()
+        except SettingMissing as exc:
+            return False, str(exc)
         with self._connection() as conn:
             row = conn.execute(
-                "SELECT ok, first_bad_seq, checked_at < now() - %s * interval '1 second' AS stale"
+                "SELECT ok, first_bad_seq, interval_seconds,"
+                " checked_at < now() - %s * interval '1 second' AS stale"
                 " FROM audit_verify_status WHERE id = 1",
-                (3 * _verify_interval(),),
+                (3 * interval,),
             ).fetchone()
         if row is None:
             return False, "no full verification result has been recorded"
         if not row["ok"]:
             return False, f"chain broken at seq {row['first_bad_seq']}"
+        if row["interval_seconds"] is not None and row["interval_seconds"] != interval:
+            return False, "verifier interval differs from this process"
         if row["stale"]:
             return False, "the last full verification is out of date"
         ok, bad = self.verify()

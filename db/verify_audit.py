@@ -17,21 +17,24 @@ import signal
 import threading
 
 from api.audit import AuditLog
+from common.settings import audit_verify_seconds
 from db.pool import make_pool
 
 LOG = logging.getLogger(__name__)
 
 # ok stays false once false; the first bad seq is kept; counters always refresh.
 _UPSERT = """
-INSERT INTO audit_verify_status (id, ok, first_bad_seq, rows_checked, head_seq, checked_at)
-VALUES (1, %(ok)s, %(bad)s, %(rows)s, %(head)s, now())
+INSERT INTO audit_verify_status (id, ok, first_bad_seq, rows_checked, head_seq, checked_at,
+                                interval_seconds)
+VALUES (1, %(ok)s, %(bad)s, %(rows)s, %(head)s, now(), %(interval)s)
 ON CONFLICT (id) DO UPDATE SET
     ok = audit_verify_status.ok AND EXCLUDED.ok,
     first_bad_seq = CASE WHEN audit_verify_status.ok THEN EXCLUDED.first_bad_seq
                          ELSE audit_verify_status.first_bad_seq END,
     rows_checked = EXCLUDED.rows_checked,
     head_seq = EXCLUDED.head_seq,
-    checked_at = EXCLUDED.checked_at
+    checked_at = EXCLUDED.checked_at,
+    interval_seconds = EXCLUDED.interval_seconds
 """
 
 
@@ -43,7 +46,8 @@ def run_full_verify(pool, audit: AuditLog | None = None) -> tuple[bool, int | No
     with pool.connection() as conn:
         conn.execute(
             _UPSERT,
-            {"ok": ok, "bad": bad, "rows": audit.rows_verified(), "head": head_seq},
+            {"ok": ok, "bad": bad, "rows": audit.rows_verified(), "head": head_seq,
+             "interval": audit_verify_seconds()},
         )
     if not ok:
         LOG.error("audit chain verification FAILED at seq %s", bad)

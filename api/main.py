@@ -43,6 +43,7 @@ from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitte
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
 from api.users import UserDirectory
+from common.settings import SettingMissing, audit_verify_seconds
 from db.migrate import migrate
 from db.pool import make_pool
 from db.source import load_inputs_to_db, read_manifest
@@ -182,10 +183,9 @@ def create_app(
 ) -> FastAPI:
     """Build the API. The full audit-chain scan is off here by default (it runs in the agent
     worker or ``python -m db.verify_audit``, and ``audit.verify()`` reads its stored result).
-    Set ``full_verify_seconds`` (or ``AUDIT_FULL_VERIFY_SECONDS`` > 0) to run it in-process
+    Pass ``full_verify_seconds`` > 0 to run it in-process
     from the ASGI lifespan. On shutdown the lifespan stops it and closes ``pool`` if given."""
-    if full_verify_seconds is None:
-        full_verify_seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS") or "0")
+    full_verify_seconds = full_verify_seconds or 0.0
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -638,4 +638,9 @@ def dev_app() -> FastAPI:
         raise
 
     audit = AuditLog(pool)
-    return create_app(store, audit, verifier, evidence=evidence, users=users, pool=pool)
+    try:  # dev opt-in: run the scan in this process when the setting is present
+        scan_seconds = audit_verify_seconds()
+    except SettingMissing:
+        scan_seconds = None
+    return create_app(store, audit, verifier, evidence=evidence, users=users, pool=pool,
+                      full_verify_seconds=scan_seconds)
