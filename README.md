@@ -24,6 +24,23 @@ Migration 0012 creates NOLOGIN group roles `mcp_reader` (read-only, narrow grant
 `MCP_PW=... python -m scripts.provision_db_roles --login mcp_dev --member-of mcp_reader --password-env MCP_PW`.
 The MCP servers read `MCP_DATABASE_URL` (the `mcp_reader` login); the API and worker keep `DATABASE_URL`.
 
+## Run tokens (worker to MCP servers)
+
+Each agent step gets its own ES256 run token naming the case, run, agent role and the role's tools,
+with a token id. The worker signs; the MCP servers verify with public keys only and refuse a tool
+the token does not list (`unauthorized: tool not allowed`) and any run that has finished
+(`unauthorized: run finished`).
+
+- Worker: `MCP_RUN_TOKEN_KEY_VAULT_KEY_ID` (versioned Azure Key Vault EC P-256 key id; signs with
+  `DefaultAzureCredential`; to be used in pilot and prod) or, in dev and CI only,
+  `MCP_RUN_TOKEN_SIGNING_KEY` (PEM private key). `MCP_RUN_TOKEN_TTL_SECONDS` sets the lifetime
+  (default 900, at most 3600).
+- MCP servers: `MCP_RUN_TOKEN_PUBLIC_KEYS`, JSON `{kid: public key PEM}`; two entries during a
+  rotation. A server refuses to start if `MCP_RUN_TOKEN_SIGNING_KEY` is set in its environment.
+- Dev key pair: `.venv/bin/python -m scripts.run_token_keys --out out/dev` writes the private key
+  (mode 0600, never printed) and the public-key JSON, and prints the lines to set.
+- Rotation: `docs/runbooks/run-token-rotation.md`.
+
 ## Run the workbench locally
 
 Dev only. Each step runs from the repo root, in order:

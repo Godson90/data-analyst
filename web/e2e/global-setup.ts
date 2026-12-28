@@ -83,7 +83,6 @@ export default async function globalSetup() {
     APP_ENV: "dev",
     MODEL_PROVIDER: "scripted",
     AGENT_TOOLS: "inprocess",
-    MCP_RUN_TOKEN_SECRET: "e2e-run-token-secret",
     AGENT_WORKERS: "1",
   });
   start("web", "npx", ["next", "dev", "-p", "3765"], WEB, {

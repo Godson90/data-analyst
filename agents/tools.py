@@ -1,7 +1,8 @@
 """Tool clients the agent loop calls: in-process (dev/tests) or MCP over streamable HTTP.
 
 Tool definitions are strict JSON schemas built here. None has a run-token parameter: over
-HTTP the token travels in the ``Authorization`` header, so the model never sees it.
+HTTP the token travels in the ``Authorization`` header, so the model never sees it. Each agent
+step gets its own client from ``for_role``, whose token lists only that role's tools.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
-from agents.run_token import mint, secret_from_env
+from agents.run_token import mint, signer_from_env
 from api.audit import canonical_json
 from mcp_servers import docs, ledger, vendor
 from mcp_servers.scope import load_scope
@@ -109,6 +110,8 @@ class ToolClient(Protocol):
 
     def definitions(self, role: str) -> list[dict]: ...
 
+    def for_role(self, role: str) -> ToolClient: ...
+
 
 class InProcessToolClient:
     """Calls the case-scoped tool functions directly (dev and tests only)."""
@@ -119,6 +122,9 @@ class InProcessToolClient:
 
     def definitions(self, role: str) -> list[dict]:
         return definitions(role)
+
+    def for_role(self, role: str) -> InProcessToolClient:
+        return self
 
     def call(self, tool: str, args: dict) -> dict:
         fn = _FUNCS.get(tool)
@@ -132,14 +138,26 @@ class InProcessToolClient:
 
 
 class HttpToolClient:
-    """Calls the MCP servers over streamable HTTP with the run token as a bearer header."""
+    """Calls the MCP servers over streamable HTTP with the run token as a bearer header.
 
-    def __init__(self, urls: Mapping[str, str], token: str) -> None:
+    ``mint_for_role(role)`` returns a token for this run whose tools are ``ROLE_TOOLS[role]``.
+    The client built by the caller holds no token; ``for_role`` returns one that does."""
+
+    def __init__(
+        self, urls: Mapping[str, str], mint_for_role: Callable[[str], str],
+        *, _token: str | None = None,
+    ) -> None:
         self._urls = dict(urls)
-        self._token = token
+        self._mint_for_role = mint_for_role
+        self._token = _token
 
     def definitions(self, role: str) -> list[dict]:
         return definitions(role)
+
+    def for_role(self, role: str) -> HttpToolClient:
+        if role not in ROLE_TOOLS:
+            raise ValueError(f"unknown agent role {role!r}")
+        return HttpToolClient(self._urls, self._mint_for_role, _token=self._mint_for_role(role))
 
     async def _call(self, url: str, tool: str, args: dict):
         from mcp.client import Client
@@ -151,6 +169,8 @@ class HttpToolClient:
             return await client.call_tool(tool, args)
 
     def call(self, tool: str, args: dict) -> dict:
+        if self._token is None:
+            raise RuntimeError("call for_role(role) first: a run token is minted per role")
         spec = _SPECS.get(tool)
         clean = _clean_args(args)
         if spec is None or clean is None:
@@ -158,7 +178,8 @@ class HttpToolClient:
         res = asyncio.run(self._call(self._urls[spec[0]], tool, clean))
         text = "".join(getattr(c, "text", "") for c in res.content)
         if res.is_error:
-            return {"error": "tool_error", "detail": text[:500]}
+            kind = "unauthorized" if "unauthorized: " in text else "tool_error"
+            return {"error": kind, "detail": text[:500]}
         if isinstance(res.structured_content, dict):
             return res.structured_content
         try:
@@ -170,7 +191,8 @@ class HttpToolClient:
 
 def tool_client_from_env(pool, case_id: str, run_id: str, *, allow_inprocess: bool = False):
     """``AGENT_TOOLS=http`` (default) or ``inprocess`` (only with APP_ENV=dev or when a caller,
-    such as a test, passes ``allow_inprocess``). A fresh run token is minted per client."""
+    such as a test, passes ``allow_inprocess``). Over HTTP a fresh ES256 run token, scoped to
+    the role's tools, is minted for each ``for_role`` call (once per agent step)."""
     mode = (os.environ.get("AGENT_TOOLS") or "http").strip().lower()
     if mode == "inprocess":
         if not (allow_inprocess or os.environ.get("APP_ENV") == "dev"):
@@ -183,7 +205,12 @@ def tool_client_from_env(pool, case_id: str, run_id: str, *, allow_inprocess: bo
         "vendor": os.environ.get("MCP_VENDOR_URL") or DEFAULT_URLS["vendor"],
         "docs": os.environ.get("MCP_DOCS_URL") or DEFAULT_URLS["docs"],
     }
-    return HttpToolClient(urls, mint(case_id, str(run_id), secret=secret_from_env()))
+    signer = signer_from_env()
+
+    def mint_for_role(role: str) -> str:
+        return mint(case_id, str(run_id), role, ROLE_TOOLS[role], signer=signer)
+
+    return HttpToolClient(urls, mint_for_role)
 
 
 # ---- rendering tool results for the model -------------------------------------------------

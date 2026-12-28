@@ -66,6 +66,8 @@ def run_agent(
 ) -> dict:
     cfg = agent_config(role)
     system = system_prompt(role)
+    if tools is not None:
+        tools = tools.for_role(role)  # one run token per agent step, listing the role's tools
     defs = tools.definitions(role) if tools is not None else []
     allowed = {d["name"] for d in defs}
     messages: list[dict] = [{"role": "user", "content": user_content}]

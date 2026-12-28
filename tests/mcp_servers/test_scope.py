@@ -2,34 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from agents.run_token import InvalidRunToken, mint, verify
 from mcp_servers.scope import UnknownCase, load_scope
-
-SECRET = b"unit-test-secret"
-
-
-def test_token_roundtrip():
-    tok = mint("c" * 64, "run-1", secret=SECRET, now=1000.0)
-    scope = verify(tok, secret=SECRET, now=1100.0)
-    assert (scope.case_id, scope.run_id) == ("c" * 64, "run-1")
-
-
-def test_expired_token_rejected():
-    tok = mint("c" * 64, "run-1", secret=SECRET, ttl_seconds=60, now=1000.0)
-    verify(tok, secret=SECRET, now=1059.0)
-    with pytest.raises(InvalidRunToken):
-        verify(tok, secret=SECRET, now=1060.0)
-
-
-def test_tampered_token_rejected():
-    tok = mint("c" * 64, "run-1", secret=SECRET, now=1000.0)
-    body, sig = tok.split(".")
-    other = mint("d" * 64, "run-1", secret=SECRET, now=1000.0).split(".")[0]
-    for bad in (f"{other}.{sig}", f"{body}.{sig[:-2]}AA", body, "", "a.b.c", "!!.!!"):
-        with pytest.raises(InvalidRunToken):
-            verify(bad, secret=SECRET, now=1100.0)
-    with pytest.raises(InvalidRunToken):
-        verify(tok, secret=b"another-secret", now=1100.0)
 
 
 def test_scope_from_dup_pay_case(world):

@@ -1,86 +1,257 @@
-"""Short-lived HMAC run token binding an agent run to one case.
+"""Short-lived ES256 run token binding an agent step to one case, run, role and tool list (A3).
 
-The token travels in the ``Authorization: Bearer`` header of every MCP request and is
-never a tool argument, so the model never sees it. Format: ``base64url(payload).base64url(sig)``
-where ``payload`` is canonical JSON ``{case_id, exp, run_id}`` and ``sig`` is HMAC-SHA256 of the
-encoded payload.
+The token travels in the ``Authorization: Bearer`` header of every MCP request and is never a
+tool argument, so the model never sees it. It is a compact JWS:
+
+- header ``{"alg": "ES256", "typ": "run+jwt", "kid": <key id>}``
+- claims ``{case_id, run_id, role, tools: [sorted tool names], jti, iat, exp}``
+
+Signing is asymmetric. The worker signs, with Azure Key Vault (``KeyVaultSigner``) or, in dev
+and CI, a local P-256 key (``LocalEcSigner``). Tool servers hold public keys only, looked up by
+``kid``, so several keys can be valid at once during a rotation
+(``docs/runbooks/run-token-rotation.md``). The lifetime comes from
+``MCP_RUN_TOKEN_TTL_SECONDS`` (default 900, at most 3600). The MCP wrapper also refuses a token
+whose run has finished, so a token dies with its run.
 """
 
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
-import hmac
 import json
 import os
 import time
+import uuid
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any, Protocol
 
-SECRET_ENV = "MCP_RUN_TOKEN_SECRET"
+import jwt
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+ALG = "ES256"
+TYP = "run+jwt"
+TTL_ENV = "MCP_RUN_TOKEN_TTL_SECONDS"
+SIGNING_KEY_ENV = "MCP_RUN_TOKEN_SIGNING_KEY"
+KEY_VAULT_KEY_ID_ENV = "MCP_RUN_TOKEN_KEY_VAULT_KEY_ID"
+PUBLIC_KEYS_ENV = "MCP_RUN_TOKEN_PUBLIC_KEYS"
+DEFAULT_TTL = 900
+MAX_TTL = 3600
+CLOCK_SKEW = 30  # seconds a token's iat may be ahead of the verifier's clock
+CLAIMS = ("case_id", "run_id", "role", "tools", "jti", "iat", "exp")
 
 
 class InvalidRunToken(Exception):
-    """The token is malformed, forged, tampered with or expired."""
+    """The token is malformed, forged, tampered with, expired or signed by an unknown key."""
 
 
 @dataclass(frozen=True)
 class RunScope:
     case_id: str
     run_id: str
+    role: str
+    tools: frozenset[str]
+    jti: str
 
 
-def secret_from_env() -> bytes:
-    value = os.environ.get(SECRET_ENV)
-    if not value:
-        raise RuntimeError(f"{SECRET_ENV} is not set")
-    return value.encode("utf-8")
+class TokenSigner(Protocol):
+    kid: str
+
+    def sign(self, signing_input: bytes) -> bytes:
+        """ES256 signature of ``signing_input``: raw 64-byte r||s."""
+        ...
 
 
 def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def _unb64(text: str) -> bytes:
+def _json(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def key_thumbprint(public_key: ec.EllipticCurvePublicKey) -> str:
+    """RFC 7638 JWK thumbprint of a P-256 public key: the local signer's ``kid``."""
+    nums = public_key.public_numbers()
+    jwk = {"crv": "P-256", "kty": "EC", "x": _b64(nums.x.to_bytes(32, "big")),
+           "y": _b64(nums.y.to_bytes(32, "big"))}
+    return _b64(hashlib.sha256(_json(jwk)).digest())
+
+
+def _p256(key: Any, what: str) -> None:
+    if not (isinstance(key, ec.EllipticCurvePrivateKey | ec.EllipticCurvePublicKey)
+            and isinstance(key.curve, ec.SECP256R1)):
+        # A wrong key is a bad configuration value, hence ValueError.
+        raise ValueError(f"{what} must be a P-256 (secp256r1) EC key")  # noqa: TRY004
+
+
+class LocalEcSigner:
+    """Signs with a P-256 private key held in memory (dev and CI only)."""
+
+    def __init__(self, private_pem: bytes, kid: str) -> None:
+        try:
+            key = serialization.load_pem_private_key(private_pem, password=None)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("run-token signing key is not a readable PEM private key") from exc
+        _p256(key, "run-token signing key")
+        if not kid:
+            raise ValueError("a key id is required")
+        self._key = key
+        self.kid = kid
+
+    def sign(self, signing_input: bytes) -> bytes:
+        der = self._key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+        r, s = utils.decode_dss_signature(der)
+        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+class KeyVaultSigner:
+    """Signs with an Azure Key Vault EC P-256 key; the private key never leaves the vault.
+
+    ``key_id`` is the versioned key identifier (``https://<vault>.vault.azure.net/keys/<name>/
+    <version>``) and is used as the token's ``kid``, so each key version is its own kid."""
+
+    def __init__(self, key_id: str, credential: Any) -> None:
+        from azure.keyvault.keys.crypto import CryptographyClient, SignatureAlgorithm
+
+        if not key_id:
+            raise ValueError("a Key Vault key id is required")
+        self.kid = key_id
+        self._alg = SignatureAlgorithm.es256
+        self._client = CryptographyClient(key_id, credential)
+
+    def sign(self, signing_input: bytes) -> bytes:
+        digest = hashlib.sha256(signing_input).digest()
+        sig = self._client.sign(self._alg, digest).signature
+        if not isinstance(sig, bytes | bytearray) or len(sig) != 64:
+            raise RuntimeError("Key Vault returned an unexpected ES256 signature")
+        return bytes(sig)
+
+
+def run_token_ttl() -> int:
+    """``MCP_RUN_TOKEN_TTL_SECONDS``: default 900; must be an integer in 1..3600."""
+    raw = os.environ.get(TTL_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_TTL
     try:
-        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-    except (binascii.Error, ValueError) as exc:
-        raise InvalidRunToken("malformed token") from exc
+        ttl = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{TTL_ENV} must be an integer number of seconds") from exc
+    if not 0 < ttl <= MAX_TTL:
+        raise ValueError(f"{TTL_ENV} must be between 1 and {MAX_TTL}")
+    return ttl
 
 
-def _sign(secret: bytes, body: str) -> bytes:
-    return hmac.new(secret, body.encode("ascii"), hashlib.sha256).digest()
+def signer_from_env() -> TokenSigner:
+    """Key Vault when ``MCP_RUN_TOKEN_KEY_VAULT_KEY_ID`` is set, else the local PEM key in
+    ``MCP_RUN_TOKEN_SIGNING_KEY``; neither is an error."""
+    key_id = (os.environ.get(KEY_VAULT_KEY_ID_ENV) or "").strip()
+    if key_id:
+        from azure.identity import DefaultAzureCredential
+
+        return KeyVaultSigner(key_id, DefaultAzureCredential())
+    pem = os.environ.get(SIGNING_KEY_ENV)
+    if pem and pem.strip():
+        key = serialization.load_pem_private_key(pem.strip().encode("ascii"), password=None)
+        _p256(key, "run-token signing key")
+        return LocalEcSigner(pem.strip().encode("ascii"), key_thumbprint(key.public_key()))
+    raise RuntimeError(f"set {KEY_VAULT_KEY_ID_ENV} or {SIGNING_KEY_ENV} to sign run tokens")
+
+
+def public_keys_from_env() -> dict[str, ec.EllipticCurvePublicKey]:
+    """``MCP_RUN_TOKEN_PUBLIC_KEYS``: JSON ``{kid: public key PEM}``, at least one key."""
+    raw = os.environ.get(PUBLIC_KEYS_ENV)
+    if not raw:
+        raise RuntimeError(f"{PUBLIC_KEYS_ENV} is not set")
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{PUBLIC_KEYS_ENV} is not valid JSON") from exc
+    if not isinstance(data, dict) or not data:
+        raise RuntimeError(f"{PUBLIC_KEYS_ENV} must be a non-empty JSON object {{kid: pem}}")
+    keys: dict[str, ec.EllipticCurvePublicKey] = {}
+    for kid, pem in data.items():
+        if not kid or not isinstance(pem, str):
+            raise RuntimeError(f"{PUBLIC_KEYS_ENV}: each entry must map a kid to a PEM string")
+        try:
+            key = serialization.load_pem_public_key(pem.encode("ascii"))
+            _p256(key, f"public key {kid!r}")
+        except (ValueError, TypeError, UnicodeEncodeError) as exc:
+            raise RuntimeError(f"{PUBLIC_KEYS_ENV}: key {kid!r} is not a P-256 public key") \
+                from exc
+        keys[kid] = key
+    return keys
 
 
 def mint(
-    case_id: str, run_id: str, *, secret: bytes, ttl_seconds: int = 900, now: float | None = None
+    case_id: str,
+    run_id: str,
+    role: str,
+    tools: Iterable[str],
+    *,
+    signer: TokenSigner,
+    ttl_seconds: int | None = None,
+    now: float | None = None,
 ) -> str:
-    exp = int((time.time() if now is None else now) + ttl_seconds)
-    payload = json.dumps(
-        {"case_id": case_id, "exp": exp, "run_id": run_id},
-        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-    )
-    body = _b64(payload.encode("utf-8"))
-    return f"{body}.{_b64(_sign(secret, body))}"
+    ttl = run_token_ttl() if ttl_seconds is None else int(ttl_seconds)
+    if not 0 < ttl <= MAX_TTL:
+        raise ValueError(f"run-token TTL must be between 1 and {MAX_TTL} seconds")
+    iat = int(time.time() if now is None else now)
+    claims = {
+        "case_id": case_id, "run_id": str(run_id), "role": role, "tools": sorted(set(tools)),
+        "jti": uuid.uuid4().hex, "iat": iat, "exp": iat + ttl,
+    }
+    header = {"alg": ALG, "typ": TYP, "kid": signer.kid}
+    signing_input = f"{_b64(_json(header))}.{_b64(_json(claims))}"
+    sig = signer.sign(signing_input.encode("ascii"))
+    if len(sig) != 64:
+        raise RuntimeError("ES256 signature must be 64 bytes (r||s)")
+    return f"{signing_input}.{_b64(sig)}"
 
 
-def verify(token: str, *, secret: bytes, now: float | None = None) -> RunScope:
-    if not isinstance(token, str) or token.count(".") != 1:
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def verify(
+    token: str,
+    *,
+    public_keys: Mapping[str, ec.EllipticCurvePublicKey],
+    now: float | None = None,
+) -> RunScope:
+    if not isinstance(token, str) or token.count(".") != 2:
         raise InvalidRunToken("malformed token")
-    body, sig = token.split(".")
     try:
-        body.encode("ascii")
-    except UnicodeEncodeError as exc:
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError as exc:
         raise InvalidRunToken("malformed token") from exc
-    if not hmac.compare_digest(_sign(secret, body), _unb64(sig)):
-        raise InvalidRunToken("bad signature")
-    try:
-        payload = json.loads(_unb64(body))
-        case_id, run_id, exp = payload["case_id"], payload["run_id"], payload["exp"]
-    except (ValueError, KeyError, TypeError) as exc:
-        raise InvalidRunToken("malformed token") from exc
-    if not (isinstance(case_id, str) and isinstance(run_id, str) and isinstance(exp, int | float)):
+    if header.get("alg") != ALG or header.get("typ") != TYP:
         raise InvalidRunToken("malformed token")
-    if (time.time() if now is None else now) >= exp:
+    kid = header.get("kid")
+    key = public_keys.get(kid) if isinstance(kid, str) else None
+    if key is None:
+        raise InvalidRunToken("unknown key")
+    try:
+        claims = jwt.decode(
+            token, key, algorithms=[ALG],
+            # exp and iat are checked below against ``now``; presence is required here.
+            options={"require": list(CLAIMS), "verify_exp": False, "verify_iat": False,
+                     "verify_nbf": False, "verify_aud": False, "verify_iss": False},
+        )
+    except jwt.InvalidSignatureError as exc:
+        raise InvalidRunToken("bad signature") from exc
+    except jwt.PyJWTError as exc:
+        raise InvalidRunToken("malformed token") from exc
+    case_id, run_id, role = claims["case_id"], claims["run_id"], claims["role"]
+    tools, jti, iat, exp = claims["tools"], claims["jti"], claims["iat"], claims["exp"]
+    if not (all(isinstance(v, str) and v for v in (case_id, run_id, role, jti))
+            and isinstance(tools, list) and all(isinstance(t, str) for t in tools)
+            and _is_int(iat) and _is_int(exp) and 0 < exp - iat <= MAX_TTL):
+        raise InvalidRunToken("malformed token")
+    t = time.time() if now is None else now
+    if iat > t + CLOCK_SKEW:
+        raise InvalidRunToken("token not yet valid")
+    if t >= exp:
         raise InvalidRunToken("token expired")
-    return RunScope(case_id=case_id, run_id=run_id)
+    return RunScope(case_id=case_id, run_id=run_id, role=role, tools=frozenset(tools), jti=jti)

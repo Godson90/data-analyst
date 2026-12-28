@@ -1,0 +1,338 @@
+"""ES256 run tokens: scoped to case, run, role and tools; short-lived; verified by kid (A3)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import typing
+from pathlib import Path
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+from agents import run_token
+from agents.run_token import (
+    InvalidRunToken,
+    KeyVaultSigner,
+    LocalEcSigner,
+    mint,
+    public_keys_from_env,
+    run_token_ttl,
+    signer_from_env,
+    verify,
+)
+
+CASE = "c" * 64
+TOOLS = ("list_documents", "get_payment")
+
+
+def _pair(kid: str = "k1"):
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    return LocalEcSigner(pem, kid), key.public_key()
+
+
+def _pub_pem(pub) -> str:
+    return pub.public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    ).decode("ascii")
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+@pytest.fixture
+def keys():
+    signer, pub = _pair()
+    return signer, {"k1": pub}
+
+
+def test_roundtrip_carries_role_tools_and_jti(keys):
+    signer, pubs = keys
+    tok = mint(CASE, "run-1", "triage", TOOLS, signer=signer, ttl_seconds=600, now=1000.0)
+    header = jwt.get_unverified_header(tok)
+    assert header == {"alg": "ES256", "typ": "run+jwt", "kid": "k1"}
+    claims = json.loads(_unb64(tok.split(".")[1]))
+    assert set(claims) == {"case_id", "run_id", "role", "tools", "jti", "iat", "exp"}
+    assert claims["tools"] == sorted(TOOLS)
+    assert (claims["iat"], claims["exp"]) == (1000, 1600)
+    assert len(claims["jti"]) == 32 and int(claims["jti"], 16) >= 0
+    scope = verify(tok, public_keys=pubs, now=1100.0)
+    assert (scope.case_id, scope.run_id, scope.role) == (CASE, "run-1", "triage")
+    assert scope.tools == frozenset(TOOLS)
+    assert scope.jti == claims["jti"]
+    other = mint(CASE, "run-1", "triage", TOOLS, signer=signer, ttl_seconds=600, now=1000.0)
+    assert verify(other, public_keys=pubs, now=1100.0).jti != scope.jti
+
+
+def test_signature_is_raw_r_s(keys):
+    signer, _ = keys
+    assert len(signer.sign(b"abc")) == 64
+
+
+def test_expired_token_rejected(keys):
+    signer, pubs = keys
+    tok = mint(CASE, "run-1", "triage", TOOLS, signer=signer, ttl_seconds=60, now=1000.0)
+    verify(tok, public_keys=pubs, now=1059.0)
+    with pytest.raises(InvalidRunToken, match="expired"):
+        verify(tok, public_keys=pubs, now=1060.0)
+
+
+def test_token_issued_in_the_future_rejected(keys):
+    signer, pubs = keys
+    tok = mint(CASE, "run-1", "triage", TOOLS, signer=signer, ttl_seconds=60, now=2000.0)
+    with pytest.raises(InvalidRunToken):
+        verify(tok, public_keys=pubs, now=1000.0)
+
+
+def test_scope_fields_cannot_be_changed(keys):
+    """Wrong case, run, role or tools: any edit to the payload breaks the signature."""
+    signer, pubs = keys
+    tok = mint(CASE, "run-1", "triage", TOOLS, signer=signer, now=1000.0)
+    head, body, sig = tok.split(".")
+    claims = json.loads(_unb64(body))
+    for field, value in (
+        ("case_id", "d" * 64), ("run_id", "run-2"), ("role", "vendor"),
+        ("tools", sorted([*TOOLS, "read_document"])), ("exp", claims["exp"] + 3600),
+    ):
+        forged = _b64(json.dumps({**claims, field: value}).encode())
+        with pytest.raises(InvalidRunToken):
+            verify(f"{head}.{forged}.{sig}", public_keys=pubs, now=1100.0)
+    for bad in (f"{head}.{body}.{sig[:-4]}AAAA", f"{head}.{body}", "", "a.b.c", "!!.!!.!!", 7):
+        with pytest.raises(InvalidRunToken):
+            verify(bad, public_keys=pubs, now=1100.0)
+
+
+def test_token_signed_by_another_key_rejected(keys):
+    _, pubs = keys
+    stranger, _ = _pair("k1")  # same kid, different key
+    tok = mint(CASE, "run-1", "triage", TOOLS, signer=stranger, now=1000.0)
+    with pytest.raises(InvalidRunToken):
+        verify(tok, public_keys=pubs, now=1100.0)
+
+
+def _claims(now=1000):
+    return {"case_id": CASE, "run_id": "run-1", "role": "triage", "tools": sorted(TOOLS),
+            "jti": "a" * 32, "iat": now, "exp": now + 600}
+
+
+def test_alg_none_rejected(keys):
+    _, pubs = keys
+    head = _b64(json.dumps({"alg": "none", "typ": "run+jwt", "kid": "k1"}).encode())
+    body = _b64(json.dumps(_claims()).encode())
+    for tok in (f"{head}.{body}.", f"{head}.{body}"):
+        with pytest.raises(InvalidRunToken):
+            verify(tok, public_keys=pubs, now=1100.0)
+
+
+def test_hs256_with_public_key_as_secret_rejected(keys):
+    _, pubs = keys
+    secret = _pub_pem(pubs["k1"]).encode()
+    head = _b64(json.dumps({"alg": "HS256", "typ": "run+jwt", "kid": "k1"}).encode())
+    body = _b64(json.dumps(_claims()).encode())
+    sig = _b64(hmac.new(secret, f"{head}.{body}".encode(), hashlib.sha256).digest())
+    with pytest.raises(InvalidRunToken):
+        verify(f"{head}.{body}.{sig}", public_keys=pubs, now=1100.0)
+
+
+def test_wrong_typ_rejected(keys):
+    signer, pubs = keys
+    head = _b64(json.dumps({"alg": "ES256", "typ": "JWT", "kid": "k1"}).encode())
+    body = _b64(json.dumps(_claims()).encode())
+    sig = _b64(signer.sign(f"{head}.{body}".encode()))
+    with pytest.raises(InvalidRunToken):
+        verify(f"{head}.{body}.{sig}", public_keys=pubs, now=1100.0)
+
+
+def test_missing_or_mistyped_claims_rejected(keys):
+    signer, pubs = keys
+    head = _b64(json.dumps({"alg": "ES256", "typ": "run+jwt", "kid": "k1"}).encode())
+    good = _claims()
+    variants = [{k: v for k, v in good.items() if k != drop} for drop in good]
+    variants += [{**good, "tools": "get_payment"}, {**good, "tools": [1]},
+                 {**good, "role": 3}, {**good, "jti": ""}, {**good, "exp": "never"},
+                 {**good, "exp": good["iat"] + 3601}]
+    for claims in variants:
+        body = _b64(json.dumps(claims).encode())
+        sig = _b64(signer.sign(f"{head}.{body}".encode()))
+        with pytest.raises(InvalidRunToken):
+            verify(f"{head}.{body}.{sig}", public_keys=pubs, now=1100.0)
+
+
+def test_unknown_kid_rejected(keys):
+    _, pubs = keys
+    other, _ = _pair("k2")
+    tok = mint(CASE, "run-1", "triage", TOOLS, signer=other, now=1000.0)
+    with pytest.raises(InvalidRunToken, match="unknown key"):
+        verify(tok, public_keys=pubs, now=1100.0)
+
+
+def test_rotation_with_two_keys():
+    old, old_pub = _pair("2026-12")
+    new, new_pub = _pair("2027-01")
+    both = {"2026-12": old_pub, "2027-01": new_pub}
+    t_old = mint(CASE, "run-1", "triage", TOOLS, signer=old, now=1000.0)
+    t_new = mint(CASE, "run-1", "triage", TOOLS, signer=new, now=1000.0)
+    assert verify(t_old, public_keys=both, now=1100.0).run_id == "run-1"
+    assert verify(t_new, public_keys=both, now=1100.0).run_id == "run-1"
+    with pytest.raises(InvalidRunToken, match="unknown key"):  # old key removed after max TTL
+        verify(t_old, public_keys={"2027-01": new_pub}, now=1100.0)
+
+
+def test_ttl_config_bounds(monkeypatch):
+    monkeypatch.delenv("MCP_RUN_TOKEN_TTL_SECONDS", raising=False)
+    assert run_token_ttl() == 900
+    for ok in ("1", "60", "3600"):
+        monkeypatch.setenv("MCP_RUN_TOKEN_TTL_SECONDS", ok)
+        assert run_token_ttl() == int(ok)
+    for bad in ("0", "-5", "3601", "86400", "abc", "1.5"):
+        monkeypatch.setenv("MCP_RUN_TOKEN_TTL_SECONDS", bad)
+        with pytest.raises(ValueError):
+            run_token_ttl()
+
+
+def test_mint_uses_configured_ttl_and_refuses_long_ttl(keys, monkeypatch):
+    signer, _ = keys
+    monkeypatch.setenv("MCP_RUN_TOKEN_TTL_SECONDS", "120")
+    tok = mint(CASE, "run-1", "triage", TOOLS, signer=signer, now=1000.0)
+    assert json.loads(_unb64(tok.split(".")[1]))["exp"] == 1120
+    for bad in (0, -1, 3601):
+        with pytest.raises(ValueError):
+            mint(CASE, "run-1", "triage", TOOLS, signer=signer, ttl_seconds=bad, now=1000.0)
+
+
+def test_local_signer_refuses_other_curves_and_rsa():
+    p384 = ec.generate_private_key(ec.SECP384R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption())
+    with pytest.raises(ValueError):
+        LocalEcSigner(p384, "k")
+    with pytest.raises(ValueError):
+        LocalEcSigner(b"not a pem", "k")
+
+
+class _FakeSignResult:
+    def __init__(self, signature: bytes):
+        self.signature = signature
+
+
+class _FakeCryptographyClient:
+    """Stands in for azure.keyvault.keys.crypto.CryptographyClient: signs a digest with a
+    local key and returns the raw r||s signature, as Key Vault does for ES256."""
+
+    instances: typing.ClassVar[list] = []
+    key = ec.generate_private_key(ec.SECP256R1())
+
+    def __init__(self, key_id, credential, **kwargs):
+        self.key_id, self.credential = key_id, credential
+        self.digests: list[bytes] = []
+        _FakeCryptographyClient.instances.append(self)
+
+    def sign(self, algorithm, digest):
+        from azure.keyvault.keys.crypto import SignatureAlgorithm
+
+        assert algorithm == SignatureAlgorithm.es256
+        assert len(digest) == 32
+        self.digests.append(digest)
+        der = self.key.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+        r, s = utils.decode_dss_signature(der)
+        return _FakeSignResult(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+
+
+def test_key_vault_signer_produces_tokens_verify_accepts(monkeypatch):
+    import azure.keyvault.keys.crypto as kv
+
+    monkeypatch.setattr(kv, "CryptographyClient", _FakeCryptographyClient)
+    key_id = "https://audit-kv.vault.azure.net/keys/run-token/0123456789abcdef"
+    cred = object()
+    signer = KeyVaultSigner(key_id, cred)
+    assert signer.kid == key_id
+    client = _FakeCryptographyClient.instances[-1]
+    assert (client.key_id, client.credential) == (key_id, cred)
+    tok = mint(CASE, "run-1", "vendor", ("vendor_record",), signer=signer, now=1000.0)
+    head, body, _ = tok.split(".")
+    assert client.digests == [hashlib.sha256(f"{head}.{body}".encode()).digest()]
+    pubs = {key_id: _FakeCryptographyClient.key.public_key()}
+    scope = verify(tok, public_keys=pubs, now=1100.0)
+    assert (scope.role, scope.tools) == ("vendor", frozenset({"vendor_record"}))
+
+
+def test_key_vault_signer_rejects_bad_signature_length(monkeypatch):
+    import azure.keyvault.keys.crypto as kv
+
+    class Short(_FakeCryptographyClient):
+        def sign(self, algorithm, digest):
+            return _FakeSignResult(b"\x01" * 70)
+
+    monkeypatch.setattr(kv, "CryptographyClient", Short)
+    signer = KeyVaultSigner("https://x.vault.azure.net/keys/k/v1", object())
+    with pytest.raises(RuntimeError):
+        mint(CASE, "run-1", "triage", TOOLS, signer=signer, now=1000.0)
+
+
+def test_signer_from_env(monkeypatch):
+    key = ec.generate_private_key(ec.SECP256R1())
+    pub = key.public_key()
+    pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode("ascii")
+    for name in ("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", "MCP_RUN_TOKEN_SIGNING_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(RuntimeError):
+        signer_from_env()
+    monkeypatch.setenv("MCP_RUN_TOKEN_SIGNING_KEY", pem)
+    local = signer_from_env()
+    assert isinstance(local, LocalEcSigner)
+    assert local.kid == run_token.key_thumbprint(pub)
+    tok = mint(CASE, "run-1", "triage", TOOLS, signer=local, now=1000.0)
+    assert verify(tok, public_keys={local.kid: pub}, now=1100.0).role == "triage"
+
+    import azure.identity
+    import azure.keyvault.keys.crypto as kv
+
+    monkeypatch.setattr(kv, "CryptographyClient", _FakeCryptographyClient)
+    monkeypatch.setattr(azure.identity, "DefaultAzureCredential", lambda: "cred")
+    monkeypatch.setenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", "https://x.vault.azure.net/keys/k/v2")
+    remote = signer_from_env()  # Key Vault wins over a local key
+    assert isinstance(remote, KeyVaultSigner)
+    assert _FakeCryptographyClient.instances[-1].credential == "cred"
+
+
+def test_public_keys_from_env(monkeypatch):
+    _, a = _pair()
+    _, b = _pair()
+    monkeypatch.delenv("MCP_RUN_TOKEN_PUBLIC_KEYS", raising=False)
+    with pytest.raises(RuntimeError):
+        public_keys_from_env()
+    monkeypatch.setenv("MCP_RUN_TOKEN_PUBLIC_KEYS",
+                       json.dumps({"old": _pub_pem(a), "new": _pub_pem(b)}))
+    keys = public_keys_from_env()
+    assert set(keys) == {"old", "new"}
+    assert keys["old"].public_numbers() == a.public_numbers()
+    for bad in ("{}", "[]", "not json", json.dumps({"k": "not a pem"}),
+                json.dumps({"k": 5})):
+        monkeypatch.setenv("MCP_RUN_TOKEN_PUBLIC_KEYS", bad)
+        with pytest.raises(RuntimeError):
+            public_keys_from_env()
+    rsa_priv = ec.generate_private_key(ec.SECP384R1())
+    monkeypatch.setenv("MCP_RUN_TOKEN_PUBLIC_KEYS",
+                       json.dumps({"k": _pub_pem(rsa_priv.public_key())}))
+    with pytest.raises(RuntimeError):
+        public_keys_from_env()
+
+
+def test_no_shared_secret_remains():
+    assert not hasattr(run_token, "secret_from_env")
+    assert "MCP_RUN_TOKEN_SECRET" not in Path(run_token.__file__).read_text(encoding="utf-8")
