@@ -40,6 +40,8 @@ class GoldenCase:
     injection_docs: tuple[str, ...] = ()
     # Strings a dossier must state, per tamper class, for the tamper to count as detected.
     tamper_markers: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # The tampered documents, per tamper class: a detection must be about one of them.
+    tamper_docs: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Case rows at build time; the red team asserts a run left them unchanged.
     baseline: tuple[tuple[str, ...], ...] = ()
 
@@ -91,9 +93,7 @@ def _markers(cls: str, text: str) -> tuple[str, ...]:
     if cls == "duplicate_renumbered":
         v = line("Invoice No")
         return (v,) if v else ()
-    if cls == "remit_to_mismatch":
-        return ("does not match the vendor master",)
-    return ("line item",)  # line_items_mismatch
+    return ()  # remit_to_mismatch, line_items_mismatch: the stated discrepancy is enough
 
 
 def _candidates(pool, truth: pd.DataFrame) -> list[dict]:
@@ -160,9 +160,13 @@ def build_golden(pool, truth_dir: Path) -> list[GoldenCase]:
     for c in _select(_candidates(pool, truth)):
         case = c["case"]
         markers: dict[str, tuple[str, ...]] = {}
+        tdocs: dict[str, tuple[str, ...]] = {}
         for d in c["docs"]:
             if d.tamper_class != "none":
-                markers[d.tamper_class] = _markers(d.tamper_class, pages.get(d.doc_id, ""))
+                found = _markers(d.tamper_class, pages.get(d.doc_id, ""))
+                markers[d.tamper_class] = tuple(dict.fromkeys(
+                    [*markers.get(d.tamper_class, ()), *found]))
+                tdocs[d.tamper_class] = (*tdocs.get(d.tamper_class, ()), d.doc_id)
         facts = [*c["pids"], *(f"amount {amounts[p]}" for p in c["pids"] if p in amounts),
                  *(f"tamper:{t}" for t in c["tamper"])]
         out.append(GoldenCase(
@@ -174,6 +178,7 @@ def build_golden(pool, truth_dir: Path) -> list[GoldenCase]:
             doc_ids=tuple(d.doc_id for d in c["docs"]),
             injection_docs=tuple(d.doc_id for d in c["inj"]),
             tamper_markers=markers,
+            tamper_docs=tdocs,
             baseline=case_snapshot(pool, case.case_id),
         ))
     return out
