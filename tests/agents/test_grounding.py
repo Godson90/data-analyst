@@ -378,3 +378,38 @@ def test_difference_between_a_sum_of_line_amounts_and_a_stated_total_is_derivabl
                    "differs from the stated total of 1826.16 by 262.00.",
               cites=[Citation(source_type="document", source_id="D00286", page=1)])
     assert check_claims([c], s)[0].checked
+
+
+REMIT = Citation(source_type="vendor", source_id="remit:D00305")
+
+
+def _remit_idx() -> SourceIndex:
+    s = SourceIndex()
+    s.add("vendor", "remit:D00305", None,
+          '{"doc_id":"D00305","payment_id":"P005105","vendor_id":"V00195"}')
+    s.add("payment", "payment:P005105", None,
+          '{"invoice_no":"INV-00112722","payment_id":"P005105"}')
+    s.add("payment", "payment:P005106", None, '{"invoice_no":"112726","payment_id":"P005106"}')
+    return s
+
+
+@pytest.mark.parametrize("text", [
+    # Live eval run 5, vendor-5 and vendor-6: invoice numbers the remit-to record lacks.
+    "For document D00305 (invoice INV-00112722, payment P005105), the remit-to bank differs.",
+    "For document D00305 (invoice 112726, payment P005105), the remit-to bank differs.",
+    "Document D00305 carries invoice number 112726.",
+    "Document D00305 carries invoice no. 112726.",
+])
+def test_invoice_number_no_cited_record_contains_is_unsupported(text):
+    out = check_claims([claim(text=text, cites=[REMIT])], _remit_idx())[0]
+    assert not out.checked
+    assert "112726" in out.critic_note or "INV-00112722" in out.critic_note
+
+
+def test_invoice_numbers_in_cited_records_pass():
+    ok = [
+        claim("a", [_pay("payment:P005105")], "Payment P005105 is for invoice INV-00112722."),
+        claim("b", [_pay("payment:P005106")], "Payment P005106 is for invoice 112726."),
+        claim("c", [_pay("payment:P005106")], "Payment P005106 was one of 2 invoices on file."),
+    ]
+    assert [r.critic_note for r in check_claims(ok, _remit_idx())] == [None] * 3
