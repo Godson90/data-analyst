@@ -95,20 +95,25 @@ def make_uvicorn_server(server: MCPServer, port: int) -> uvicorn.Server:
     return uvicorn.Server(uvicorn.Config(app, host=HOST, port=port, log_level="warning"))
 
 
+def mcp_dsn(env: Mapping[str, str]) -> str:
+    """The MCP servers' DSN: ``MCP_DATABASE_URL`` (the mcp_reader login), forced read-only."""
+    from psycopg.conninfo import make_conninfo
+
+    url = env.get("MCP_DATABASE_URL")
+    if not url:
+        raise SystemExit("MCP_DATABASE_URL is not set (log in as the mcp_reader role)")
+    # Belt and braces: the role is read-only, and so is every session it opens.
+    return make_conninfo(url, options="-c default_transaction_read_only=on")
+
+
 def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: int) -> None:
     parser = argparse.ArgumentParser(description=f"{name} MCP server (read-only, case-scoped)")
     parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args()
     secret = secret_from_env()  # refuses to start without MCP_RUN_TOKEN_SECRET
-    url = os.environ.get("MCP_DATABASE_URL")
-    if not url:
-        raise SystemExit("MCP_DATABASE_URL is not set (log in as the mcp_reader role)")
-    from psycopg.conninfo import make_conninfo
-
+    url = mcp_dsn(os.environ)
     from db.pool import make_pool
 
-    # Belt and braces: the role is read-only, and so is every session it opens.
-    url = make_conninfo(url, options="-c default_transaction_read_only=on")
     pool = make_pool(url, min_size=1, max_size=4)
     try:
         make_uvicorn_server(build_server(name, tools, pool=pool, secret=secret), args.port).run()

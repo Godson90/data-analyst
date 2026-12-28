@@ -91,3 +91,14 @@ def test_load_scope_runs_as_mcp_reader(world, database_url):
         with psycopg.connect(database_url, autocommit=True) as conn:
             conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(login)))
             conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+
+def test_mcp_dsn_requires_url_and_forces_read_only():
+    from mcp_servers.common import mcp_dsn
+
+    with pytest.raises(SystemExit):
+        mcp_dsn({})
+    with pytest.raises(SystemExit):
+        mcp_dsn({"DATABASE_URL": "postgresql://u:p@h/db"})  # the API's URL is not accepted
+    dsn = mcp_dsn({"MCP_DATABASE_URL": "postgresql://u:p@h/db"})
+    assert "default_transaction_read_only=on" in dsn

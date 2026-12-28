@@ -56,8 +56,41 @@ def _refused(url: str, statement: str) -> None:
         "CREATE TABLE x (a int)",
     ],
 )
-def test_mcp_reader_refused(make_login, statement):
-    _refused(make_login("mcp_reader"), statement)
+def test_mcp_reader_refused_by_privileges(make_login, statement):
+    """The read-only flag is session-overridable, so prove the grants themselves refuse."""
+    url = make_login("mcp_reader")
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute("SET default_transaction_read_only = off")
+        with pytest.raises(InsufficientPrivilege):
+            conn.execute(statement)
+
+
+def test_mcp_reader_session_is_read_only_by_default(make_login):
+    url = make_login("mcp_reader")
+    with psycopg.connect(url, autocommit=True) as conn, pytest.raises(ReadOnlySqlTransaction):
+        conn.execute("CREATE TEMP TABLE t (a int)")
+
+
+def test_mcp_reader_holds_no_write_or_create_privilege(pg_pool):
+    with pg_pool.connection() as conn:
+        tables = [
+            r["tablename"]
+            for r in conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                "AND (tablename LIKE 'src\\_%' OR tablename IN ('documents', 'document_pages'))"
+            )
+        ]
+        assert tables
+        for t in tables:
+            row = conn.execute(
+                "SELECT has_table_privilege('mcp_reader', %s, 'INSERT,UPDATE,DELETE,TRUNCATE') AS w",
+                (t,),
+            ).fetchone()
+            assert row["w"] is False, t
+        row = conn.execute(
+            "SELECT has_schema_privilege('mcp_reader', 'public', 'CREATE') AS c"
+        ).fetchone()
+        assert row["c"] is False
 
 
 def test_mcp_reader_allowed(make_login, clean_db):
