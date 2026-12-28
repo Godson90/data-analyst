@@ -28,7 +28,6 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -291,7 +290,11 @@ def create_app(
         action = endpoint.__name__ if endpoint is not None else "invalid_request"
         target = audit_target(_path_target(request))
         audit.append(p.user_id, action, target, {"outcome": 422})
-        return await request_validation_exception_handler(request, exc)
+        # Never echo the submitted value (FastAPI's default includes it as "input"): it may
+        # hold characters that cannot be encoded in the response, and reasons are free text.
+        errors = [{k: v for k, v in e.items() if k not in ("input", "ctx")}
+                  for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
     @app.get("/cases")
     def list_cases(p: Caller):
