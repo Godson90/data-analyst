@@ -322,6 +322,17 @@ def test_budget_exceeded_fails_run_without_dossier(world, checkpointer):  # noqa
     assert failed[0]["detail"] == {"outcome": 200, "run_id": run_id, "error": "budget exceeded"}
 
 
+def test_kill_switch_fails_run_cleanly_without_retry(world, checkpointer):  # noqa: F811
+    from agents.kill_switch import set_model_calls
+
+    f = _case(world, docs=True)
+    job = _start_run(world.pool, f.finding_id)
+    set_model_calls(world.pool, AuditLog(world.pool), enabled=False, actor="a", reason="stop")
+    run_dossier(job, _deps(world.pool, checkpointer, scripted.oracle))  # does not raise
+    assert _run(world.pool, f.finding_id)["error"] == "model calls are disabled"
+    assert _dossiers(world.pool, job.payload["run_id"]) == []
+
+
 def test_lifecycle_audit_kinds(world, checkpointer):  # noqa: F811
     f = _case(world, docs=True)
     job = _start_run(world.pool, f.finding_id)

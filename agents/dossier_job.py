@@ -8,7 +8,12 @@ import logging
 from psycopg.types.json import Jsonb
 
 from agents.agent_loop import AgentLoopLimit
-from agents.gateway import BudgetExceeded, DailyCapReached, ModelRefusal
+from agents.gateway import (
+    BudgetExceeded,
+    DailyCapReached,
+    ModelCallsDisabled,
+    ModelRefusal,
+)
 from agents.pipeline import PipelineDeps, build_graph, run_input
 from agents.providers import ReplayMiss
 from agents.queue import Job
@@ -23,6 +28,7 @@ MAX_ATTEMPTS = 3
 TERMINAL: tuple[tuple[type[Exception], str], ...] = (
     (BudgetExceeded, "budget exceeded"),
     (DailyCapReached, "daily cap reached"),
+    (ModelCallsDisabled, "model calls are disabled"),
     (ModelRefusal, "model declined the request"),
     (ReplayMiss, "recording missing"),
     (AgentLoopLimit, "agent did not finish"),

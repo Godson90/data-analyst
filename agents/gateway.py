@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 from psycopg.types.json import Jsonb
 
+from agents.kill_switch import model_calls_enabled
 from agents.providers import (
     ModelRequest,
     ModelResponse,
@@ -72,6 +73,10 @@ class DailyCapReached(Exception):
 
 
 class ModelRefusal(Exception):
+    pass
+
+
+class ModelCallsDisabled(Exception):
     pass
 
 
@@ -182,6 +187,10 @@ class Gateway:
                 self._audit.append(f"agent:{req.role}", "model_call", case_id, detail)
 
     def call(self, run_id, case_id: str, req: ModelRequest) -> ModelResponse:
+        enabled, _ = model_calls_enabled(self._pool)
+        if not enabled:
+            self._record_failure(run_id, case_id, req, Outcome.kill_switch)
+            raise ModelCallsDisabled(f"model calls are disabled (run {run_id})")
         used = self._run_tokens(run_id)
         if used >= self._run_budget:
             self._record_failure(run_id, case_id, req, Outcome.budget_denied)

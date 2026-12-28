@@ -36,6 +36,7 @@ from pydantic import BaseModel, Field, field_validator
 from agents.gateway import daily_tokens_used, utc_today
 from agents.queue import ActiveJobExists, enqueue
 from api import dossier as dossier_db
+from api import settings_api
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
 from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitted
@@ -56,7 +57,7 @@ NOT_FOUND = {"detail": "Case not found"}
 SOURCE_LOAD_LOCK_ID = 7262002  # serializes first-start source load + case seeding
 LOG = logging.getLogger(__name__)
 CASE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
-FIXED_TARGETS = frozenset({"cases", "users", "stats", "audit", "me"})  # non-case audit targets
+FIXED_TARGETS = frozenset({"cases", "users", "stats", "audit", "me", "model-calls"})  # non-case audit targets
 SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -545,6 +546,8 @@ def create_app(
         return respond(p, "read_run_steps", case_id, 200, jsonable_encoder(steps),
                        run_id=run_uuid, count=len(steps))
 
+    settings_api.register(app, pool=pool, audit=audit, caller=Caller, respond=respond,
+                          forbidden=forbidden, no_pool=no_pool, internal_error=internal_error)
     return app
 
 
