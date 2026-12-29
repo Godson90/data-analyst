@@ -8,7 +8,7 @@ import { stateLabel } from "@/lib/format";
 import type { QueueFilter } from "@/lib/queue";
 import { cn } from "@/lib/utils";
 
-const STATES = ["open", "needs_follow_up", "confirmed", "referral_approved", "not_an_exception"];
+const STATES = ["open", "needs_follow_up", "confirmed", "referral_pending_second", "referral_approved", "not_an_exception"];
 
 function toggle(list: string[] | undefined, value: string): string[] | undefined {
   const cur = list ?? [];

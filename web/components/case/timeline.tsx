@@ -7,6 +7,7 @@ const STATE_EVENT: Record<string, string> = {
   confirmed: "Confirmed",
   not_an_exception: "Marked not an exception",
   needs_follow_up: "Marked for follow-up",
+  referral_pending_second: "Referral approved (first sign-off)",
   referral_approved: "Referral approved",
 };
 

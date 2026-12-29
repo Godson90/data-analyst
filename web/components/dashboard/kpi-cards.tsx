@@ -43,7 +43,8 @@ export function ConfirmRateKpi({ totals }: { totals: Stats["totals"] }) {
 }
 
 export function ReferralsKpi({ totals }: { totals: Stats["totals"] }) {
-  const confirmed = totals.by_state.confirmed + totals.by_state.referral_approved;
+  const confirmed =
+    totals.by_state.confirmed + (totals.by_state.referral_pending_second ?? 0) + totals.by_state.referral_approved;
   return (
     <p>
       <span className={BIG}>{totals.referrals_approved}</span>{" "}

@@ -1,10 +1,18 @@
 import type { CaseDetail, CaseState, Me } from "./api";
 
 /** A case action held back for the undo window before it is sent to the API. */
-export type PendingAction =
-  | { kind: "disposition"; state: CaseState; reason: string; label: string }
-  | { kind: "referral"; reason: string; label: string }
-  | { kind: "reassign"; assignee: string; label: string };
+export type PendingAction = (
+  | { kind: "disposition"; state: CaseState; reason: string }
+  | { kind: "referral"; reason: string }
+  | { kind: "reassign"; assignee: string }
+) & {
+  label: string;
+  /** The independence statement for this case must list the parties checked. */
+  partiesRequired?: boolean;
+};
+
+/** Mirrors api/main.py PARTIES_REQUIRED_RULES. */
+export const partiesRequired = (ruleId: string): boolean => ruleId === "VEND_EMP";
 
 export type CommitFailure = { status: number; message: string };
 export type CommitResult = { ok: true; case: CaseDetail } | ({ ok: false } & CommitFailure);
@@ -131,7 +139,12 @@ export function applyPending(c: CaseDetail, actions: PendingAction[], actor: str
     if (a.kind === "disposition") {
       out = { ...out, state: a.state, confirmed_by: a.state === "confirmed" ? actor : out.confirmed_by };
     } else if (a.kind === "referral") {
-      out = { ...out, state: "referral_approved", referred_by: actor };
+      // Two supervisors sign off: the first moves the case to pending_second, the second approves it.
+      const approvals = [...(out.referral_approvals ?? []), { approver: actor, created_at: new Date().toISOString() }];
+      out =
+        out.state === "referral_pending_second"
+          ? { ...out, state: "referral_approved", referred_by: actor, referral_approvals: approvals }
+          : { ...out, state: "referral_pending_second", referral_approvals: approvals };
     } else {
       out = { ...out, assignees: [a.assignee] };
     }

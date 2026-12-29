@@ -2,9 +2,23 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CaseDetail, Me, UserInfo } from "@/lib/api";
-import { ActionBar, REFERRAL_BLOCKED } from "./action-bar";
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
-afterEach(cleanup);
+import { toast } from "sonner";
+import {
+  ActionBar,
+  AWAITING_SECOND,
+  REFERRAL_BLOCKED,
+  REFERRAL_FIRST_SIGNED,
+  REFERRAL_NOTES_OPEN,
+  REFERRAL_VERIFIED,
+} from "./action-bar";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
 
 const ID = "a".repeat(64);
 
@@ -86,8 +100,92 @@ describe("<ActionBar>", () => {
     await userEvent.type(within(dialog).getByRole("textbox"), "Reviewed workpapers");
     await userEvent.click(submit);
     expect(onAction).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "referral", reason: "Reviewed workpapers" }),
+      expect.objectContaining({ kind: "referral", reason: "Reviewed workpapers", label: "Referral approved (first sign-off)" }),
     );
+  });
+
+  const blockedText = (name: RegExp) => {
+    const approve = button(name) as HTMLButtonElement;
+    expect(approve.disabled).toBe(true);
+    return document.getElementById(approve.getAttribute("aria-describedby")!)?.textContent;
+  };
+
+  it("shows Awaiting second sign-off and lets a different supervisor give it", async () => {
+    const onAction = vi.fn();
+    const c = makeCase({
+      state: "referral_pending_second",
+      confirmed_by: "auditor-1",
+      referral_approvals: [{ approver: "supervisor-1", created_at: "2026-12-28T10:00:00Z" }],
+    });
+    render(<ActionBar case={c} me={sup2} users={users} onAction={onAction} />);
+    expect(screen.getByText(AWAITING_SECOND)).toBeTruthy();
+    expect(AWAITING_SECOND).toBe("Awaiting second sign-off");
+    const approve = button(/^Approve referral/) as HTMLButtonElement;
+    expect(approve.disabled).toBe(false);
+    await userEvent.click(approve);
+    const dialog = screen.getByRole("dialog");
+    await userEvent.type(within(dialog).getByRole("textbox"), "Second review done");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Approve referral" }));
+    expect(onAction).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "referral", reason: "Second review done", label: "Referral approved" }),
+    );
+  });
+
+  it("blocks the supervisor who gave the first sign-off from giving the second", () => {
+    const c = makeCase({
+      state: "referral_pending_second",
+      confirmed_by: "auditor-1",
+      referral_approvals: [{ approver: "supervisor-1", created_at: "2026-12-28T10:00:00Z" }],
+    });
+    render(<ActionBar case={c} me={sup1} users={users} onAction={vi.fn()} />);
+    expect(screen.getByText(AWAITING_SECOND)).toBeTruthy();
+    expect(blockedText(/^Approve referral/)).toBe(REFERRAL_FIRST_SIGNED);
+  });
+
+  it("blocks a supervisor who verified a claim on the case", () => {
+    const c = makeCase({ state: "confirmed", confirmed_by: "auditor-1" });
+    render(<ActionBar case={c} me={sup2} users={users} verifiers={["supervisor-2"]} onAction={vi.fn()} />);
+    expect(blockedText(/^Approve referral/)).toBe(REFERRAL_VERIFIED);
+  });
+
+  it("blocks the referral while a review note is open", () => {
+    const c = makeCase({
+      state: "confirmed",
+      confirmed_by: "auditor-1",
+      review_notes: [
+        { id: 1, run_id: null, author: "supervisor-1", body: "Check", created_at: "x", resolution: null, resolved_by: null, resolved_at: null },
+      ],
+    });
+    render(<ActionBar case={c} me={sup2} users={users} onAction={vi.fn()} />);
+    expect(blockedText(/^Approve referral/)).toBe(REFERRAL_NOTES_OPEN);
+  });
+
+  it("offers Export workpaper when there is a dossier and downloads through the same-origin route", async () => {
+    const f = vi.fn(async () => new Response(JSON.stringify({ detail: "No dossier for this case" }), { status: 404 }));
+    vi.stubGlobal("fetch", f);
+    render(<ActionBar case={makeCase()} me={auditor1} users={users} hasDossier onAction={vi.fn()} />);
+    await userEvent.click(button(/^Export workpaper/)!);
+    expect(f).toHaveBeenCalledWith(`/api/cases/${ID}/export`, expect.anything());
+    expect(toast.error).toHaveBeenCalledWith("No dossier for this case");
+    cleanup();
+    render(<ActionBar case={makeCase()} me={auditor1} users={users} onAction={vi.fn()} />);
+    expect(button(/^Export workpaper/)).toBeNull();
+  });
+
+  it("saves the zip under the route's filename", async () => {
+    const blob = new Blob(["PK"], { type: "application/zip" });
+    const res = new Response(blob, { headers: { "Content-Disposition": 'attachment; filename="case-aaaaaaaaaaaa-20261229T101500Z.zip"' } });
+    vi.stubGlobal("fetch", vi.fn(async () => res));
+    const createObjectURL = vi.fn(() => "blob:x");
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL, revokeObjectURL: vi.fn() }));
+    const clicked: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      clicked.push(this.download);
+    });
+    render(<ActionBar case={makeCase()} me={auditor1} users={users} hasDossier onAction={vi.fn()} />);
+    await userEvent.click(button(/^Export workpaper/)!);
+    await vi.waitFor(() => expect(clicked).toEqual(["case-aaaaaaaaaaaa-20261229T101500Z.zip"]));
+    click.mockRestore();
   });
 
   it("shows no action buttons to oversight", () => {

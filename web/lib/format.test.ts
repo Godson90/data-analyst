@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { formatMoney, safeMoney, shortIds, stateLabel, timeAgo } from "./format";
+import type { Citation } from "./api";
+import { chipLabel, formatMoney, safeMoney, shortIds, stateLabel, timeAgo } from "./format";
 
 describe("formatMoney", () => {
   it("groups thousands and pads cents", () => {
@@ -43,6 +44,9 @@ describe("stateLabel", () => {
     expect(stateLabel("referral_approved")).toBe("Referral approved");
     expect(stateLabel("flagged")).toBe("Flagged");
   });
+  it("names the two-supervisor middle state", () => {
+    expect(stateLabel("referral_pending_second")).toBe("Awaiting second sign-off");
+  });
 });
 
 describe("shortIds", () => {
@@ -74,5 +78,57 @@ describe("timeAgo", () => {
   });
   it("shows a dash for an unparseable timestamp", () => {
     expect(timeAgo("not a date", now)).toBe("—");
+  });
+});
+
+describe("chipLabel", () => {
+  const cite = (over: Record<string, unknown>) => ({ source_type: "payment", source_id: "payment:P000123", ...over }) as unknown as Citation;
+  const HOSTILE = [
+    "<img src=x onerror=alert(1)>",
+    "javascript:alert(1)",
+    '" onmouseover="x',
+    "A".repeat(10_000),
+    "D00001\u202Egpj.exe",
+    "",
+  ];
+
+  it("reads Payment P000123 for a payment citation, not the raw source id", () => {
+    expect(chipLabel(cite({}))).toBe("Payment P000123");
+  });
+
+  it("labels each known type and keeps other ids as they are", () => {
+    expect(chipLabel(cite({ source_type: "vendor", source_id: "V00156" }))).toBe("Vendor V00156");
+    expect(chipLabel(cite({ source_type: "document", source_id: "D00007", page: 2 }))).toBe("Document D00007 p.2");
+    expect(chipLabel(cite({ source_type: "employee_match", source_id: "E0042" }))).toBe("Employee match E0042");
+    expect(chipLabel(cite({ source_type: "exclusion", source_id: "V00156" }))).toBe("Exclusion V00156");
+    expect(chipLabel(cite({ source_type: "finding", source_id: "f-1" }))).toBe("Finding f-1");
+    expect(chipLabel(cite({ source_type: "vendor", source_id: "remit:D00001" }))).toBe("Vendor remit:D00001");
+  });
+
+  it("reads source for an unknown or hostile source type", () => {
+    for (const t of [...HOSTILE, "toString", "__proto__", 7, null]) {
+      expect(chipLabel(cite({ source_type: t, source_id: "V00156" }))).toBe("source V00156");
+    }
+  });
+
+  it("reads invalid id for any id outside the safe pattern", () => {
+    for (const id of [...HOSTILE, "A".repeat(65), "P 1", 123, null, undefined]) {
+      expect(chipLabel(cite({ source_type: "vendor", source_id: id }))).toBe("Vendor invalid id");
+    }
+    expect(chipLabel(cite({ source_id: "A".repeat(64) }))).toBe(`Payment ${"A".repeat(64)}`);
+  });
+
+  it("adds a page only for a positive integer", () => {
+    expect(chipLabel(cite({ source_type: "document", source_id: "D00007", page: 3 }))).toBe("Document D00007 p.3");
+    for (const page of [0, -1, 1.5, "2", "<b>", Number.NaN, Infinity, 1e300, null]) {
+      expect(chipLabel(cite({ source_type: "document", source_id: "D00007", page }))).toBe("Document D00007");
+    }
+  });
+
+  it("never carries a hostile payload through to the label", () => {
+    for (const bad of HOSTILE) {
+      const label = chipLabel(cite({ source_type: bad, source_id: bad, page: bad, quote: bad }));
+      expect(label).toBe("source invalid id");
+    }
   });
 });

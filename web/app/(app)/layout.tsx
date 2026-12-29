@@ -1,4 +1,5 @@
 import { connection } from "next/server";
+import { IndependenceProvider } from "@/components/case/independence-dialog";
 import { PendingProvider } from "@/components/case/pending-provider";
 import { Freshness } from "@/components/shell/freshness";
 import { AppSidebar } from "@/components/shell/app-sidebar";
@@ -76,15 +77,17 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   const [count, dev] = await Promise.all([openCount(me), devSwitcher(session.devUser)]);
 
   return (
-    <PendingProvider>
-      <Freshness />
-      <SidebarProvider>
-        <AppSidebar displayName={me.display_name} roles={me.roles} openCount={count} />
-        <div className="flex min-w-0 flex-1 flex-col">
-          <Header devSwitcher={dev} />
-          {children}
-        </div>
-      </SidebarProvider>
-    </PendingProvider>
+    <IndependenceProvider>
+      <PendingProvider>
+        <Freshness />
+        <SidebarProvider>
+          <AppSidebar displayName={me.display_name} roles={me.roles} openCount={count} />
+          <div className="flex min-w-0 flex-1 flex-col">
+            <Header devSwitcher={dev} />
+            {children}
+          </div>
+        </SidebarProvider>
+      </PendingProvider>
+    </IndependenceProvider>
   );
 }

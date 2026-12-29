@@ -32,7 +32,7 @@ export type NavSection = { label: string; items: NavItem[] };
 /** The nav a set of roles can see. The API enforces access; this only hides dead ends. */
 export function navSections(roles: readonly string[]): NavSection[] {
   const has = (r: string) => roles.includes(r);
-  const readsAll = has("supervisor") || has("oversight");
+  const readsAll = has("supervisor") || has("oversight") || has("qa");
   const work: NavItem[] = [
     { id: "dashboard", label: "Dashboard", href: "/", icon: LayoutDashboardIcon },
     ...(has("auditor") || has("supervisor")

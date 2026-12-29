@@ -38,11 +38,13 @@ describe("donutData", () => {
       "open",
       "needs_follow_up",
       "confirmed",
+      "referral_pending_second",
       "referral_approved",
       "not_an_exception",
     ]);
-    expect(d.map((x) => x.count)).toEqual([14, 0, 5, 0, 2]);
+    expect(d.map((x) => x.count)).toEqual([14, 0, 5, 0, 0, 2]);
     expect(d[1].label).toBe("Follow-up");
+    expect(d[3].label).toBe("Awaiting second sign-off");
   });
 });
 

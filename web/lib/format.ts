@@ -1,3 +1,5 @@
+import type { Citation } from "./api";
+
 const MONEY_RE = /^(-)?(\d+)(?:\.(\d*))?$/;
 
 /** Format a decimal string as US dollars using string arithmetic only (no float math). */
@@ -40,7 +42,10 @@ export function safeMoney(s: string): string {
   }
 }
 
+const STATE_NAMES: Record<string, string> = { referral_pending_second: "Awaiting second sign-off" };
+
 export function stateLabel(s: string): string {
+  if (Object.hasOwn(STATE_NAMES, s)) return STATE_NAMES[s];
   const words = s.replace(/_/g, " ").trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
@@ -76,4 +81,45 @@ export function timeAgo(iso: string, now: Date = new Date()): string {
   const hours = Math.floor(mins / 60);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.floor(hours / 24)}d ago`;
+}
+
+const SOURCE_TYPE_LABELS: Record<Citation["source_type"], string> = {
+  payment: "Payment",
+  vendor: "Vendor",
+  employee_match: "Employee match",
+  exclusion: "Exclusion",
+  document: "Document",
+  finding: "Finding",
+};
+
+/** The only shape of citation id that is ever shown or used to build a link. */
+export const SAFE_SOURCE_ID = /^[A-Za-z0-9:_-]{1,64}$/;
+
+/** The citation's source type if it is one of the known ones, else null. */
+export function knownSourceType(t: unknown): Citation["source_type"] | null {
+  return typeof t === "string" && Object.hasOwn(SOURCE_TYPE_LABELS, t) ? (t as Citation["source_type"]) : null;
+}
+
+/** The citation's id if it matches SAFE_SOURCE_ID, else null. */
+export function safeSourceId(id: unknown): string | null {
+  return typeof id === "string" && SAFE_SOURCE_ID.test(id) ? id : null;
+}
+
+/** A positive integer page, else null. */
+export function safePage(page: unknown): number | null {
+  return typeof page === "number" && Number.isSafeInteger(page) && page > 0 ? page : null;
+}
+
+/**
+ * A citation chip's visible text, built only from a known source type, an id matching
+ * SAFE_SOURCE_ID and an integer page: "Payment P000123", "Document D00007 p.2". An unknown
+ * type reads "source" and a bad id "invalid id", so model text never reaches the label.
+ */
+export function chipLabel(c: Citation): string {
+  const type = knownSourceType(c.source_type);
+  let id = safeSourceId(c.source_id);
+  // Payment ids carry their type as a prefix (`payment:P000123`); show it once.
+  if (id && type && id.startsWith(`${type}:`) && id.length > type.length + 1) id = id.slice(type.length + 1);
+  const page = safePage(c.page);
+  return `${type ? SOURCE_TYPE_LABELS[type] : "source"} ${id ?? "invalid id"}${page ? ` p.${page}` : ""}`;
 }

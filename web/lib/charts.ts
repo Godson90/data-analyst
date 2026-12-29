@@ -6,6 +6,7 @@ export const STATE_ORDER: CaseState[] = [
   "open",
   "needs_follow_up",
   "confirmed",
+  "referral_pending_second",
   "referral_approved",
   "not_an_exception",
 ];
@@ -14,6 +15,7 @@ const STATE_LABELS: Record<CaseState, string> = {
   open: "Open",
   needs_follow_up: "Follow-up",
   confirmed: "Confirmed",
+  referral_pending_second: "Awaiting second sign-off",
   referral_approved: "Referral approved",
   not_an_exception: "Not an exception",
 };

@@ -55,7 +55,20 @@ function CopyId({ id }: { id: string }) {
  * Breadcrumb, title, meta line and actions. Shows the case as it will be once any
  * action still in its undo window is saved.
  */
-export function CaseHeader({ case: fetched, me, users }: { case: CaseDetail; me: Me; users: UserInfo[] }) {
+export function CaseHeader({
+  case: fetched,
+  me,
+  users,
+  verifiers,
+  hasDossier,
+}: {
+  case: CaseDetail;
+  me: Me;
+  users: UserInfo[];
+  /** Users who verified a claim on the case's dossier. */
+  verifiers?: string[];
+  hasDossier?: boolean;
+}) {
   const store = usePendingStore();
   const c = applyPending(fetched, store.actionsFor(fetched.case_id), me.user_id);
   const names = new Map(users.map((u) => [u.user_id, u.display_name]));
@@ -107,7 +120,7 @@ export function CaseHeader({ case: fetched, me, users }: { case: CaseDetail; me:
           </p>
           <CopyId id={c.case_id} />
         </div>
-        <ActionBar case={c} me={me} users={users} onAction={act} />
+        <ActionBar case={c} me={me} users={users} verifiers={verifiers} hasDossier={hasDossier} onAction={act} />
       </div>
     </header>
   );

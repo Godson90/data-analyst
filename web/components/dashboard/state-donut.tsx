@@ -9,6 +9,7 @@ const COLORS: Record<CaseState, string> = {
   open: "var(--chart-1)",
   needs_follow_up: "var(--chart-3)",
   confirmed: "var(--chart-2)",
+  referral_pending_second: "color-mix(in oklch, var(--chart-2) 50%, var(--chart-4))",
   referral_approved: "var(--chart-4)",
   not_an_exception: "var(--chart-5)",
 };
