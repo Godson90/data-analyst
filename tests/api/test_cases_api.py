@@ -19,6 +19,7 @@ from api.cases import (
     finding_to_json,
 )
 from api.main import create_app, dev_app
+from tests.extracts import make_extract
 
 REF = {"reason": "Approved for referral"}
 
@@ -35,7 +36,8 @@ def test_store_builds_cases_from_findings(store, findings, case_ids):
 
 def test_store_rejects_assignment_for_unknown_case(clean_db, findings):
     with pytest.raises(ValueError):
-        CaseStore.from_findings(clean_db, findings, {"no-such-case": {"auditor-1"}})
+        CaseStore.from_findings(clean_db, findings, {"no-such-case": {"auditor-1"}},
+                                make_extract(clean_db))
 
 
 def test_finding_json_round_trip_preserves_id(findings):
@@ -47,9 +49,10 @@ def test_finding_json_round_trip_preserves_id(findings):
 def test_seed_skips_existing_cases(clean_db, findings, case_ids):
     store = CaseStore(clean_db)
     assignments = {case_ids["a1"]: {"auditor-1"}}
-    assert store.seed(findings, assignments) == 3
+    ex = make_extract(clean_db)
+    assert store.seed(findings, assignments, ex) == 3
     store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "ok")
-    assert store.seed(findings, assignments) == 0
+    assert store.seed(findings, assignments, ex) == 0
     case = store.get(case_ids["a1"])
     assert case.state is CaseState.confirmed and len(case.history) == 1
     assert case.assignees == {"auditor-1"}
@@ -118,7 +121,7 @@ def test_nul_in_body_is_422(client, auth, case_ids):
 def test_list_preserves_seed_order(clean_db, findings, auth, verifier, audit, monkeypatch):
     monkeypatch.delenv("WEB_ORIGIN", raising=False)
     rev = list(reversed(findings))
-    store = CaseStore.from_findings(clean_db, rev, {})
+    store = CaseStore.from_findings(clean_db, rev, {}, make_extract(clean_db))
     expected = [f.finding_id for f in rev]
     assert [c.case_id for c in store.list()] == expected
     c = TestClient(create_app(store, audit, verifier))
@@ -848,3 +851,28 @@ def test_case_detail_returns_extract_and_rule_parameters(dev_env):
     assert set(body["extract"]["input_sha256"]) == {"payments", "vendors", "employees",
                                                     "exclusions"}
     assert body["extract"]["input_sha256"] == dev_env.manifest["input_sha256"]
+
+
+def test_seed_requires_an_extract(clean_db, findings):
+    with pytest.raises(ValueError, match="extract_id is required"):
+        CaseStore(clean_db).seed(findings, {})
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"] == 0
+
+
+def test_every_seeded_case_has_an_extract(store, clean_db):
+    with clean_db.connection() as conn:
+        rows = conn.execute("SELECT extract_id FROM cases").fetchall()
+    assert rows and all(r["extract_id"] is not None for r in rows)
+    assert all(c.extract_id for c in store.list())
+
+
+def test_dev_app_refuses_when_no_extract_recorded(dev_env, clean_db):
+    import json as _json
+
+    manifest = _json.loads(next(Path("out/runs").glob("*/manifest.json")).read_text())
+    with clean_db.connection() as conn:
+        conn.execute("INSERT INTO src_manifest (id, manifest) VALUES (1, %s::jsonb)",
+                     (_json.dumps(manifest),))
+    with pytest.raises(RuntimeError, match="no data extract recorded"):
+        dev_app()

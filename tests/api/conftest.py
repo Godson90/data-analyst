@@ -100,6 +100,8 @@ def case_ids(findings) -> dict[str, str]:
 
 @pytest.fixture
 def store(clean_db, findings, case_ids) -> CaseStore:
+    from tests.extracts import make_extract
+
     return CaseStore.from_findings(
         clean_db,
         findings,
@@ -108,6 +110,7 @@ def store(clean_db, findings, case_ids) -> CaseStore:
             case_ids["a2"]: {"auditor-2"},
             case_ids["both"]: {"auditor-1", "auditor-2"},
         },
+        make_extract(clean_db),
     )
 
 

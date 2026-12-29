@@ -278,8 +278,10 @@ def _vendor_case_app(audit, verifier, evidence):
                 entity_key="V1", evidence_ids=("pay-1a", "pay-1b"),
                 amount_at_risk=Decimal("10.00"), reason="r", score=0.9)
     from api.cases import CaseStore
+    from tests.extracts import make_extract
 
-    store = CaseStore.from_findings(audit._pool, [f], {f.finding_id: {"auditor-1"}})
+    store = CaseStore.from_findings(audit._pool, [f], {f.finding_id: {"auditor-1"}},
+                                    make_extract(audit._pool))
     return TestClient(create_app(store, audit, verifier, evidence=evidence)), f.finding_id
 
 

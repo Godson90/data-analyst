@@ -61,10 +61,10 @@ def seed_world(pool, workdir: Path, seed: int = SEED) -> Path:
     generate_documents(data, seed=seed, out_dir=docs).to_csv(
         inp / "truth_documents.csv", index=False)
     result = run_detection(load_inputs(inp))
-    load_inputs_to_db(pool, inp, result.manifest, source="synthetic eval",
+    extract_id = load_inputs_to_db(pool, inp, result.manifest, source="synthetic eval",
                         as_of=date(2026, 1, 1), loaded_by="system:eval-loader")
     load_documents(pool, docs)
-    CaseStore.from_findings(pool, result.findings, {})
+    CaseStore.from_findings(pool, result.findings, {}, extract_id)
     return inp
 
 

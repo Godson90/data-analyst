@@ -138,10 +138,21 @@ def test_every_rule_sets_parameters_and_they_do_not_change_identity(data, tmp_pa
     for f in result.findings:
         by_rule.setdefault(f.rule_id, f)
         assert f.parameters["threshold_source"] == "configured default (synthetic)"
+        assert f.parameters["threshold_version"] == "synthetic-default-1"
     assert set(by_rule) == {"DUP_PAY", "SPLIT_PO", "VEND_EMP", "EXCL_MATCH"}
     assert by_rule["SPLIT_PO"].parameters["threshold"] == "5000.00"
     assert by_rule["SPLIT_PO"].parameters["window_days"] == "7"
     assert by_rule["DUP_PAY"].parameters["window_days"] in {"90", "14"}
+    assert by_rule["VEND_EMP"].parameters["fields_checked"] == "bank_account,address,phone"
+    assert set(by_rule["VEND_EMP"].parameters["fields_matched"].split(",")) <= {
+        "bank_account", "address", "phone"}
+    assert by_rule["EXCL_MATCH"].parameters["match"] in {
+        "TIN match", "name-only match, confirm identity"}
+    assert by_rule["EXCL_MATCH"].parameters["payments_counted"] in {
+        "on or after excluded_on", "all positive"}
+    assert by_rule["DUP_PAY"].parameters["match"] in {
+        "same invoice number", "similar invoice number (one edit)"}
+    assert by_rule["SPLIT_PO"].parameters["min_parts"] == "2"
     f = by_rule["SPLIT_PO"]
     from dataclasses import replace
     assert replace(f, parameters={"x": "y"}).finding_id == f.finding_id

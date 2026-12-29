@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pandas as pd
 
-from detection.models import THRESHOLD_SOURCE, Finding, money
+from detection.models import THRESHOLD_SOURCE, THRESHOLD_VERSION, Finding, money
 from detection.normalize import norm_digits, norm_text
 
 RULE_ID = "EXCL_MATCH"
@@ -63,6 +63,7 @@ def exclusion_match(data: dict[str, pd.DataFrame]) -> list[Finding]:
                 score=score,
                 parameters={"match": how, "payments_counted": "on or after excluded_on"
                             if has_date and not pd.isna(x["excluded_on"]) else "all positive",
-                            "threshold_source": THRESHOLD_SOURCE},
+                            "threshold_source": THRESHOLD_SOURCE,
+            "threshold_version": THRESHOLD_VERSION},
             ))
     return findings

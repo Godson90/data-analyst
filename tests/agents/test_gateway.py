@@ -42,7 +42,9 @@ def resp(tokens: int, stop="end_turn", **extra) -> ModelResponse:
 @pytest.fixture
 def case_id(clean_db):
     f = Finding("r1", "1", "vendor", "v1", ("e1",), Decimal(10), "reason text", 0.5)
-    CaseStore(clean_db).seed([f], {})
+    from tests.extracts import make_extract
+
+    CaseStore(clean_db).seed([f], {}, make_extract(clean_db))
     return f.finding_id
 
 

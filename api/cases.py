@@ -153,7 +153,10 @@ class CaseStore:
              extract_id=None) -> int:
         """Insert cases whose id is absent; return how many were inserted.
 
-        ``extract_id`` is the data extract the findings were detected from."""
+        ``extract_id`` is the data extract the findings were detected from; it is required,
+        so that every case traces to its source data."""
+        if extract_id is None:
+            raise ValueError("extract_id is required: every case must carry its data extract")
         by_id: dict[str, Finding] = {}
         for f in findings:
             if f.finding_id in by_id:

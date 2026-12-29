@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pandas as pd
 
-from detection.models import THRESHOLD_SOURCE, Finding, money
+from detection.models import THRESHOLD_SOURCE, THRESHOLD_VERSION, Finding, money
 from detection.normalize import norm_invoice
 
 RULE_ID = "DUP_PAY"
@@ -59,6 +59,7 @@ def _finding(vendor: str, grp: pd.DataFrame, score: float, near: bool,
             "window_days": str(NEAR_WINDOW_DAYS if near else window_days),
             "match": "similar invoice number (one edit)" if near else "same invoice number",
             "threshold_source": THRESHOLD_SOURCE,
+            "threshold_version": THRESHOLD_VERSION,
         },
     )
 

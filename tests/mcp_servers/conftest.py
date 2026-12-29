@@ -44,9 +44,9 @@ def world(clean_db, tmp_path):
     inp.mkdir()
     write_dataset(data, inp)
     result = run_detection(load_inputs(inp))
-    load_inputs_to_db(clean_db, inp, result.manifest, source="test", as_of=date(2026, 1, 1), loaded_by="system:test")
+    extract_id = load_inputs_to_db(clean_db, inp, result.manifest, source="test", as_of=date(2026, 1, 1), loaded_by="system:test")
     out = tmp_path / "docs"
     generate_documents(data, seed=7, out_dir=out)
     load_documents(clean_db, out)
-    CaseStore.from_findings(clean_db, result.findings, {})
+    CaseStore.from_findings(clean_db, result.findings, {}, extract_id)
     return World(clean_db, result.findings, data)

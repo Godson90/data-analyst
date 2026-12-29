@@ -668,11 +668,16 @@ def dev_app() -> FastAPI:
                     except InputMismatch as exc:
                         raise RuntimeError(
                             f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
+                extract_id = latest_extract_id(pool)
+                if extract_id is None:
+                    raise RuntimeError(
+                        "no data extract recorded: reload with python -m db.load_inputs "
+                        "or reset the dev DB")
                 _load_dev_documents(pool)
                 store = CaseStore.from_findings(
                     pool, findings,
                     _assign_round_robin([f.finding_id for f in findings], users.auditors()),
-                    extract_id=latest_extract_id(pool))
+                    extract_id=extract_id)
             finally:
                 lock_conn.execute("SELECT pg_advisory_unlock(%s)", (SOURCE_LOAD_LOCK_ID,))
                 lock_conn.commit()

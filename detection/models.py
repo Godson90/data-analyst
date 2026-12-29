@@ -11,6 +11,7 @@ from detection.language import assert_neutral
 
 _CENT = Decimal("0.01")
 THRESHOLD_SOURCE = "configured default (synthetic)"
+THRESHOLD_VERSION = "synthetic-default-1"  # bump when the configured defaults change
 
 
 def money(x: str | int | Decimal) -> Decimal:
