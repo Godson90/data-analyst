@@ -23,6 +23,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -32,9 +33,11 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field, field_validator
 
 from agents.gateway import daily_tokens_used, utc_today
+from agents.pipeline import provenance as agent_provenance
 from agents.queue import ActiveJobExists, enqueue
 from api import dossier as dossier_db
 from api import settings_api
@@ -48,7 +51,7 @@ from api.users import UserDirectory
 from common.settings import SettingMissing, audit_verify_seconds
 from db.migrate import migrate
 from db.pool import make_pool
-from db.source import load_inputs_to_db, read_manifest
+from db.source import latest_extract_id, load_inputs_to_db, read_extract, read_manifest
 from db.tx import bound
 
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
@@ -133,6 +136,7 @@ def case_json(case: Case, *, detail: bool = False, evidence: EvidenceIndex | Non
     if detail:
         body["history"] = case.history
         body["notes"] = case.notes
+        body["rule_parameters"] = dict(f.parameters)
     return body
 
 
@@ -181,6 +185,18 @@ def _principal(request: Request) -> Principal:
 
 
 Caller = Annotated[Principal, Depends(_principal)]
+
+
+def _manifest_as_of(manifest: dict) -> date:
+    """The manifest's date when it has one (``as_of`` or ``created_at``), else today."""
+    for key in ("as_of", "created_at"):
+        value = manifest.get(key)
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value[:10])
+            except ValueError:
+                continue
+    return datetime.now(UTC).date()
 
 
 def create_app(
@@ -236,6 +252,12 @@ def create_app(
         for name, value in SECURITY_HEADERS.items():
             response.headers[name] = value
         return response
+
+    def detail_json(case: Case) -> dict:
+        body = case_json(case, detail=True, evidence=evidence)
+        body["extract"] = (read_extract(pool, case.extract_id)
+                           if pool is not None and case.extract_id else None)
+        return body
 
     def respond(p: Principal, action: str, target: str, status: int, body, **extra):
         audit.append(p.user_id, action, audit_target(target), {"outcome": status, **extra})
@@ -318,7 +340,7 @@ def create_app(
         case = store.get(case_id)
         if case is None or not _can_read(p, case):
             return respond(p, "read_case", case_id, 404, NOT_FOUND)
-        return respond(p, "read_case", case_id, 200, case_json(case, detail=True, evidence=evidence))
+        return respond(p, "read_case", case_id, 200, detail_json(case))
 
     @app.post("/cases/{case_id}/disposition")
     def disposition(case_id: str, body: DispositionBody, p: Caller):
@@ -345,7 +367,7 @@ def create_app(
                            {"detail": "Transition not allowed from the current state"}, **moves)
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+        return JSONResponse(status_code=200, content=detail_json(updated))
 
     @app.get("/me")
     def read_me(p: Caller):
@@ -380,7 +402,7 @@ def create_app(
             )
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+        return JSONResponse(status_code=200, content=detail_json(updated))
 
     @app.get("/stats")
     def read_stats(p: Caller):
@@ -445,7 +467,7 @@ def create_app(
             return denied(p, "add_note", case_id, exc)
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+        return JSONResponse(status_code=200, content=detail_json(updated))
 
     @app.post("/cases/{case_id}/referral")
     def referral(case_id: str, body: ReferralBody, p: Caller):
@@ -465,7 +487,7 @@ def create_app(
                           "the person who confirmed it"})
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+        return JSONResponse(status_code=200, content=detail_json(updated))
 
     def no_pool(p: Principal, action: str, case_id: str):
         return respond(p, action, case_id, 503, {"detail": "Dossier service not configured"})
@@ -489,8 +511,9 @@ def create_app(
             with pool.connection() as conn, bound(conn):
                 job_id = enqueue(pool, "dossier", {"run_id": run_id}, case_id=case_id)
                 conn.execute(
-                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by)"
-                    " VALUES (%s, %s, %s, %s)", (run_id, case_id, job_id, p.user_id))
+                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by, provenance)"
+                    " VALUES (%s, %s, %s, %s, %s)",
+                    (run_id, case_id, job_id, p.user_id, Jsonb(agent_provenance())))
                 audit.append(p.user_id, "dossier_run_requested", audit_target(case_id),
                              {"outcome": 202, "run_id": run_id})
         except ActiveJobExists:
@@ -509,8 +532,10 @@ def create_app(
             return respond(p, "read_dossier", case_id, 404, NOT_FOUND)
         if pool is None:
             return no_pool(p, "read_dossier", case_id)
-        body = {"run": dossier_db.latest_run(pool, case_id),
-                "dossier": dossier_db.latest_dossier(pool, case_id)}
+        run = dossier_db.latest_run(pool, case_id)
+        prov = None if run is None else run.pop("provenance", None)
+        body = {"run": run, "dossier": dossier_db.latest_dossier(pool, case_id),
+                "provenance": prov}
         return respond(p, "read_dossier", case_id, 200, jsonable_encoder(body))
 
     @app.get("/cases/{case_id}/documents/{doc_id}")
@@ -636,14 +661,18 @@ def dev_app() -> FastAPI:
                         raise RuntimeError(
                             "DEV_INPUT_DIR must point at the CSVs the detection run used")
                     try:
-                        load_inputs_to_db(pool, Path(input_dir), run_manifest)
+                        load_inputs_to_db(
+                            pool, Path(input_dir), run_manifest, source="synthetic dev",
+                            as_of=_manifest_as_of(run_manifest),
+                            loaded_by="system:dev-loader")
                     except InputMismatch as exc:
                         raise RuntimeError(
                             f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
                 _load_dev_documents(pool)
                 store = CaseStore.from_findings(
                     pool, findings,
-                    _assign_round_robin([f.finding_id for f in findings], users.auditors()))
+                    _assign_round_robin([f.finding_id for f in findings], users.auditors()),
+                    extract_id=latest_extract_id(pool))
             finally:
                 lock_conn.execute("SELECT pg_advisory_unlock(%s)", (SOURCE_LOAD_LOCK_ID,))
                 lock_conn.commit()

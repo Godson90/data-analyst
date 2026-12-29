@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pandas as pd
 
-from detection.models import Finding, money
+from detection.models import THRESHOLD_SOURCE, Finding, money
 
 RULE_ID = "SPLIT_PO"
 RULE_VERSION = "1.0.0"
@@ -59,5 +59,7 @@ def split_purchases(
                         f"{threshold:,.2f} limit within {window_days} days total "
                         f"{money(total)}; requires verification"),
                 score=min(0.9, round(0.6 + 0.1 * (len(grp) - 2), 10)),
+                parameters={"threshold": str(money(threshold)), "window_days": str(window_days),
+                            "min_parts": str(min_parts), "threshold_source": THRESHOLD_SOURCE},
             ))
     return findings

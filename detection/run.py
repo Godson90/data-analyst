@@ -98,11 +98,12 @@ def write_run(result: RunResult, out_dir: Path) -> Path:
             "amount_at_risk": str(f.amount_at_risk),
             "reason": f.reason,
             "score": f.score,
+            "parameters": json.dumps(dict(f.parameters), sort_keys=True),
         }
         for f in result.findings
     ]
     cols = ["finding_id", "rule_id", "rule_version", "domain", "entity_key",
-            "evidence_ids", "amount_at_risk", "reason", "score"]
+            "evidence_ids", "amount_at_risk", "reason", "score", "parameters"]
     pd.DataFrame(rows, columns=cols).to_parquet(run_dir / "findings.parquet", index=False)
     (run_dir / "manifest.json").write_text(
         json.dumps(result.manifest, sort_keys=True, indent=2) + "\n"
@@ -122,6 +123,7 @@ def read_findings(run_dir: Path) -> list[Finding]:
             amount_at_risk=Decimal(r.amount_at_risk),
             reason=r.reason,
             score=float(r.score),
+            parameters=json.loads(getattr(r, "parameters", None) or "{}"),
         )
         for r in df.itertuples(index=False)
     ]

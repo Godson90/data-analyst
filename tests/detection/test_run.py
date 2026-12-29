@@ -130,3 +130,21 @@ def test_hostile_source_values_do_not_abort_run(data):
     for f in res.findings:
         low = f.reason.lower()
         assert "crime" not in low and "fraud" not in low and "kickback" not in low
+
+
+def test_every_rule_sets_parameters_and_they_do_not_change_identity(data, tmp_path):
+    result = run_detection(data)
+    by_rule = {}
+    for f in result.findings:
+        by_rule.setdefault(f.rule_id, f)
+        assert f.parameters["threshold_source"] == "configured default (synthetic)"
+    assert set(by_rule) == {"DUP_PAY", "SPLIT_PO", "VEND_EMP", "EXCL_MATCH"}
+    assert by_rule["SPLIT_PO"].parameters["threshold"] == "5000.00"
+    assert by_rule["SPLIT_PO"].parameters["window_days"] == "7"
+    assert by_rule["DUP_PAY"].parameters["window_days"] in {"90", "14"}
+    f = by_rule["SPLIT_PO"]
+    from dataclasses import replace
+    assert replace(f, parameters={"x": "y"}).finding_id == f.finding_id
+    run_dir = write_run(result, tmp_path / "runs")
+    back = {x.finding_id: x for x in read_findings(run_dir)}
+    assert all(back[x.finding_id].parameters == x.parameters for x in result.findings)

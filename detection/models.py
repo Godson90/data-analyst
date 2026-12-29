@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 
 from detection.language import assert_neutral
 
 _CENT = Decimal("0.01")
+THRESHOLD_SOURCE = "configured default (synthetic)"
 
 
 def money(x: str | int | Decimal) -> Decimal:
@@ -25,6 +27,8 @@ class Finding:
     amount_at_risk: Decimal
     reason: str
     score: float
+    # The thresholds and windows the rule applied; not part of the finding identity.
+    parameters: Mapping[str, str] = field(default_factory=dict, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         if not self.evidence_ids:

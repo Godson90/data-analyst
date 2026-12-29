@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
 from api.cases import CaseStore
@@ -7,7 +9,7 @@ from db.documents import load_documents
 from db.source import load_inputs_to_db
 from detection.run import load_inputs, run_detection
 from mcp_servers.scope import load_scope
-from scripts.synth import generate
+from scripts.synth import generate, write_dataset
 from scripts.synth_docs import generate_documents
 
 
@@ -40,10 +42,9 @@ def world(clean_db, tmp_path):
     data = generate(7)
     inp = tmp_path / "synth"
     inp.mkdir()
-    for name, df in data.items():
-        df.to_csv(inp / f"{name}.csv", index=False)
+    write_dataset(data, inp)
     result = run_detection(load_inputs(inp))
-    load_inputs_to_db(clean_db, inp, result.manifest)
+    load_inputs_to_db(clean_db, inp, result.manifest, source="test", as_of=date(2026, 1, 1), loaded_by="system:test")
     out = tmp_path / "docs"
     generate_documents(data, seed=7, out_dir=out)
     load_documents(clean_db, out)

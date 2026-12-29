@@ -991,3 +991,23 @@ def test_failure_sets_finished_at(world, checkpointer):  # noqa: F811
     job = _start_run(world.pool, f.finding_id)
     run_dossier(job, _deps(world.pool, checkpointer, scripted.oracle, run_budget=1))
     assert _run(world.pool, f.finding_id)["finished_at"] is not None
+
+
+def test_provenance_hashes_prompt_files(monkeypatch, tmp_path):
+    import hashlib
+    import shutil
+
+    from agents import pipeline
+
+    p = pipeline.provenance()
+    assert p["graph_version"] == pipeline.GRAPH_VERSION == "3a.1"
+    triage = (pipeline.PROMPTS / "triage.md").read_bytes()
+    assert p["prompts"]["triage"] == hashlib.sha256(triage).hexdigest()
+    assert set(p["models"]) == set(p["prompts"])
+    copy = tmp_path / "prompts"
+    shutil.copytree(pipeline.PROMPTS, copy)
+    (copy / "triage.md").write_bytes(triage + b"\nchanged\n")
+    monkeypatch.setattr(pipeline, "PROMPTS", copy)
+    q = pipeline.provenance()
+    assert q["prompts"]["triage"] != p["prompts"]["triage"]
+    assert q["prompts"]["critic"] == p["prompts"]["critic"]

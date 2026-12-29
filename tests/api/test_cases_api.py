@@ -419,11 +419,10 @@ def test_dev_app_refuses_outside_dev(monkeypatch, env):
 
 @pytest.fixture(scope="module")
 def synth_dir(tmp_path_factory):
-    from scripts.synth import generate
+    from scripts.synth import generate, write_dataset
 
     d = tmp_path_factory.mktemp("synth")
-    for name, df in generate(7).items():
-        df.to_csv(d / f"{name}.csv", index=False)
+    write_dataset(generate(7), d)
     return d
 
 
@@ -547,14 +546,13 @@ def test_seed_is_idempotent_under_concurrent_start(dev_env, clean_db):
 
 def test_dev_app_refuses_stale_source_data(dev_env):
     from detection.run import load_inputs, run_detection, write_run
-    from scripts.synth import generate
+    from scripts.synth import generate, write_dataset
 
     with TestClient(dev_app()):
         pass
     other = Path("out/synth2")
     other.mkdir()
-    for name, df in generate(8).items():
-        df.to_csv(other / f"{name}.csv", index=False)
+    write_dataset(generate(8), other)
     newer = run_detection(load_inputs(other))
     newer.manifest["started_at"] = "2999-01-01T00:00:00+00:00"
     assert newer.manifest["input_sha256"] != dev_env.manifest["input_sha256"]
@@ -837,3 +835,16 @@ def test_disposition_audit_detail_unchanged_by_hook_order(client, auth, audit, c
         "reason_sha256": hashlib.sha256(b"checked").hexdigest(),
     }
 
+
+
+def test_case_detail_returns_extract_and_rule_parameters(dev_env):
+    c = TestClient(dev_app())
+    tok = json.loads(Path("out/dev/tokens.json").read_text())["supervisor-1"]
+    h = {"Authorization": f"Bearer {tok}"}
+    case_id = c.get("/cases", headers=h).json()[0]["case_id"]
+    body = c.get(f"/cases/{case_id}", headers=h).json()
+    assert body["rule_parameters"]["threshold_source"] == "configured default (synthetic)"
+    assert body["extract"]["source"] == "synthetic dev"
+    assert set(body["extract"]["input_sha256"]) == {"payments", "vendors", "employees",
+                                                    "exclusions"}
+    assert body["extract"]["input_sha256"] == dev_env.manifest["input_sha256"]

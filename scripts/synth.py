@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -194,6 +196,29 @@ def generate(seed: int = 7, n_payments: int = 5000) -> dict[str, pd.DataFrame]:
     }
 
 
+def control_totals(data: dict[str, pd.DataFrame]) -> dict[str, dict]:
+    """Per input table: row count and, where there is an amount column, its decimal sum."""
+    out: dict[str, dict] = {}
+    for name in ("payments", "vendors", "employees", "exclusions"):
+        df = data[name]
+        total = None
+        if name == "payments":
+            amounts = [Decimal(a) for a in df["amount"].dropna()]
+            total = f"{sum(amounts, Decimal(0)):.2f}"
+        out[name] = {"rows": len(df), "amount_total": total}
+    return out
+
+
+def write_dataset(data: dict[str, pd.DataFrame], out: Path) -> None:
+    """Write every table as CSV plus ``control_totals.json`` beside them."""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, df in data.items():
+        df.to_csv(out / f"{name}.csv", index=False)
+    (out / "control_totals.json").write_text(
+        json.dumps(control_totals(data), sort_keys=True, indent=2) + "\n")
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data/synth")
@@ -203,10 +228,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="also write invoice PDFs here (and truth_documents.csv under --out)")
     args = ap.parse_args(argv)
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     data = generate(args.seed, args.payments)
-    for name, df in data.items():
-        df.to_csv(out / f"{name}.csv", index=False)
+    write_dataset(data, out)
     if args.docs_out:
         from scripts.synth_docs import generate_documents
 

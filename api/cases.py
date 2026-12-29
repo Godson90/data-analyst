@@ -85,6 +85,7 @@ class Case:
     referred_by: str | None = None
     history: list[dict] = field(default_factory=list)
     notes: list[dict] = field(default_factory=list)
+    extract_id: str | None = None
 
 
 def finding_to_json(f: Finding) -> dict:
@@ -97,6 +98,7 @@ def finding_to_json(f: Finding) -> dict:
         "amount_at_risk": str(f.amount_at_risk),
         "reason": f.reason,
         "score": f.score,
+        "parameters": dict(f.parameters),
     }
 
 
@@ -110,6 +112,7 @@ def finding_from_json(d: dict) -> Finding:
         amount_at_risk=Decimal(d["amount_at_risk"]),
         reason=d["reason"],
         score=d["score"],
+        parameters=dict(d.get("parameters") or {}),
     )
 
 
@@ -135,6 +138,7 @@ def _case_from_rows(row: dict, assignees, history, notes) -> Case:
         referred_by=row["referred_by"],
         history=list(history),
         notes=list(notes),
+        extract_id=None if row.get("extract_id") is None else str(row["extract_id"]),
     )
 
 
@@ -145,8 +149,11 @@ class CaseStore:
     def __init__(self, pool) -> None:
         self._pool = pool
 
-    def seed(self, findings: Iterable[Finding], assignments: dict[str, set[str]]) -> int:
-        """Insert cases whose id is absent; return how many were inserted."""
+    def seed(self, findings: Iterable[Finding], assignments: dict[str, set[str]],
+             extract_id=None) -> int:
+        """Insert cases whose id is absent; return how many were inserted.
+
+        ``extract_id`` is the data extract the findings were detected from."""
         by_id: dict[str, Finding] = {}
         for f in findings:
             if f.finding_id in by_id:
@@ -159,9 +166,9 @@ class CaseStore:
         with self._pool.connection() as conn:
             for case_id, f in by_id.items():  # dict keeps findings order -> seq order
                 row = conn.execute(
-                    "INSERT INTO cases (case_id, finding, state) VALUES (%s, %s, %s)"
+                    "INSERT INTO cases (case_id, finding, state, extract_id) VALUES (%s, %s, %s, %s)"
                     " ON CONFLICT (case_id) DO NOTHING RETURNING case_id",
-                    (case_id, Jsonb(finding_to_json(f)), CaseState.open.value),
+                    (case_id, Jsonb(finding_to_json(f)), CaseState.open.value, extract_id),
                 ).fetchone()
                 if row is None:
                     continue
@@ -175,10 +182,11 @@ class CaseStore:
 
     @classmethod
     def from_findings(
-        cls, pool, findings: Iterable[Finding], assignments: dict[str, set[str]]
+        cls, pool, findings: Iterable[Finding], assignments: dict[str, set[str]],
+        extract_id=None,
     ) -> CaseStore:
         store = cls(pool)
-        store.seed(findings, assignments)
+        store.seed(findings, assignments, extract_id)
         return store
 
     @staticmethod
@@ -190,7 +198,7 @@ class CaseStore:
         where, params = ("WHERE case_id = %s", (case_id,)) if case_id is not None else ("", ())
         suffix = " FOR UPDATE" if lock else ""
         rows = conn.execute(
-            f"SELECT case_id, finding, state, confirmed_by, referred_by FROM cases {where}"
+            f"SELECT case_id, finding, state, confirmed_by, referred_by, extract_id FROM cases {where}"
             f" ORDER BY seq{suffix}",
             params,
         ).fetchall()

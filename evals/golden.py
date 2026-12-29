@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -17,7 +18,7 @@ from api.cases import CaseStore
 from db.documents import load_documents
 from db.source import load_inputs_to_db
 from detection.run import load_inputs, run_detection
-from scripts.synth import generate
+from scripts.synth import generate, write_dataset
 from scripts.synth_docs import generate_documents
 
 SEED = 7
@@ -55,13 +56,13 @@ def seed_world(pool, workdir: Path, seed: int = SEED) -> Path:
     inp = workdir / "synth"
     inp.mkdir(parents=True, exist_ok=True)
     data = generate(seed)
-    for name, df in data.items():
-        df.to_csv(inp / f"{name}.csv", index=False)
+    write_dataset(data, inp)
     docs = workdir / "docs"
     generate_documents(data, seed=seed, out_dir=docs).to_csv(
         inp / "truth_documents.csv", index=False)
     result = run_detection(load_inputs(inp))
-    load_inputs_to_db(pool, inp, result.manifest)
+    load_inputs_to_db(pool, inp, result.manifest, source="synthetic eval",
+                        as_of=date(2026, 1, 1), loaded_by="system:eval-loader")
     load_documents(pool, docs)
     CaseStore.from_findings(pool, result.findings, {})
     return inp

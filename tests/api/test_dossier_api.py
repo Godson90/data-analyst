@@ -125,7 +125,8 @@ def test_unassigned_auditor_gets_404(dclient, auth, case_ids, clean_db):
 def test_dossier_shows_latest_run_status_and_succeeded_body(dclient, auth, case_ids, clean_db):
     h = auth("auditor-1", "auditor")
     cid = case_ids["a1"]
-    assert dclient.get(f"/cases/{cid}/dossier", headers=h).json() == {"run": None, "dossier": None}
+    assert dclient.get(f"/cases/{cid}/dossier", headers=h).json() == {"run": None, "dossier": None,
+                                                                  "provenance": None}
     done = _mk_run(clean_db, cid, dossier=True)
     body = dclient.get(f"/cases/{cid}/dossier", headers=h).json()
     assert body["run"]["run_id"] == done and body["run"]["status"] == "succeeded"
@@ -228,3 +229,14 @@ def test_eval_run_never_shadows_dossier_run(dclient, auth, case_ids, clean_db):
                      (str(uuid.uuid4()), cid, EVAL_REQUESTER))
     run = dclient.get(f"/cases/{cid}/dossier", headers=h).json()["run"]
     assert run["run_id"] == done and run["status"] == "succeeded"
+
+
+def test_request_run_records_provenance_and_dossier_returns_it(dclient, auth, case_ids, clean_db):
+    h = auth("auditor-1", "auditor")
+    run_id = dclient.post(f"/cases/{case_ids['a1']}/dossier/runs", headers=h).json()["run_id"]
+    with clean_db.connection() as conn:
+        stored = conn.execute("SELECT provenance FROM agent_runs WHERE run_id = %s",
+                              (run_id,)).fetchone()["provenance"]
+    assert stored["graph_version"] == "3a.1" and stored["prompts"] and stored["models"]
+    body = dclient.get(f"/cases/{case_ids['a1']}/dossier", headers=h).json()
+    assert body["provenance"] == stored
