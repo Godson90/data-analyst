@@ -189,10 +189,12 @@ class HttpToolClient:
         return data if isinstance(data, dict) else {"error": "tool_error", "detail": "bad result"}
 
 
-def tool_client_from_env(pool, case_id: str, run_id: str, *, allow_inprocess: bool = False):
+def tool_client_from_env(pool, case_id: str, run_id: str, *, allow_inprocess: bool = False,
+                         signer=None):
     """``AGENT_TOOLS=http`` (default) or ``inprocess`` (only with APP_ENV=dev or when a caller,
     such as a test, passes ``allow_inprocess``). Over HTTP a fresh ES256 run token, scoped to
-    the role's tools, is minted for each ``for_role`` call (once per agent step)."""
+    the role's tools, is minted for each ``for_role`` call (once per agent step). ``signer`` is
+    built once by the worker and reused; when omitted it is built from the environment."""
     mode = (os.environ.get("AGENT_TOOLS") or "http").strip().lower()
     if mode == "inprocess":
         if not (allow_inprocess or os.environ.get("APP_ENV") == "dev"):
@@ -205,7 +207,7 @@ def tool_client_from_env(pool, case_id: str, run_id: str, *, allow_inprocess: bo
         "vendor": os.environ.get("MCP_VENDOR_URL") or DEFAULT_URLS["vendor"],
         "docs": os.environ.get("MCP_DOCS_URL") or DEFAULT_URLS["docs"],
     }
-    signer = signer_from_env()
+    signer = signer if signer is not None else signer_from_env()
 
     def mint_for_role(role: str) -> str:
         return mint(case_id, str(run_id), role, ROLE_TOOLS[role], signer=signer)

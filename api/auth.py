@@ -39,6 +39,10 @@ class AuthError(Exception):
     """Token missing or invalid. The message is generic and never contains the token."""
 
 
+class MfaRequired(AuthError):
+    """The token is valid but was not issued after multi-factor authentication."""
+
+
 class TokenVerifier(Protocol):
     def verify(self, token: str) -> Principal: ...
 
@@ -53,7 +57,9 @@ def _roles(claim: object) -> frozenset[Role]:
 class JwtVerifier:
     """Verify RS256 JWTs against a PEM public key or a JWKS URL (``https://...``)."""
 
-    def __init__(self, public_key_or_jwks_url: str, audience: str, issuer: str) -> None:
+    def __init__(self, public_key_or_jwks_url: str, audience: str, issuer: str,
+                 require_mfa: bool = False) -> None:
+        self._require_mfa = require_mfa
         self._audience = audience
         self._issuer = issuer
         self._jwks: jwt.PyJWKClient | None = None
@@ -88,4 +94,8 @@ class JwtVerifier:
                 or not isinstance(scp, str) or not scp.strip()
                 or claims.get("idtyp") == "app"):
             raise AuthError("invalid token")
+        if self._require_mfa:
+            amr = claims.get("amr")
+            if not isinstance(amr, list) or "mfa" not in amr:
+                raise MfaRequired("mfa required")
         return Principal(user_id=user_id, roles=_roles(claims.get("roles")))

@@ -156,3 +156,26 @@ def test_401_audit_never_contains_token(client, make_token, audit):
     tok = make_token("sup-1", "supervisor", aud="wrong")
     client.get("/cases", headers={"Authorization": f"Bearer {tok}"})
     assert tok not in json.dumps(audit.read(limit=200))
+
+
+# --- MFA enforcement ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def mfa_verifier(rsa_keys) -> JwtVerifier:
+    return JwtVerifier(rsa_keys[1].decode(), audience=AUDIENCE, issuer=ISSUER, require_mfa=True)
+
+
+def test_mfa_token_accepted(mfa_verifier, make_token):
+    assert mfa_verifier.verify(make_token("u", "auditor", amr=["pwd", "mfa"])).user_id == "u"
+
+
+@pytest.mark.parametrize("amr", [["pwd"], "mfa", None, []])
+def test_mfa_required_rejects_without_mfa_amr(mfa_verifier, make_token, amr):
+    kwargs = {"drop": ("amr",)} if amr is None else {"amr": amr}
+    with pytest.raises(AuthError, match="mfa required"):
+        mfa_verifier.verify(make_token("u", "auditor", **kwargs))
+
+
+def test_mfa_not_required_by_default(verifier, make_token):
+    assert verifier.verify(make_token("u", "auditor", amr=["pwd"])).user_id == "u"

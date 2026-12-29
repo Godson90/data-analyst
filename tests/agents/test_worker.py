@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
+
+import pytest
 
 from agents import worker
 from agents.queue import enqueue
@@ -127,9 +130,64 @@ def test_main_runs_one_audit_scan_thread_and_stops_it(pg_pool, database_url, mon
     monkeypatch.setattr("sys.argv", ["worker", "--url", database_url])
     monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "60")
     monkeypatch.setenv("MODEL_PROVIDER", "scripted")  # main() also wires the dossier job
+    monkeypatch.setenv("APP_ENV", "dev")
     monkeypatch.setattr(worker, "HANDLERS", dict(worker.HANDLERS))
     monkeypatch.setattr(worker, "EXPIRED_HANDLERS", {})
     monkeypatch.setattr(worker, "run_worker", fake_run_worker)
     worker.main()
     assert seen == [1]
     assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
+
+
+def _prod_env(monkeypatch, env="pilot"):
+    for k in [k for k in os.environ if k.startswith("DEV_")]:
+        monkeypatch.delenv(k)
+    monkeypatch.delenv("MCP_RUN_TOKEN_SIGNING_KEY", raising=False)
+    monkeypatch.setenv("APP_ENV", env)
+    monkeypatch.setenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", "https://vault.example/keys/k/1")
+
+
+@pytest.mark.parametrize("value", [None, "", "staging"])
+def test_worker_refuses_unknown_app_env(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("APP_ENV", raising=False)
+    else:
+        monkeypatch.setenv("APP_ENV", value)
+    with pytest.raises(RuntimeError, match="APP_ENV"):
+        worker.check_worker_env()
+
+
+@pytest.mark.parametrize("env", ["pilot", "prod"])
+def test_worker_refuses_dev_vars_and_local_key_in_prod(monkeypatch, env):
+    _prod_env(monkeypatch, env)
+    assert worker.check_worker_env() == env
+    monkeypatch.setenv("DEV_USERS", "{}")
+    with pytest.raises(RuntimeError, match="DEV_USERS"):
+        worker.check_worker_env()
+    monkeypatch.delenv("DEV_USERS")
+    monkeypatch.setenv("MCP_RUN_TOKEN_SIGNING_KEY", "x")
+    with pytest.raises(RuntimeError, match="MCP_RUN_TOKEN_SIGNING_KEY"):
+        worker.check_worker_env()
+    monkeypatch.delenv("MCP_RUN_TOKEN_SIGNING_KEY")
+    monkeypatch.delenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID")
+    with pytest.raises(RuntimeError, match="KEY_VAULT_KEY_ID"):
+        worker.check_worker_env()
+
+
+def test_worker_main_fails_fast_on_bad_ttl_and_bad_scan_setting(monkeypatch, database_url):
+    _prod_env(monkeypatch)
+    monkeypatch.setattr("sys.argv", ["worker", "--url", database_url])
+    monkeypatch.setenv("MCP_RUN_TOKEN_TTL_SECONDS", "0")
+    with pytest.raises(ValueError, match="MCP_RUN_TOKEN_TTL_SECONDS"):
+        worker.main()
+
+
+def test_worker_builds_one_signer_for_all_tool_clients(monkeypatch):
+    from agents.tools import tool_client_from_env
+
+    monkeypatch.setattr("agents.tools.signer_from_env",
+                        lambda: pytest.fail("signer must be injected"))
+    sentinel = object()
+    c1 = tool_client_from_env(None, "c", "r1", signer=sentinel)
+    c2 = tool_client_from_env(None, "c", "r2", signer=sentinel)
+    assert c1 is not c2

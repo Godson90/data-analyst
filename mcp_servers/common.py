@@ -22,6 +22,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from agents.run_token import (
+    KEY_VAULT_KEY_ID_ENV,
     SIGNING_KEY_ENV,
     InvalidRunToken,
     RunScope,
@@ -146,6 +147,8 @@ def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: 
     args = parser.parse_args()
     if os.environ.get(SIGNING_KEY_ENV):
         raise SystemExit(f"{SIGNING_KEY_ENV} is set: tool servers must not hold a private key")
+    if os.environ.get(KEY_VAULT_KEY_ID_ENV):
+        raise SystemExit(f"{KEY_VAULT_KEY_ID_ENV} is set: tool servers must not sign run tokens")
     public_keys = public_keys_from_env()  # refuses to start without MCP_RUN_TOKEN_PUBLIC_KEYS
     url = mcp_dsn(os.environ)
     from db.pool import make_pool

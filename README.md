@@ -89,3 +89,23 @@ slows a run instead of failing it.
 
 End-to-end check (local only, not in CI): `cd web && npx playwright install chromium && npm run e2e`. It needs `DATABASE_URL` (the server; it uses and resets the `audit_e2e` database there), builds its own
 data in a temp dir and starts the API (8765) and web app (3765) itself, so stop other copies on those ports first.
+
+## Running in pilot/prod
+
+`api.main:prod_app` is fail-closed: it never migrates, seeds or loads files, and refuses to
+start on any `DEV_*` variable, `APP_ENV` other than `pilot`/`prod`, a missing setting,
+pending migrations (run `python -m db.migrate --url ...` first) or no data extract.
+Tokens must be Entra ID tokens whose `amr` claim includes `mfa`.
+
+Required environment: `APP_ENV` (`pilot` or `prod`), `DATABASE_URL`, `ENTRA_TENANT_ID`,
+`ENTRA_API_AUDIENCE`, `WEB_ORIGIN` (one explicit origin), `AUDIT_FULL_VERIFY_SECONDS`,
+`USER_DIRECTORY_JSON` (user directory JSON).
+
+```
+uvicorn api.main:prod_app --factory
+```
+
+The worker (`python -m agents.worker --url ...`) needs `APP_ENV` set (`dev`, `pilot` or
+`prod`). In pilot/prod it also needs `MCP_RUN_TOKEN_KEY_VAULT_KEY_ID` and refuses
+`MCP_RUN_TOKEN_SIGNING_KEY` and any `DEV_*` variable. Tool servers refuse both signing
+settings.

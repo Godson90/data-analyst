@@ -49,7 +49,7 @@ from agents.queue import ActiveJobExists, enqueue
 from api import dossier as dossier_db
 from api import export, review, settings_api
 from api.audit import AuditLog
-from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
+from api.auth import AuthError, JwtVerifier, MfaRequired, Principal, Role, TokenVerifier
 from api.cases import (
     Case,
     CaseState,
@@ -236,13 +236,16 @@ def _principal(request: Request) -> Principal:
         if scheme.lower() != "bearer" or not token.strip():
             raise AuthError("missing token")
         p = verifier.verify(token.strip())
-    except AuthError:
+    except AuthError as exc:
+        mfa = isinstance(exc, MfaRequired)
         target = audit_target(_path_target(request))
-        audit.append("anonymous", "auth_failed", target, {"outcome": 401})
+        extra = {"reason": "mfa_required"} if mfa else {}
+        audit.append("anonymous", "auth_failed", target, {"outcome": 401, **extra})
         raise HTTPException(
             status_code=401,
             detail="Not authenticated",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate":
+                     'Bearer error="insufficient_claims"' if mfa else "Bearer"},
         ) from None
     request.state.principal = p
     return p
@@ -954,3 +957,65 @@ def dev_app() -> FastAPI:
         scan_seconds = None
     return create_app(store, audit, verifier, evidence=evidence, users=users, pool=pool,
                       full_verify_seconds=scan_seconds)
+
+
+_PROD_ENVS = {"pilot", "prod"}
+_PROD_REQUIRED = ("DATABASE_URL", "ENTRA_TENANT_ID", "ENTRA_API_AUDIENCE", "WEB_ORIGIN",
+                  "AUDIT_FULL_VERIFY_SECONDS", "USER_DIRECTORY_JSON")
+
+
+def prod_app() -> FastAPI:
+    """Pilot/production app: ``APP_ENV=pilot uvicorn api.main:prod_app --factory``.
+
+    Fails closed: refuses to start with any ``DEV_*`` variable, an ``APP_ENV`` other than
+    pilot/prod, a missing required variable, pending migrations or no data extract. It
+    never migrates, seeds or loads files; tokens must be Entra ID tokens carrying ``mfa``.
+    """
+    env = os.environ.get("APP_ENV")
+    if env not in _PROD_ENVS:
+        raise RuntimeError(f"prod_app() requires APP_ENV=pilot or prod, got {env!r}")
+    dev_vars = sorted(k for k in os.environ if k.startswith("DEV_"))
+    if dev_vars:
+        raise RuntimeError(f"refusing to start with dev settings present: {', '.join(dev_vars)}")
+    missing = [n for n in _PROD_REQUIRED if not (os.environ.get(n) or "").strip()]
+    if missing:
+        raise RuntimeError(f"missing required settings: {', '.join(missing)}")
+    try:
+        scan_seconds = audit_verify_seconds()
+    except SettingMissing as exc:
+        raise RuntimeError(str(exc)) from exc
+    try:
+        users = UserDirectory.from_json(os.environ["USER_DIRECTORY_JSON"])
+    except ValueError as exc:
+        raise RuntimeError(f"USER_DIRECTORY_JSON is invalid: {exc}") from exc
+    tenant = os.environ["ENTRA_TENANT_ID"].strip()
+    base = f"https://login.microsoftonline.com/{tenant}"
+
+    pool = make_pool(os.environ["DATABASE_URL"])
+    try:
+        from db.migrate import MIGRATIONS_DIR
+
+        expected = {p.name.split("_", 1)[0] for p in MIGRATIONS_DIR.glob("*.sql")}
+        with pool.connection() as conn:
+            exists = conn.execute(
+                "SELECT to_regclass('public.schema_migrations') AS t").fetchone()["t"]
+            applied = ({r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
+                       if exists else set())
+        pending = sorted(expected - applied)
+        if pending:
+            raise RuntimeError(
+                f"pending migrations: {', '.join(pending)}; run python -m db.migrate first")
+        if latest_extract_id(pool) is None:
+            raise RuntimeError("no data extract recorded: load the source data before starting")
+        verifier = JwtVerifier(
+            f"{base}/discovery/v2.0/keys",
+            audience=os.environ["ENTRA_API_AUDIENCE"].strip(),
+            issuer=f"{base}/v2.0",
+            require_mfa=True,
+        )
+        evidence = EvidenceIndex.from_db(pool)
+        return create_app(CaseStore(pool), AuditLog(pool), verifier, evidence=evidence,
+                          users=users, pool=pool, full_verify_seconds=scan_seconds)
+    except BaseException:
+        pool.close()
+        raise

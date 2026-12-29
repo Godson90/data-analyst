@@ -221,3 +221,13 @@ def test_tool_server_refuses_a_private_key(monkeypatch):
     monkeypatch.setattr("sys.argv", ["ledger"])
     with pytest.raises(SystemExit, match="private"):
         run_main("ledger", ledger.TOOLS, 0)
+
+
+def test_tool_server_refuses_a_key_vault_signing_key(monkeypatch):
+    from mcp_servers.common import run_main
+
+    monkeypatch.delenv("MCP_RUN_TOKEN_SIGNING_KEY", raising=False)
+    monkeypatch.setenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", "https://vault.example/keys/k/1")
+    monkeypatch.setattr("sys.argv", ["ledger"])
+    with pytest.raises(SystemExit, match="sign"):
+        run_main("ledger", ledger.TOOLS, 0)
