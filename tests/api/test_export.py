@@ -169,17 +169,25 @@ def test_no_unmasked_bank_number_anywhere(eclient, auth, case_ids, run_id, clean
 
 
 def test_no_nine_digit_run_in_any_export_file(eclient, auth, case_ids, run_id):
-    """S9: besides the two planted numbers, no export file carries a 9+ digit run (the PDF is
-    rendered from the markdown and its xref table has long digit runs of its own)."""
+    """S9: besides the two planted numbers, no export file carries a 9+ digit run. For the PDF
+    only the content streams are scanned: its xref table has long digit runs of its own, and
+    ``pdf_writer`` does not compress, so the page text is plain bytes."""
     from common.masking import _LONG_DIGITS
 
     h = auth("auditor-1", "auditor")
     _edit(eclient, case_ids["a1"], h, f"## Summary\n\n- Vendor account {BANK2} noted.\n")
     z = _zip(_export(eclient, case_ids["a1"], h))
     for name in z.namelist():
+        data = z.read(name)
         if name.endswith(".pdf"):
-            continue
-        assert not _LONG_DIGITS.findall(z.read(name).decode("utf-8", "replace")), name
+            assert b"/Filter" not in data, "scan assumes uncompressed content streams"
+            streams = re.findall(rb"stream\n(.*?)\nendstream", data, re.DOTALL)
+            assert streams, "no content streams found in workpaper.pdf"
+            text = " ".join(s.decode("latin-1") for s in streams)
+            assert "Tj" in text
+        else:
+            text = data.decode("utf-8", "replace")
+        assert not _LONG_DIGITS.findall(text), name
 
 
 def test_evidence_index_citations(eclient, auth, case_ids, run_id):

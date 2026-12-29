@@ -258,6 +258,8 @@ def attest_outputs(out: Path, docs_out: Path | None = None) -> dict:
 
     att = attest(out, docs_out)
     write_attestation(att, Path(out) / ATTESTATION_FILE)
+    if docs_out is not None:  # the document loader looks beside the documents
+        write_attestation(att, Path(docs_out) / ATTESTATION_FILE)
     if not att["passed"]:
         raise RuntimeError(f"synthetic-data attestation failed: {len(att['findings'])} finding(s)")
     return att

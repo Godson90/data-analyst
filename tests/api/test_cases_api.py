@@ -785,6 +785,9 @@ def test_dev_app_loads_documents_when_present(dev_env, clean_db, monkeypatch):
 
     docs_dir = Path("custom_docs")
     generate_documents(generate(7), seed=7, out_dir=docs_dir)
+    from scripts.synth import attest_outputs
+
+    attest_outputs(Path("out/synth"), docs_dir)
     monkeypatch.setenv("DEV_DOCS_DIR", str(docs_dir))
     dev_app()
     with clean_db.connection() as conn:

@@ -58,3 +58,33 @@ def verify_attestation(input_dir: Path) -> str:
         if not f.is_file() or sha256_file(f) != want:
             raise AttestationError(f"{name} does not match the attestation")
     return sha256_file(path)
+
+
+def verify_docs_attestation(docs_dir: Path) -> str:
+    """SHA-256 of the ``attestation.json`` in ``docs_dir`` when it passed and covers exactly the
+    files there: every file must be listed in ``docs_sha256`` with a matching hash, and no listed
+    file may be missing. A missing, failed or partial attestation refuses (fails closed)."""
+    docs_dir = Path(docs_dir)
+    path = docs_dir / ATTESTATION_FILE
+    if not path.is_file():
+        raise AttestationError(
+            f"no synthetic-data attestation for the documents: {ATTESTATION_FILE} is missing "
+            f"from {docs_dir}; generate them with python -m scripts.synth --docs-out")
+    try:
+        att = json.loads(path.read_text())
+    except ValueError as exc:
+        raise AttestationError(f"{ATTESTATION_FILE} is not valid JSON") from exc
+    if not isinstance(att, dict) or att.get("passed") is not True:
+        raise AttestationError("the synthetic-data attestation did not pass")
+    listed = att.get("docs_sha256")
+    if not isinstance(listed, dict) or not listed:
+        raise AttestationError("the attestation lists no document hashes")
+    actual = {p.name for p in docs_dir.iterdir() if p.is_file() and p.name != ATTESTATION_FILE}
+    for name in sorted(actual - listed.keys()):
+        raise AttestationError(f"{name} is not covered by the attestation")
+    for name in sorted(listed.keys() - actual):
+        raise AttestationError(f"{name} is listed in the attestation but missing")
+    for name, want in listed.items():
+        if sha256_file(docs_dir / name) != want:
+            raise AttestationError(f"{name} does not match the attestation")
+    return sha256_file(path)

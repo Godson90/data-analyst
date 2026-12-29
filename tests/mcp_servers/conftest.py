@@ -9,7 +9,7 @@ from db.documents import load_documents
 from db.source import load_inputs_to_db
 from detection.run import load_inputs, run_detection
 from mcp_servers.scope import load_scope
-from scripts.synth import generate
+from scripts.synth import attest_outputs, generate
 from scripts.synth_docs import generate_documents
 from tests.extracts import attested_dataset
 
@@ -48,6 +48,7 @@ def world(clean_db, tmp_path):
     extract_id = load_inputs_to_db(clean_db, inp, result.manifest, source="test", as_of=date(2026, 1, 1), loaded_by="system:test")
     out = tmp_path / "docs"
     generate_documents(data, seed=7, out_dir=out)
+    attest_outputs(inp, out)
     load_documents(clean_db, out)
     CaseStore.from_findings(clean_db, result.findings, {}, extract_id)
     return World(clean_db, result.findings, data)

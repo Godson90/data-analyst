@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import zlib
 from datetime import date
 
 import pandas as pd
 import pytest
 
+from common.attestation import AttestationError
 from db.documents import (
     MAX_DOCUMENT_BYTES,
     DocumentMismatch,
@@ -17,7 +19,7 @@ from db.documents import (
 )
 from db.source import load_inputs_to_db
 from detection.run import load_inputs, run_detection
-from scripts.synth import generate
+from scripts.synth import attest_outputs, generate
 from scripts.synth_docs import INSTRUCTION, generate_documents
 from tests.extracts import attested_dataset
 
@@ -32,6 +34,7 @@ def docs(clean_db, tmp_path):
     load_inputs_to_db(clean_db, inp, result.manifest, source="test", as_of=date(2026, 1, 1), loaded_by="system:test")
     out = tmp_path / "docs"
     truth = generate_documents(data, seed=7, out_dir=out)
+    attest_outputs(inp, out)
     return clean_db, out, truth, data
 
 
@@ -54,6 +57,7 @@ def test_tampered_file_refused(docs):
     pool, out, truth, _ = docs
     victim = out / f"{truth.doc_id.iloc[-1]}.pdf"
     victim.write_bytes(victim.read_bytes() + b"\n%x")
+    _reattest(out)  # past the attestation gate: the index sha256 still catches it
     with pytest.raises(DocumentMismatch):
         load_documents(pool, out)
     assert _rows(pool, "SELECT count(*) AS n FROM documents")[0]["n"] == 0
@@ -169,6 +173,17 @@ def _replace_doc(out, name, data: bytes, new_name: str | None = None):
     (out / target).write_bytes(data)
     idx.loc[row, "sha256"] = hashlib.sha256(data).hexdigest()
     idx.to_csv(out / "index.csv", index=False)
+    _reattest(out)
+
+
+def _reattest(out):
+    """Record the directory's current hashes in its attestation without re-running the scan,
+    so a test reaches the load-time intake rules rather than the attestation gate."""
+    path = out / "attestation.json"
+    att = json.loads(path.read_text())
+    att["docs_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in out.iterdir() if p.is_file() and p.name != "attestation.json"}
+    path.write_text(json.dumps(att))
 
 
 def _with_action(pdf: bytes, action: bytes) -> bytes:
@@ -220,21 +235,24 @@ def test_action_inside_a_compressed_stream_is_refused(docs):
 
 def test_uninspectable_pdfs_are_refused():
     base = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
-    assert pdf_refusal(base + b"2 0 obj\n<< /Filter /LZWDecode >>\nstream\nabc\nendstream\n")
-    assert pdf_refusal(base + b"2 0 obj\n<< /Filter /FlateDecode >>\nstream\nnot zlib\nendstream\n")
+    stream = b"2 0 obj\n<< /Filter %b /Length 3 >>\nstream\nabc\nendstream\nendobj\n"
+    assert pdf_refusal(base + stream % b"/LZWDecode")
+    assert pdf_refusal(base + stream % b"/FlateDecode")  # not zlib data
     assert pdf_refusal(base + b"2 0 obj\n<< /Length 3 >>\nstream\nabc")  # never terminated
+    assert pdf_refusal(base + b"2 0 obj\n<< >>\nstream\nabc\nendstream\nendobj\n")  # no length
+    assert pdf_refusal(base + b"stray bytes")
     assert pdf_refusal(base + b"trailer << /Encrypt 5 0 R >>")
+    assert pdf_refusal(base + b"trailer << /XRefStm 5 >>")
     assert pdf_refusal(b"just some text") == "not a PDF file"
     assert pdf_refusal(base) is None
 
 
 def test_flate_bomb_is_refused(monkeypatch):
-    import db.documents as d
+    import db.pdf_intake as d
 
     monkeypatch.setattr(d, "MAX_INFLATED_BYTES", 1000)
-    data = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + zlib.compress(
-        b"0" * 100_000) + b"\nendstream\n"
-    assert pdf_refusal(data) == "stream too large to inspect"
+    assert pdf_refusal(_mini(_stream(zlib.compress(b"0" * 100_000), b"/Filter /FlateDecode"))
+                       ) == "stream too large to inspect"
 
 
 def test_non_pdf_extension_refused(docs):
@@ -264,6 +282,7 @@ def test_path_outside_documents_dir_refused(docs):
     idx = pd.read_csv(out / "index.csv", dtype=str, keep_default_na=False)
     idx.loc[0, "file"] = "../elsewhere.pdf"
     idx.to_csv(out / "index.csv", index=False)
+    _reattest(out)
     with pytest.raises(DocumentRefused, match="outside"):
         load_documents(pool, out)
 
@@ -290,3 +309,158 @@ def test_generated_synthetic_pdfs_pass_intake(docs):
     _, out, _, _ = docs
     for p in sorted(out.glob("*.pdf")):
         assert pdf_refusal(p.read_bytes()) is None, p.name
+
+
+# --- strict scan: each known evasion is refused (R11) ---------------------------------------
+
+PAYLOAD = b"<< /S /JavaScript /JS (app.alert(1)) >>"
+
+
+def _stream(body: bytes, extra: bytes = b"", length: int | None = None) -> bytes:
+    n = len(body) if length is None else length
+    return (b"7 0 obj\n<< " + extra + b" /Length %d >>\nstream\n" % n + body
+            + b"\nendstream\nendobj\n")
+
+
+def _mini(*objs: bytes) -> bytes:
+    return (b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n" + b"".join(objs)
+            + b"trailer\n<< /Root 1 0 R >>\n%%EOF\n")
+
+
+def test_mini_pdf_baseline_passes():
+    assert pdf_refusal(_mini()) is None
+    assert pdf_refusal(_mini(_stream(b"BT /F1 12 Tf (hello) Tj ET"))) is None
+    flate = zlib.compress(b"BT (hello) Tj ET")
+    assert pdf_refusal(_mini(_stream(flate, b"/Filter /FlateDecode"))) is None
+
+
+def test_payload_is_found_when_plainly_compressed():
+    assert "refused PDF name" in pdf_refusal(_mini(_stream(zlib.compress(PAYLOAD),
+                                                     b"/Filter /FlateDecode")))
+
+
+def test_evasion_filter_chain_refused():
+    body = zlib.compress(zlib.compress(PAYLOAD))
+    assert pdf_refusal(_mini(_stream(body, b"/Filter [/FlateDecode /FlateDecode]")))
+
+
+def test_evasion_obj_text_in_stream_dictionary_refused():
+    body = zlib.compress(PAYLOAD)
+    assert pdf_refusal(_mini(_stream(body, b"/Filter /FlateDecode /obj 1")))
+    assert pdf_refusal(_mini(_stream(body, b"/obj 1 /Filter /FlateDecode")))
+
+
+def test_evasion_indirect_filter_refused():
+    body = zlib.compress(PAYLOAD)
+    assert pdf_refusal(_mini(b"3 0 obj\n/FlateDecode\nendobj\n",
+                             _stream(body, b"/Filter 3 0 R")))
+
+
+def test_evasion_endstream_inside_stored_block_refused():
+    c = zlib.compressobj(0)  # stored blocks: the literal bytes survive in the file
+    body = c.compress(b"endstream\n") + c.compress(PAYLOAD) + c.flush()
+    assert b"endstream" in body
+    # right /Length: the whole stream is inflated and the name found
+    assert "refused PDF name" in pdf_refusal(_mini(_stream(body, b"/Filter /FlateDecode")))
+    # /Length cut at the literal: refused because endstream does not follow it
+    cut = body.index(b"endstream")
+    assert pdf_refusal(_mini(_stream(body, b"/Filter /FlateDecode", length=cut)))
+
+
+def test_evasion_predictor_refused():
+    # a PNG "Up" predictor with a row width that splits the name across rows
+    row = b"\x02" + PAYLOAD[:6]
+    rest = b"\x02" + PAYLOAD[6:12]
+    body = zlib.compress(row + rest)
+    assert pdf_refusal(_mini(_stream(
+        body, b"/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 6 >>")))
+
+
+def test_truncated_or_trailing_compressed_data_refused():
+    whole = zlib.compress(b"BT (x) Tj ET" * 50)
+    assert pdf_refusal(_mini(_stream(whole[:-6], b"/Filter /FlateDecode")))  # no eof
+    assert pdf_refusal(_mini(_stream(whole + b"junk", b"/Filter /FlateDecode")))  # unused data
+
+
+def test_indirect_length_and_unparsed_regions_refused():
+    assert pdf_refusal(_mini(b"7 0 obj\n<< /Length 8 0 R >>\nstream\nabc\nendstream\nendobj\n"))
+    assert pdf_refusal(_mini() + b"junk after eof")
+    assert pdf_refusal(_mini(b"7 0 obj\n<< /A 1 /A 2 >>\nendobj\n"))  # repeated key
+
+
+def test_hex_escaped_and_commented_names_refused():
+    assert pdf_refusal(_mini(b"7 0 obj\n<< /S /J#61vaScript >>\nendobj\n"))
+    assert pdf_refusal(_mini(b"7 0 obj\n<< /S /#55RI >>\nendobj\n"))
+    assert pdf_refusal(_mini(b"% /OpenAction\n"))
+    assert pdf_refusal(_mini(b"7 0 obj\n<< /S /javascript >>\nendobj\n")) is None  # case-sensitive
+
+
+def test_object_stream_content_is_scanned():
+    inner = b"8 0 << /A /URI >>"
+    body = zlib.compress(inner)
+    objstm = _stream(body, b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode")
+    assert "URI" in pdf_refusal(_mini(objstm))
+    ok = zlib.compress(b"8 0 << /A /B >>")
+    assert pdf_refusal(_mini(_stream(
+        ok, b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode"))) is None
+    assert pdf_refusal(_mini(_stream(
+        zlib.compress(b"8 0 << /A /B >> trailing"),
+        b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode")))
+
+
+def test_export_pdf_writer_output_passes():
+    from scripts.pdf_writer import TextPdf
+
+    pdf = TextPdf()
+    pdf.add_page()
+    pdf.text(40, 700, 12, (0, 0, 0), "Workpaper (draft) \\ line")
+    pdf.add_page()
+    assert pdf_refusal(pdf.to_bytes()) is None
+
+
+# --- documents are tied to the attestation at load (S3) ------------------------------------
+
+
+def _count_documents(pool):
+    return _rows(pool, "SELECT count(*) AS n FROM documents")[0]["n"]
+
+
+def test_load_refuses_without_attestation(docs):
+    pool, out, _, _ = docs
+    (out / "attestation.json").unlink()
+    with pytest.raises(AttestationError, match="no synthetic-data attestation"):
+        load_documents(pool, out)
+    assert _count_documents(pool) == 0
+
+
+def test_load_refuses_failed_attestation(docs):
+    pool, out, _, _ = docs
+    att = json.loads((out / "attestation.json").read_text())
+    att["passed"] = False
+    (out / "attestation.json").write_text(json.dumps(att))
+    with pytest.raises(AttestationError, match="did not pass"):
+        load_documents(pool, out)
+
+
+def test_load_refuses_tampered_document(docs):
+    pool, out, truth, _ = docs
+    victim = out / f"{truth.doc_id.iloc[0]}.pdf"
+    victim.write_bytes(victim.read_bytes() + b"\n%x")
+    with pytest.raises(AttestationError, match="does not match the attestation"):
+        load_documents(pool, out)
+    assert _count_documents(pool) == 0
+
+
+def test_load_refuses_extra_document(docs):
+    pool, out, truth, _ = docs
+    (out / "D99999.pdf").write_bytes((out / f"{truth.doc_id.iloc[0]}.pdf").read_bytes())
+    with pytest.raises(AttestationError, match="D99999.pdf is not covered"):
+        load_documents(pool, out)
+    assert _count_documents(pool) == 0
+
+
+def test_load_refuses_missing_document(docs):
+    pool, out, truth, _ = docs
+    (out / f"{truth.doc_id.iloc[0]}.pdf").unlink()
+    with pytest.raises(AttestationError, match="missing"):
+        load_documents(pool, out)

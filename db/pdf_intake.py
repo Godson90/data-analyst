@@ -1,0 +1,302 @@
+"""Strict PDF intake scan (S8): refuse any PDF with a refused action name, and refuse anything
+that cannot be inspected exactly.
+
+No PDF library is used. The file is read with a small tokenizer over an allowlist of structure:
+``N G obj ... endobj`` objects, ``xref`` tables, ``trailer`` dictionaries, ``startxref`` and
+comments, with only whitespace between them. Anything else is refused.
+
+Streams are inspected only when that is exact:
+- ``/Length`` must be a direct integer; the data is delimited by it and ``endstream`` must follow;
+- ``/Filter`` must be absent or the single direct name ``/FlateDecode``; ``/DecodeParms``
+  (predictors), ``/F`` and every other filter form are refused;
+- inflation must reach the end of the zlib stream and consume all of the data, within a total
+  budget;
+- ``/ObjStm`` content is parsed again under the same rules; ``/XRefStm`` and ``/Encrypt`` are
+  refused.
+
+Names are compared case-sensitively after ``#xx`` escapes are decoded. A refused name anywhere in
+a dictionary, array, comment or decoded stream refuses the file.
+"""
+
+from __future__ import annotations
+
+import re
+import zlib
+
+REFUSED_PDF_NAMES = frozenset(
+    {"JavaScript", "JS", "Launch", "EmbeddedFile", "EmbeddedFiles", "URI", "OpenAction",
+     "Encrypt", "XRefStm"})
+MAX_INFLATED_BYTES = 64 * 1024 * 1024  # total across all streams of one file
+MAX_DEPTH = 64
+
+_WS = b"\x00\t\n\x0c\r "
+_DELIM = b"()<>[]{}/%"
+_REGULAR_END = re.compile(rb"[\x00\t\n\x0c\r ()<>\[\]{}/%]")
+_INT = re.compile(rb"[+-]?\d+\Z")
+_REAL = re.compile(rb"[+-]?(?:\d+\.\d*|\.\d+)\Z")
+_OBJ_HEAD = re.compile(rb"(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+obj(?![^\x00\t\n\x0c\r ()<>\[\]{}/%])")
+_REF_TAIL = re.compile(rb"[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+R(?![^\x00\t\n\x0c\r ()<>\[\]{}/%])")
+_XREF_TOKEN = re.compile(rb"(?:\d+|[nf])(?![^\x00\t\n\x0c\r ])")
+_NAME_ESCAPE = re.compile(rb"#([0-9A-Fa-f]{2})")
+_ANY_NAME = re.compile(rb"/([^\x00\t\n\x0c\r ()<>\[\]{}/%]+)")
+_HEX_OK = re.compile(rb"[0-9A-Fa-f\x00\t\n\x0c\r ]*\Z")
+
+
+class _Refuse(Exception):
+    pass
+
+
+class Name(str):
+    """A decoded PDF name (without the slash)."""
+
+
+class Ref(tuple):
+    pass
+
+
+def _decode_name(raw: bytes) -> str:
+    return _NAME_ESCAPE.sub(lambda m: bytes([int(m.group(1), 16)]), raw).decode("latin-1")
+
+
+class _Scan:
+    def __init__(self) -> None:
+        self.names: set[str] = set()
+        self.budget = MAX_INFLATED_BYTES
+
+    def note_names(self, data: bytes) -> None:
+        for m in _ANY_NAME.finditer(data):
+            self.names.add(_decode_name(m.group(1)))
+
+    def inflate(self, body: bytes) -> bytes:
+        d = zlib.decompressobj()
+        try:
+            out = d.decompress(body, self.budget + 1)
+        except zlib.error as exc:
+            raise _Refuse("stream that cannot be inflated for inspection") from exc
+        if len(out) > self.budget or d.unconsumed_tail:
+            raise _Refuse("stream too large to inspect")
+        if not d.eof or d.unused_data:
+            raise _Refuse("stream whose compressed data is not exactly its /Length")
+        self.budget -= len(out)
+        return out
+
+
+class _Parser:
+    def __init__(self, data: bytes, scan: _Scan) -> None:
+        self.data, self.pos, self.scan = data, 0, scan
+
+    def skip_ws(self) -> None:
+        d, n = self.data, len(self.data)
+        while self.pos < n:
+            c = d[self.pos:self.pos + 1]
+            if c in (b"\x00", b"\t", b"\n", b"\x0c", b"\r", b" "):
+                self.pos += 1
+            elif c == b"%":
+                end = self.pos
+                while end < n and d[end] not in b"\r\n":
+                    end += 1
+                self.scan.note_names(d[self.pos:end])
+                self.pos = end
+            else:
+                return
+
+    def word(self) -> bytes:
+        m = _REGULAR_END.search(self.data, self.pos)
+        end = m.start() if m else len(self.data)
+        w = self.data[self.pos:end]
+        self.pos = end
+        return w
+
+    def value(self, depth: int = 0):
+        if depth > MAX_DEPTH:
+            raise _Refuse("objects nested too deeply")
+        self.skip_ws()
+        d = self.data
+        if self.pos >= len(d):
+            raise _Refuse("truncated object")
+        c = d[self.pos:self.pos + 1]
+        if d.startswith(b"<<", self.pos):
+            self.pos += 2
+            out: dict = {}
+            while True:
+                self.skip_ws()
+                if d.startswith(b">>", self.pos):
+                    self.pos += 2
+                    return out
+                key = self.value(depth + 1)
+                if not isinstance(key, Name):
+                    raise _Refuse("dictionary key that is not a name")
+                if key in out:
+                    raise _Refuse("dictionary with a repeated key")
+                out[key] = self.value(depth + 1)
+        if c == b"<":
+            end = d.find(b">", self.pos)
+            if end < 0 or not _HEX_OK.match(d[self.pos + 1:end]):
+                raise _Refuse("malformed hex string")
+            self.pos = end + 1
+            return b""
+        if c == b"[":
+            self.pos += 1
+            items = []
+            while True:
+                self.skip_ws()
+                if d.startswith(b"]", self.pos):
+                    self.pos += 1
+                    return items
+                items.append(self.value(depth + 1))
+        if c == b"(":
+            level, i, n = 1, self.pos + 1, len(d)
+            while i < n and level:
+                ch = d[i:i + 1]
+                if ch == b"\\":
+                    i += 1
+                elif ch == b"(":
+                    level += 1
+                elif ch == b")":
+                    level -= 1
+                i += 1
+            if level:
+                raise _Refuse("unterminated string")
+            self.pos = i
+            return b""
+        if c == b"/":
+            self.pos += 1
+            name = Name(_decode_name(self.word()))
+            self.scan.names.add(name)
+            return name
+        if c in (b")", b">", b"]", b"{", b"}"):
+            raise _Refuse("unexpected delimiter")
+        w = self.word()
+        if not w:
+            raise _Refuse("unparsed data")
+        if _INT.match(w):
+            ref = _REF_TAIL.match(d, self.pos)
+            if ref and not w.startswith((b"-", b"+")):
+                self.pos = ref.end()
+                return Ref((int(w), int(ref.group(1))))
+            return int(w)
+        if _REAL.match(w):
+            return float(w)
+        if w in (b"true", b"false"):
+            return w == b"true"
+        if w == b"null":
+            return None
+        raise _Refuse("unparsed data")
+
+    # -- document structure -------------------------------------------------------------
+
+    def document(self) -> None:
+        d = self.data
+        while True:
+            self.skip_ws()
+            if self.pos >= len(d):
+                return
+            m = _OBJ_HEAD.match(d, self.pos)
+            if m:
+                self.pos = m.end()
+                self.indirect_object()
+            elif d.startswith(b"xref", self.pos):
+                self.pos += 4
+                self.xref_table()
+            elif d.startswith(b"trailer", self.pos):
+                self.pos += 7
+                if not isinstance(self.value(), dict):
+                    raise _Refuse("trailer that is not a dictionary")
+            elif d.startswith(b"startxref", self.pos):
+                self.pos += 9
+                self.skip_ws()
+                if not _INT.match(self.word()):
+                    raise _Refuse("malformed startxref")
+            else:
+                raise _Refuse("unparsed data between objects")
+
+    def xref_table(self) -> None:
+        while True:
+            self.skip_ws()
+            if self.data.startswith(b"trailer", self.pos):
+                return
+            m = _XREF_TOKEN.match(self.data, self.pos)
+            if not m:
+                raise _Refuse("malformed xref table")
+            self.pos = m.end()
+
+    def indirect_object(self) -> None:
+        d = self.data
+        val = self.value()
+        self.skip_ws()
+        if d.startswith(b"stream", self.pos):
+            if not isinstance(val, dict):
+                raise _Refuse("stream without a dictionary")
+            self.pos += 6
+            if d.startswith(b"\r\n", self.pos):
+                self.pos += 2
+            elif d.startswith(b"\n", self.pos):
+                self.pos += 1
+            else:
+                raise _Refuse("malformed stream keyword")
+            length = val.get("Length")
+            if not isinstance(length, int) or isinstance(length, bool) or length < 0:
+                raise _Refuse("stream without a direct /Length")
+            body = d[self.pos:self.pos + length]
+            if len(body) != length:
+                raise _Refuse("stream shorter than its /Length")
+            self.pos += length
+            for eol in (b"\r\n", b"\n", b"\r", b""):
+                if d.startswith(eol + b"endstream", self.pos):
+                    self.pos += len(eol) + 9
+                    break
+            else:
+                raise _Refuse("stream not followed by endstream at its /Length")
+            self.inspect_stream(val, body)
+            self.skip_ws()
+        if not d.startswith(b"endobj", self.pos):
+            raise _Refuse("object not closed by endobj")
+        self.pos += 6
+
+    def inspect_stream(self, dic: dict, body: bytes) -> None:
+        if any(k in dic for k in ("DecodeParms", "DP", "F", "FFilter", "FDecodeParms")):
+            raise _Refuse("stream with decode parameters or an external file")
+        flt = dic.get("Filter")
+        if flt is None:
+            data = body
+        elif isinstance(flt, Name) and flt in ("FlateDecode", "Fl"):
+            data = self.scan.inflate(body)
+        else:
+            raise _Refuse("stream with a filter that cannot be inspected")
+        kind = dic.get("Type")
+        if kind == "XRef":
+            return  # binary offsets; nothing to read as names
+        if kind == "ObjStm":
+            self.object_stream(dic, data)
+        else:
+            self.scan.note_names(data)
+
+    def object_stream(self, dic: dict, data: bytes) -> None:
+        count, first = dic.get("N"), dic.get("First")
+        if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0
+                   for x in (count, first)) or first > len(data):
+            raise _Refuse("malformed object stream")
+        header = data[:first].split()
+        if len(header) != 2 * count or not all(_INT.match(h) for h in header):
+            raise _Refuse("malformed object stream header")
+        inner = _Parser(data[first:], self.scan)
+        for _ in range(count):
+            inner.value()
+        inner.skip_ws()
+        if inner.pos != len(inner.data):
+            raise _Refuse("unparsed data in object stream")
+
+
+def pdf_refusal(data: bytes) -> str | None:
+    """Why ``data`` cannot be accepted as a document, or None when it passes."""
+    if not data.startswith(b"%PDF-"):
+        return "not a PDF file"
+    scan = _Scan()
+    try:
+        _Parser(data, scan).document()
+    except _Refuse as exc:
+        return str(exc)
+    except (ValueError, IndexError, RecursionError, UnicodeError, zlib.error):
+        return "cannot be parsed for inspection"
+    hit = sorted(scan.names & REFUSED_PDF_NAMES)
+    return f"contains refused PDF name /{hit[0]}" if hit else None
