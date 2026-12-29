@@ -1,5 +1,6 @@
 import "server-only";
-import { cookies } from "next/headers";
+import { cache } from "react";
+import { cookies, headers } from "next/headers";
 
 export type Session = { apiBase: string; token: string; devUser: string | null };
 
@@ -22,16 +23,20 @@ export function devTokens(): Record<string, string> | null {
 /** Where an unauthenticated non-dev user goes to sign in (Auth.js's sign-in page). */
 export const SIGN_IN_PATH = "/api/auth/signin?callbackUrl=%2F";
 
+/** The API token from the session cookie, decoded once per request. The proxy refreshes it. */
+const entraToken = cache(async (): Promise<string | null> => {
+  const { readApiToken } = await import("@/lib/entra-token");
+  return readApiToken(await headers());
+});
+
 export async function getSession(): Promise<Session | null> {
   const apiBase = process.env.API_BASE_URL;
   if (!apiBase) return null;
 
   // DEV_TOKENS / DEV_BEARER_TOKEN and the dev cookie are honoured only when APP_ENV=dev.
   if (process.env.APP_ENV !== "dev") {
-    const { auth } = await import("@/auth");
-    const s = await auth();
-    if (!s?.accessToken || s.error) return null;
-    return { apiBase, token: s.accessToken, devUser: null };
+    const token = await entraToken();
+    return token ? { apiBase, token, devUser: null } : null;
   }
 
   const tokens = devTokens();

@@ -1,16 +1,7 @@
 import "server-only";
 import NextAuth from "next-auth";
 import MicrosoftEntraID from "next-auth/providers/microsoft-entra-id";
-import { jwtCallback, signInScope, type EntraToken } from "@/lib/entra-token";
-
-declare module "next-auth" {
-  interface Session {
-    /** API access token. Server-side only: stripped from /api/auth/session. */
-    accessToken?: string;
-    expiresAt?: number;
-    error?: "RefreshFailed";
-  }
-}
+import { jwtCallback, sessionCallback, signInScope, type EntraToken } from "@/lib/entra-token";
 
 /**
  * OIDC authorization code + PKCE against Entra ID. The session is a JWT held in an encrypted,
@@ -30,12 +21,7 @@ export const { handlers, auth } = NextAuth({
   useSecureCookies: process.env.APP_ENV !== "dev",
   callbacks: {
     jwt: ({ token, account }) => jwtCallback(token as EntraToken, account) as Promise<typeof token>,
-    session: ({ session, token }) => {
-      const t = token as EntraToken;
-      session.accessToken = t.accessToken;
-      session.expiresAt = t.expiresAt;
-      session.error = t.error;
-      return session;
-    },
+    // The browser-visible session carries no tokens; the server reads them from the cookie.
+    session: ({ session }) => sessionCallback(session),
   },
 });

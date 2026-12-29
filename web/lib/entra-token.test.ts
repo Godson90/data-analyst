@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { jwtCallback, refreshAccessToken, stripTokens, tokenEndpoint } from "./entra-token";
+import { encode } from "next-auth/jwt";
+import { jwtCallback, mergeSetCookies, readApiToken, refreshAccessToken, sessionCallback, sessionCookieName, tokenEndpoint } from "./entra-token";
 
 beforeEach(() => {
   vi.stubEnv("AUTH_MICROSOFT_ENTRA_ID_ISSUER", "https://login.microsoftonline.com/T/v2.0/");
@@ -47,7 +48,45 @@ describe("entra tokens", () => {
     expect((await refreshAccessToken({ refreshToken: "r" })).error).toBe("RefreshFailed");
     expect((await refreshAccessToken({})).error).toBe("RefreshFailed");
   });
-  it("strips tokens from the browser-facing session body", () => {
-    expect(stripTokens({ user: { name: "n" }, accessToken: "a", expiresAt: 1, refreshToken: "r" })).toEqual({ user: { name: "n" } });
+  it("session callback output (served by GET and POST /api/auth/session) has no token fields", () => {
+    const out = sessionCallback({
+      user: { name: "n" },
+      expires: "x",
+      accessToken: "a",
+      expiresAt: 1,
+      refreshToken: "r",
+      error: "RefreshFailed",
+    });
+    expect(out).toEqual({ user: { name: "n" }, expires: "x" });
+    expect(JSON.stringify(out)).not.toMatch(/token|expiresAt/i);
+  });
+  it("reads the API token only from the encrypted cookie, ignoring Authorization", async () => {
+    vi.stubEnv("AUTH_SECRET", "test-secret-test-secret-test-secret");
+    const jwt = await encode({
+      token: { accessToken: "api-tok", expiresAt: now() + 600 },
+      secret: "test-secret-test-secret-test-secret",
+      salt: sessionCookieName(),
+    });
+    const h = (extra: Record<string, string>) => new Headers(extra);
+    expect(await readApiToken(h({ cookie: `${sessionCookieName()}=${jwt}` }))).toBe("api-tok");
+    expect(await readApiToken(h({ authorization: `Bearer ${jwt}` }))).toBeNull();
+    expect(await readApiToken(h({ cookie: `${sessionCookieName()}=garbage` }))).toBeNull();
+    const expired = await encode({
+      token: { accessToken: "x", expiresAt: now() - 1 },
+      secret: "test-secret-test-secret-test-secret",
+      salt: sessionCookieName(),
+    });
+    expect(await readApiToken(h({ cookie: `${sessionCookieName()}=${expired}` }))).toBeNull();
+    const failed = await encode({
+      token: { accessToken: "x", expiresAt: now() + 600, error: "RefreshFailed" },
+      secret: "test-secret-test-secret-test-secret",
+      salt: sessionCookieName(),
+    });
+    expect(await readApiToken(h({ cookie: `${sessionCookieName()}=${failed}` }))).toBeNull();
+  });
+  it("merges refreshed Set-Cookie values into a request cookie header", () => {
+    expect(
+      mergeSetCookies("a=1; s=old; s.1=x", ["s=new; Path=/; HttpOnly", "s.1=; Max-Age=0; Path=/"]),
+    ).toBe("a=1; s=new");
   });
 });

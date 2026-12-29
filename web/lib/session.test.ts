@@ -2,21 +2,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let cookieValue: string | undefined;
 vi.mock("next/headers", () => ({
+  headers: async () => new Headers({ cookie: "c=1" }),
   cookies: async () => ({
     get: (name: string) =>
       name === "dev_user" && cookieValue !== undefined ? { name, value: cookieValue } : undefined,
   }),
 }));
 
-const authMock = vi.hoisted(() => ({ auth: vi.fn() }));
-vi.mock("@/auth", () => authMock);
+const authMock = vi.hoisted(() => ({ readApiToken: vi.fn() }));
+vi.mock("@/lib/entra-token", () => authMock);
 
 import { getSession } from "./session";
 
 const TOKENS = JSON.stringify({ "auditor-1": "tok-a1", "auditor-2": "tok-a2", "supervisor-1": "tok-s1" });
 
 beforeEach(() => {
-  authMock.auth.mockReset();
+  authMock.readApiToken.mockReset();
   cookieValue = undefined;
   vi.stubEnv("API_BASE_URL", "http://api");
 });
@@ -45,30 +46,30 @@ describe("getSession", () => {
     vi.stubEnv("DEV_TOKENS", TOKENS);
     vi.stubEnv("DEV_BEARER_TOKEN", "bearer");
     cookieValue = "auditor-2";
-    authMock.auth.mockResolvedValue(null);
+    authMock.readApiToken.mockResolvedValue(null);
     expect(await getSession()).toBeNull();
   });
   it("outside dev with no Auth.js session is null", async () => {
     vi.stubEnv("APP_ENV", "production");
-    authMock.auth.mockResolvedValue(null);
+    authMock.readApiToken.mockResolvedValue(null);
     expect(await getSession()).toBeNull();
   });
   it("outside dev, returns the Auth.js session's access token", async () => {
     vi.stubEnv("APP_ENV", "production");
     vi.stubEnv("DEV_BEARER_TOKEN", "bearer");
-    authMock.auth.mockResolvedValue({ accessToken: "entra-tok", expiresAt: 9e9 });
+    authMock.readApiToken.mockResolvedValue("entra-tok");
     expect(await getSession()).toEqual({ apiBase: "http://api", token: "entra-tok", devUser: null });
   });
   it("outside dev, a session whose refresh failed is null", async () => {
     vi.stubEnv("APP_ENV", "production");
-    authMock.auth.mockResolvedValue({ accessToken: "old", error: "RefreshFailed" });
+    authMock.readApiToken.mockResolvedValue(null);
     expect(await getSession()).toBeNull();
   });
-  it("in dev, never consults Auth.js and still honours DEV_BEARER_TOKEN", async () => {
+  it("in dev, never reads the Auth.js cookie and still honours DEV_BEARER_TOKEN", async () => {
     vi.stubEnv("APP_ENV", "dev");
     vi.stubEnv("DEV_BEARER_TOKEN", "bearer");
     expect(await getSession()).toEqual({ apiBase: "http://api", token: "bearer", devUser: null });
-    expect(authMock.auth).not.toHaveBeenCalled();
+    expect(authMock.readApiToken).not.toHaveBeenCalled();
   });
   it("is null without an API base", async () => {
     vi.stubEnv("APP_ENV", "dev");

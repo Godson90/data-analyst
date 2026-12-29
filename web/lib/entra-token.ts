@@ -1,4 +1,5 @@
 import "server-only";
+import { getToken } from "next-auth/jwt";
 
 /** Server-side Auth.js JWT contents; never serialised to the browser (see the auth route handler). */
 export type EntraToken = {
@@ -76,10 +77,57 @@ export async function jwtCallback(
   return refreshAccessToken(token);
 }
 
-/** The browser-facing /api/auth/session body must never carry the API token. */
-export function stripTokens(body: unknown): unknown {
-  if (typeof body !== "object" || body === null) return body;
-  const rest: Record<string, unknown> = { ...(body as Record<string, unknown>) };
-  for (const k of ["accessToken", "expiresAt", "refreshToken"]) delete rest[k];
-  return rest;
+/** Name of the Auth.js session cookie (Secure-prefixed outside dev, matching `useSecureCookies` in auth.ts). */
+export function sessionCookieName(): string {
+  return process.env.APP_ENV === "dev" ? "authjs.session-token" : "__Secure-authjs.session-token";
+}
+
+/**
+ * Auth.js `session` callback. Its output is what /api/auth/session (GET and POST) sends to the
+ * browser, so it exposes no token fields; the API token is read server-side with `readApiToken`.
+ */
+export function sessionCallback<S extends object>(session: S): S {
+  const out: Record<string, unknown> = { ...(session as Record<string, unknown>) };
+  for (const k of ["accessToken", "expiresAt", "refreshToken", "error"]) delete out[k];
+  return out as S;
+}
+
+/**
+ * Decodes the encrypted session cookie (server side only) and returns the API access token,
+ * or null when there is no session, it failed to refresh, or the token has expired. Only the
+ * Cookie header is consulted. Refreshing is done by the proxy, which persists the new cookie.
+ */
+export async function readApiToken(headers: Headers): Promise<string | null> {
+  const cookie = headers.get("cookie");
+  if (!cookie) return null;
+  const token = (await getToken({
+    req: { headers: new Headers({ cookie }) },
+    secret: process.env.AUTH_SECRET,
+    secureCookie: process.env.APP_ENV !== "dev",
+    salt: sessionCookieName(),
+    cookieName: sessionCookieName(),
+  })) as EntraToken | null;
+  if (!token?.accessToken || token.error) return null;
+  if (token.expiresAt !== undefined && nowSeconds() >= token.expiresAt) return null;
+  return token.accessToken;
+}
+
+/** Applies Set-Cookie headers to a request Cookie header (so the same request sees a refreshed session). */
+export function mergeSetCookies(cookieHeader: string, setCookies: string[]): string {
+  const jar = new Map<string, string>();
+  for (const part of cookieHeader.split(/;\s*/)) {
+    const eq = part.indexOf("=");
+    if (eq > 0) jar.set(part.slice(0, eq), part.slice(eq + 1));
+  }
+  for (const sc of setCookies) {
+    const [pair, ...attrs] = sc.split(/;\s*/);
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq);
+    const value = pair.slice(eq + 1);
+    const expired = attrs.some((a) => /^max-age=0$/i.test(a)) || value === "";
+    if (expired) jar.delete(name);
+    else jar.set(name, value);
+  }
+  return [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
 }
