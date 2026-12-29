@@ -1,12 +1,8 @@
 # Checkov config for the IaC scan job (ci.yml: iac-scan). Pinned in CI: checkov==3.4.20.
+# Frameworks and directories are passed on the command line (bicep source and compiled ARM).
 # No blanket skips: each skip names one check ID, the date, and the reason.
-framework:
-  - bicep
-directory:
-  - infra
-compact: true
-quiet: true
 soft-fail: false
+skip-download: true
 skip-check:
   # 2026-12-29: Storage account networkAcls.bypass is 'None' on purpose (infra/modules/storage.bicep).
   # The account has publicNetworkAccess Disabled and is reached only through the blob and dfs
@@ -15,3 +11,8 @@ skip-check:
   # Revisit in Plan B when the hosted environment adds services (for example Azure Monitor export
   # or backup) that may need the trusted-services bypass.
   - CKV_AZURE_36
+  # 2026-12-29: ARM scan only. The storage account name is a Bicep parameter (a unique name built
+  # in main.bicep), so after compilation the ARM check sees "[parameters('name')]" and cannot
+  # verify the 3-24 lowercase alphanumeric rule. False positive from an unresolved parameter, not
+  # a real naming violation. Revisit in Plan B when real names are fixed per environment.
+  - CKV_AZURE_43

@@ -129,6 +129,27 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      # Any failed, non-skipped check fails the job (no soft-fail). Skips live in .checkov.yaml.
+      # The gate fails on ANY finding that is not skipped in .checkov.yaml. Checkov only has
+      # severity data with a Prisma API key, so this is stricter than HIGH/CRITICAL only.
+      # Checkov exits 0 on files it cannot parse, so checkov_gate.py also fails on parse errors.
       - run: pip install checkov==3.4.20
-      - run: checkov --config-file .checkov.yaml
+      - name: Compile every Bicep file to ARM JSON
+        run: |
+          az bicep install
+          mkdir -p arm
+          for f in infra/main.bicep infra/modules/*.bicep; do
+            az bicep build --file "$f" --outfile "arm/$(basename "$f" .bicep).json"
+          done
+      - name: Checkov on compiled ARM (scans every module, no parse errors allowed)
+        run: |
+          checkov -d arm --framework arm --config-file .checkov.yaml -o json > checkov-arm.json || true
+          python .github/scripts/checkov_gate.py checkov-arm.json
+      - name: Checkov on Bicep source
+        # checkov's bicep parser cannot read these three files; the ARM scan above covers them.
+        # Any other parse error, or any finding, fails the job.
+        run: |
+          checkov -d infra --framework bicep --config-file .checkov.yaml -o json > checkov-bicep.json || true
+          python .github/scripts/checkov_gate.py checkov-bicep.json \
+            --allow-parse-error infra/main.bicep \
+            --allow-parse-error infra/modules/network.bicep \
+            --allow-parse-error infra/modules/postgres.bicep
