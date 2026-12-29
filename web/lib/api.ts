@@ -5,11 +5,14 @@ export class ApiError extends Error {
   readonly status: number;
   /** The API's `detail` message, when it sent one. */
   readonly detail?: string;
-  constructor(status: number, detail?: string) {
+  /** The API answered 401 with `insufficient_claims` (the token lacks MFA): the session is invalid. */
+  readonly insufficientClaims: boolean;
+  constructor(status: number, detail?: string, insufficientClaims = false) {
     super(`API request failed with status ${status}`);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.insufficientClaims = insufficientClaims;
   }
 }
 
@@ -129,6 +132,12 @@ export type AuditPage = { records: AuditRecord[]; verified: boolean; reason?: st
 
 const CASE_ID_RE = /^[0-9a-f]{64}$/;
 
+/** ApiError for a non-2xx answer; a 401 `insufficient_claims` is flagged so callers send the user to sign in again. */
+async function apiError(res: Response): Promise<ApiError> {
+  const claims = res.status === 401 && (res.headers.get("WWW-Authenticate") ?? "").includes("insufficient_claims");
+  return new ApiError(res.status, await errorDetail(res), claims);
+}
+
 async function errorDetail(res: Response): Promise<string | undefined> {
   try {
     const body: unknown = await res.json();
@@ -156,7 +165,7 @@ async function request<T>(path: string, init?: { method: "POST"; body?: unknown 
     body: init?.body === undefined ? undefined : JSON.stringify(init.body),
     cache: "no-store",
   });
-  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  if (!res.ok) throw await apiError(res);
   return (await res.json()) as T;
 }
 
@@ -261,7 +270,7 @@ export async function fetchExport(id: string): Promise<Response> {
     headers: { Authorization: `Bearer ${session.token}`, Accept: "application/zip" },
     cache: "no-store",
   });
-  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  if (!res.ok) throw await apiError(res);
   return res;
 }
 
@@ -276,6 +285,6 @@ export async function fetchDocument(id: string, docId: string): Promise<Response
     headers: { Authorization: `Bearer ${session.token}`, Accept: "application/pdf" },
     cache: "no-store",
   });
-  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  if (!res.ok) throw await apiError(res);
   return res;
 }

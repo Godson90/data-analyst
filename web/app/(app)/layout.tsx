@@ -1,3 +1,4 @@
+import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { IndependenceProvider } from "@/components/case/independence-dialog";
 import { PendingProvider } from "@/components/case/pending-provider";
@@ -7,7 +8,7 @@ import { Header, type DevSwitcherProps } from "@/components/shell/header";
 import { Notice } from "@/components/notice";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { ApiError, getMe, listCases, listUsers, type Me } from "@/lib/api";
-import { devTokens, getSession } from "@/lib/session";
+import { SIGN_IN_PATH, devTokens, getSession } from "@/lib/session";
 
 function FullPageNotice({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -51,6 +52,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   await connection(); // request-time only; never prerender at build
   const session = await getSession();
   if (!session) {
+    // Outside dev, a configured app with no (or an unusable) session goes to Entra sign-in.
+    if (process.env.APP_ENV !== "dev" && process.env.API_BASE_URL) redirect(SIGN_IN_PATH);
     return (
       <FullPageNotice title="Not signed in">No credentials are configured for this session.</FullPageNotice>
     );
@@ -61,6 +64,9 @@ export default async function AppLayout({ children }: { children: React.ReactNod
     me = await getMe();
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) {
+      // Outside dev a 401 (including `insufficient_claims`, no MFA) means the session is invalid:
+      // sign in again. No retry: a refreshed token carries the same sign-in claims.
+      if (process.env.APP_ENV !== "dev") redirect(SIGN_IN_PATH);
       return (
         <FullPageNotice title="Session expired">
           Your session has expired; reload to sign in again.

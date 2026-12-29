@@ -1,13 +1,18 @@
 import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const session = vi.hoisted(() => ({
   getSession: vi.fn(),
   devTokens: vi.fn(() => null),
 }));
-vi.mock("@/lib/session", () => session);
+const redirect = vi.hoisted(() =>
+  vi.fn((to: string) => {
+    throw new Error(`REDIRECT:${to}`);
+  }),
+);
+vi.mock("@/lib/session", () => ({ ...session, SIGN_IN_PATH: "/api/auth/signin?callbackUrl=%2F" }));
 vi.mock("next/server", () => ({ connection: async () => {} }));
-vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ push: () => {}, refresh: () => {} }) }));
+vi.mock("next/navigation", () => ({ redirect, usePathname: () => "/", useRouter: () => ({ push: () => {}, refresh: () => {} }) }));
 vi.mock("@/app/actions", () => ({ switchDevUser: async () => {} }));
 vi.mock("next-themes", () => ({ useTheme: () => ({ resolvedTheme: "dark", setTheme: () => {} }) }));
 
@@ -32,7 +37,9 @@ beforeAll(() => {
     removeEventListener: () => {},
   })) as unknown as typeof window.matchMedia;
 });
+beforeEach(() => vi.stubEnv("APP_ENV", "dev"));
 afterEach(() => {
+  vi.unstubAllEnvs();
   cleanup();
   vi.clearAllMocks();
 });
@@ -92,5 +99,20 @@ describe("(app) layout", () => {
     expect(screen.queryByText("My queue")).toBeNull();
     expect(screen.getAllByText("All cases").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Audit log").length).toBeGreaterThan(0);
+  });
+
+  it("outside dev, redirects to sign-in when there is no Auth.js session", async () => {
+    vi.stubEnv("APP_ENV", "production");
+    vi.stubEnv("API_BASE_URL", "http://api");
+    session.getSession.mockResolvedValue(null);
+    await expect(AppLayout({ children: child })).rejects.toThrow("REDIRECT:/api/auth/signin?callbackUrl=%2F");
+  });
+
+  it("outside dev, redirects to sign-in on a 401 from the API (e.g. insufficient_claims), without retrying", async () => {
+    vi.stubEnv("APP_ENV", "production");
+    signedIn();
+    api.getMe.mockRejectedValue(new ApiError(401, undefined, true));
+    await expect(AppLayout({ children: child })).rejects.toThrow("REDIRECT:/api/auth/signin?callbackUrl=%2F");
+    expect(api.getMe).toHaveBeenCalledTimes(1);
   });
 });

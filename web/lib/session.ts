@@ -19,10 +19,20 @@ export function devTokens(): Record<string, string> | null {
   }
 }
 
+/** Where an unauthenticated non-dev user goes to sign in (Auth.js's sign-in page). */
+export const SIGN_IN_PATH = "/api/auth/signin?callbackUrl=%2F";
+
 export async function getSession(): Promise<Session | null> {
-  // TODO(phase-2): replace with Entra ID (MSAL) session
   const apiBase = process.env.API_BASE_URL;
   if (!apiBase) return null;
+
+  // DEV_TOKENS / DEV_BEARER_TOKEN and the dev cookie are honoured only when APP_ENV=dev.
+  if (process.env.APP_ENV !== "dev") {
+    const { auth } = await import("@/auth");
+    const s = await auth();
+    if (!s?.accessToken || s.error) return null;
+    return { apiBase, token: s.accessToken, devUser: null };
+  }
 
   const tokens = devTokens();
   if (tokens) {
