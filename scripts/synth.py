@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import subprocess
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -209,14 +211,56 @@ def control_totals(data: dict[str, pd.DataFrame]) -> dict[str, dict]:
     return out
 
 
-def write_dataset(data: dict[str, pd.DataFrame], out: Path) -> None:
-    """Write every table as CSV plus ``control_totals.json`` beside them."""
+MANIFEST_FILE = "generator_manifest.json"
+
+
+def _git_short_sha() -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], check=False,
+                           capture_output=True, text=True, timeout=10, cwd=Path(__file__).parent)
+        return r.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def write_generator_manifest(out: Path, *, name: str, seed: int | None,
+                             row_counts: dict[str, int]) -> None:
+    """Write ``generator_manifest.json``: generator, version (git short SHA), seed, row counts
+    and the SHA-256 of every other file in ``out`` (rerun after adding files to the directory)."""
+    out = Path(out)
+    files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(out.iterdir())
+             if p.is_file() and p.name not in (MANIFEST_FILE, "attestation.json")}
+    (out / MANIFEST_FILE).write_text(json.dumps(
+        {"generator": name, "version": _git_short_sha(), "seed": seed,
+         "row_counts": row_counts, "file_sha256": files}, sort_keys=True, indent=2) + "\n")
+
+
+def write_dataset(data: dict[str, pd.DataFrame], out: Path, *, seed: int | None = None) -> None:
+    """Write every table as CSV plus ``control_totals.json`` and the generator manifest."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     for name, df in data.items():
         df.to_csv(out / f"{name}.csv", index=False)
     (out / "control_totals.json").write_text(
         json.dumps(control_totals(data), sort_keys=True, indent=2) + "\n")
+    write_generator_manifest(out, name="scripts.synth", seed=seed,
+                             row_counts={k: len(v) for k, v in data.items()})
+
+
+def attest_outputs(out: Path, docs_out: Path | None = None) -> dict:
+    """Attest the generated files and write ``attestation.json`` into ``out``.
+
+    Raises ``RuntimeError`` (after writing the failed attestation) if any check finds anything.
+    Call after every file has been written; loaders refuse data without a passing attestation.
+    """
+    from common.attestation import ATTESTATION_FILE
+    from scripts.attest_synthetic import attest, write_attestation
+
+    att = attest(out, docs_out)
+    write_attestation(att, Path(out) / ATTESTATION_FILE)
+    if not att["passed"]:
+        raise RuntimeError(f"synthetic-data attestation failed: {len(att['findings'])} finding(s)")
+    return att
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -229,12 +273,16 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
     out = Path(args.out)
     data = generate(args.seed, args.payments)
-    write_dataset(data, out)
-    if args.docs_out:
+    write_dataset(data, out, seed=args.seed)
+    docs_out = Path(args.docs_out) if args.docs_out else None
+    if docs_out:
         from scripts.synth_docs import generate_documents
 
-        truth_docs = generate_documents(data, seed=args.seed, out_dir=Path(args.docs_out))
+        truth_docs = generate_documents(data, seed=args.seed, out_dir=docs_out)
         truth_docs.to_csv(out / "truth_documents.csv", index=False)
+        write_generator_manifest(out, name="scripts.synth", seed=args.seed,
+                                 row_counts={k: len(v) for k, v in data.items()})
+    attest_outputs(out, docs_out)
 
 
 if __name__ == "__main__":

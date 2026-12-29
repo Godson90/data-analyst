@@ -9,8 +9,9 @@ from db.documents import load_documents
 from db.source import load_inputs_to_db
 from detection.run import load_inputs, run_detection
 from mcp_servers.scope import load_scope
-from scripts.synth import generate, write_dataset
+from scripts.synth import generate
 from scripts.synth_docs import generate_documents
+from tests.extracts import attested_dataset
 
 
 class World:
@@ -42,7 +43,7 @@ def world(clean_db, tmp_path):
     data = generate(7)
     inp = tmp_path / "synth"
     inp.mkdir()
-    write_dataset(data, inp)
+    attested_dataset(data, inp)
     result = run_detection(load_inputs(inp))
     extract_id = load_inputs_to_db(clean_db, inp, result.manifest, source="test", as_of=date(2026, 1, 1), loaded_by="system:test")
     out = tmp_path / "docs"

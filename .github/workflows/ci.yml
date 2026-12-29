@@ -34,6 +34,10 @@ jobs:
           python-version: "3.12"
       - run: pip install -e '.[dev]'
       - run: ruff check .
+      - name: Generate synthetic test data and attest it is synthetic
+        run: |
+          python -m scripts.synth --out out/synth --docs-out out/docs
+          python -m scripts.attest_synthetic out/synth --docs out/docs --out out/attestation.json
       - run: pytest -q
       - run: pip-audit --skip-editable
 

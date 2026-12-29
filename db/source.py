@@ -21,6 +21,7 @@ from psycopg_pool import ConnectionPool
 
 from api.audit import AuditLog
 from api.evidence import InputMismatch, verify_inputs
+from common.attestation import verify_attestation
 from db.tx import bound
 from detection.run import _INPUTS, load_inputs
 from detection.schemas import EXCLUSION_COLS, validate_frame
@@ -74,7 +75,10 @@ def load_inputs_to_db(pool: ConnectionPool, input_dir: Path, manifest: dict, *,
     """Verify the CSVs against the manifest, replace all ``src_*`` rows atomically, tie the
     loaded rows and sums out to ``control_totals.json``, record the extract and audit it.
 
-    Raises ``InputMismatch`` (and changes nothing) when the hashes or control totals differ.
+    Raises ``InputMismatch`` (and changes nothing) when the hashes or control totals differ, and
+    ``AttestationError`` unless a passing synthetic-data ``attestation.json`` sits beside the
+    inputs and matches them. Its SHA-256 is stored on the extract. The pilot load path for real
+    data belongs to Plan C and is deliberately not offered here.
     """
     input_dir = Path(input_dir)
     verify_inputs(load_inputs(input_dir), manifest)  # raises InputMismatch
@@ -104,19 +108,21 @@ def load_inputs_to_db(pool: ConnectionPool, input_dir: Path, manifest: dict, *,
         )
         loaded = _loaded_totals(conn)
         tie = _tie_out(expected, loaded)  # raises; the transaction rolls back
+        attestation_sha = verify_attestation(input_dir)  # raises AttestationError; same
         hashes = dict(manifest.get("input_sha256", {}))
         row_counts = {k: v["rows"] for k, v in loaded.items()}
         conn.execute(
             "INSERT INTO data_extracts (extract_id, source, as_of, row_counts, control_totals,"
-            " input_sha256, tie_out, loaded_by, loaded_at)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            " input_sha256, tie_out, loaded_by, loaded_at, attestation_sha256)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (extract_id, source, as_of, Jsonb(row_counts), Jsonb(loaded), Jsonb(hashes),
-             Jsonb(tie), loaded_by, datetime.now(UTC)),
+             Jsonb(tie), loaded_by, datetime.now(UTC), attestation_sha),
         )
         AuditLog(pool).append(
             loaded_by, "data_extract_loaded", f"extract:{extract_id}",
             {"outcome": 200, "extract_id": str(extract_id), "source": source,
-             "as_of": as_of.isoformat(), "row_counts": row_counts, "input_sha256": hashes})
+             "as_of": as_of.isoformat(), "row_counts": row_counts, "input_sha256": hashes,
+             "attestation_sha256": attestation_sha})
     return extract_id
 
 

@@ -51,6 +51,8 @@ docker compose up -d db
 export DATABASE_URL=postgresql://audit:audit@127.0.0.1:5433/audit
 # 1. synthetic data
 .venv/bin/python -m scripts.synth --out out/synth --docs-out out/docs   # --docs-out also writes invoice PDFs
+#    (also writes generator_manifest.json and attestation.json; the loader refuses data without a passing
+#    attestation. Re-check by hand: python -m scripts.attest_synthetic out/synth --docs out/docs)
 # 2. detection run
 .venv/bin/python -m detection.run --input out/synth --out out/runs
 # 3. dev public key, user tokens and user list (the signing key is never written to disk)

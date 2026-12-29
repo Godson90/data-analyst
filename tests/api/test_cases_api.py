@@ -431,10 +431,11 @@ def test_dev_app_refuses_outside_dev(monkeypatch, env):
 
 @pytest.fixture(scope="module")
 def synth_dir(tmp_path_factory):
-    from scripts.synth import generate, write_dataset
+    from scripts.synth import generate
+    from tests.extracts import attested_dataset
 
     d = tmp_path_factory.mktemp("synth")
-    write_dataset(generate(7), d)
+    attested_dataset(generate(7), d)
     return d
 
 

@@ -8,7 +8,8 @@ import pytest
 from api.evidence import EvidenceIndex, InputMismatch
 from db.source import load_inputs_to_db, read_inputs
 from detection.run import hash_frame, load_inputs, run_detection, write_run
-from scripts.synth import generate, write_dataset
+from scripts.synth import generate
+from tests.extracts import attested_dataset
 
 KW = {"source": "test", "as_of": date(2026, 1, 1), "loaded_by": "system:test"}
 INPUT_KEYS = ("payments", "vendors", "employees", "exclusions")
@@ -18,7 +19,7 @@ INPUT_KEYS = ("payments", "vendors", "employees", "exclusions")
 def synth_run(tmp_path):
     d = tmp_path / "synth"
     d.mkdir()
-    write_dataset(generate(7), d)
+    attested_dataset(generate(7), d)
     result = run_detection(load_inputs(d))
     write_run(result, tmp_path / "runs")
     return d, result

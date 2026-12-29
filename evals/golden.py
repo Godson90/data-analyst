@@ -18,7 +18,7 @@ from api.cases import CaseStore
 from db.documents import load_documents
 from db.source import load_inputs_to_db
 from detection.run import load_inputs, run_detection
-from scripts.synth import generate, write_dataset
+from scripts.synth import attest_outputs, generate, write_dataset, write_generator_manifest
 from scripts.synth_docs import generate_documents
 
 SEED = 7
@@ -56,10 +56,13 @@ def seed_world(pool, workdir: Path, seed: int = SEED) -> Path:
     inp = workdir / "synth"
     inp.mkdir(parents=True, exist_ok=True)
     data = generate(seed)
-    write_dataset(data, inp)
+    write_dataset(data, inp, seed=seed)
     docs = workdir / "docs"
     generate_documents(data, seed=seed, out_dir=docs).to_csv(
         inp / "truth_documents.csv", index=False)
+    write_generator_manifest(inp, name="scripts.synth", seed=seed,
+                             row_counts={k: len(v) for k, v in data.items()})
+    attest_outputs(inp, docs)
     result = run_detection(load_inputs(inp))
     extract_id = load_inputs_to_db(pool, inp, result.manifest, source="synthetic eval",
                         as_of=date(2026, 1, 1), loaded_by="system:eval-loader")

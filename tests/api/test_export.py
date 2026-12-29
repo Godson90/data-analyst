@@ -168,6 +168,20 @@ def test_no_unmasked_bank_number_anywhere(eclient, auth, case_ids, run_id, clean
     assert "\u20261098" in z.read("workpaper.md").decode()  # last-4 kept
 
 
+def test_no_nine_digit_run_in_any_export_file(eclient, auth, case_ids, run_id):
+    """S9: besides the two planted numbers, no export file carries a 9+ digit run (the PDF is
+    rendered from the markdown and its xref table has long digit runs of its own)."""
+    from common.masking import _LONG_DIGITS
+
+    h = auth("auditor-1", "auditor")
+    _edit(eclient, case_ids["a1"], h, f"## Summary\n\n- Vendor account {BANK2} noted.\n")
+    z = _zip(_export(eclient, case_ids["a1"], h))
+    for name in z.namelist():
+        if name.endswith(".pdf"):
+            continue
+        assert not _LONG_DIGITS.findall(z.read(name).decode("utf-8", "replace")), name
+
+
 def test_evidence_index_citations(eclient, auth, case_ids, run_id):
     z = _zip(_export(eclient, case_ids["a1"], auth("auditor-1", "auditor")))
     idx = json.loads(z.read("evidence_index.json"))
