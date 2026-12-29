@@ -1,13 +1,18 @@
-"""Human review of a dossier: per-claim verifications and versioned workpaper edits.
+"""Human review: per-claim verifications, versioned workpaper edits, independence statements,
+supervisory review notes and referral approvals.
 
-Both tables are append-only. Every function joins the caller's bound transaction (see
-db.tx.bound) when there is one, so the change and its audit record commit together.
+All are append-only, except that a review note may gain its resolution once. Functions taking a
+pool join the caller's bound transaction (see db.tx.bound) when there is one; those taking a
+connection run inside a CaseStore mutation, under the case row lock. Either way the change and
+its audit record commit together.
 """
 
 from __future__ import annotations
 
 import difflib
 from contextlib import nullcontext
+
+from psycopg.types.json import Jsonb
 
 from db.tx import current_connection
 
@@ -71,3 +76,86 @@ def workpaper_view(pool, run_id, ai_draft: str) -> dict:
         ai_draft.splitlines(keepends=True), current.splitlines(keepends=True),
         fromfile="ai_draft", tofile="current"))
     return {"ai_draft": ai_draft, "current": current, "versions": versions, "diff": diff}
+
+
+# --- supervisory review (T6, T7): independence, review notes, referral approvals ----------
+
+PARTIES_MAX = 50
+
+
+def has_independence(pool, case_id: str, user_id: str) -> bool:
+    """Statements are append-only, so a check before the change cannot go stale."""
+    with _conn(pool) as conn:
+        return conn.execute(
+            "SELECT 1 FROM independence_statements WHERE case_id = %s AND user_id = %s",
+            (case_id, user_id)).fetchone() is not None
+
+
+def add_independence(pool, *, case_id, user_id, statement, parties_checked) -> bool:
+    """Insert the statement; False if this user already recorded one on this case."""
+    with _conn(pool) as conn:
+        return conn.execute(
+            "INSERT INTO independence_statements (case_id, user_id, statement, parties_checked)"
+            " VALUES (%s, %s, %s, %s) ON CONFLICT (case_id, user_id) DO NOTHING RETURNING 1",
+            (case_id, user_id, statement, Jsonb(list(parties_checked)))).fetchone() is not None
+
+
+def add_review_note(conn, *, case_id, run_id, author, body) -> int:
+    return conn.execute(
+        "INSERT INTO review_notes (case_id, run_id, author, body) VALUES (%s, %s, %s, %s)"
+        " RETURNING id", (case_id, run_id, author, body)).fetchone()["id"]
+
+
+def lock_review_note(conn, case_id: str, note_id: int) -> dict | None:
+    return conn.execute(
+        "SELECT id, author, resolution FROM review_notes WHERE id = %s AND case_id = %s"
+        " FOR UPDATE", (note_id, case_id)).fetchone()
+
+
+def resolve_review_note(conn, *, note_id, resolution, resolved_by) -> None:
+    conn.execute(
+        "UPDATE review_notes SET resolution = %s, resolved_by = %s, resolved_at = now()"
+        " WHERE id = %s AND resolution IS NULL", (resolution, resolved_by, note_id))
+
+
+def has_unresolved_notes(conn, case_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM review_notes WHERE case_id = %s AND resolution IS NULL LIMIT 1",
+        (case_id,)).fetchone() is not None
+
+
+def has_verified(conn, case_id: str, user_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM claim_verifications WHERE case_id = %s AND verifier = %s LIMIT 1",
+        (case_id, user_id)).fetchone() is not None
+
+
+def has_approved(conn, case_id: str, user_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM referral_approvals WHERE case_id = %s AND approver = %s",
+        (case_id, user_id)).fetchone() is not None
+
+
+def add_referral_approval(conn, case_id: str, approver: str) -> None:
+    conn.execute("INSERT INTO referral_approvals (case_id, approver) VALUES (%s, %s)",
+                 (case_id, approver))
+
+
+def review_state(pool, case_id: str) -> dict:
+    """Review notes, independence statements and referral approvals for the case detail."""
+    with _conn(pool) as conn:
+        notes = conn.execute(
+            "SELECT id, run_id, author, body, created_at, resolution, resolved_by, resolved_at"
+            " FROM review_notes WHERE case_id = %s ORDER BY id", (case_id,)).fetchall()
+        indep = conn.execute(
+            "SELECT user_id, statement, parties_checked, created_at FROM independence_statements"
+            " WHERE case_id = %s ORDER BY created_at, user_id", (case_id,)).fetchall()
+        approvals = conn.execute(
+            "SELECT approver, created_at FROM referral_approvals WHERE case_id = %s"
+            " ORDER BY created_at, approver", (case_id,)).fetchall()
+    return {
+        "review_notes": [{**dict(n), "run_id": None if n["run_id"] is None else str(n["run_id"])}
+                         for n in notes],
+        "independence": [dict(r) for r in indep],
+        "referral_approvals": [dict(r) for r in approvals],
+    }

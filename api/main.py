@@ -2,10 +2,16 @@
 
 Access rules (a principal with several roles gets the union):
 - auditor: reads and dispositions only the cases assigned to them;
-- supervisor: reads and dispositions all cases; approves referrals, but never for a
-  case they confirmed themselves (two-person rule);
+- supervisor: reads and dispositions all cases; writes and resolves review notes; approves
+  referrals. A referral needs two distinct supervisors, neither of whom confirmed the case or
+  verified any of its claims, and no unresolved review note;
+- qa: reads all cases (dossiers and workpapers included), verifies claims on any case and
+  writes review notes; never dispositions, reassigns, edits workpapers or approves referrals;
 - oversight: reads all cases, changes nothing;
 - data_steward / admin: no access to case data (403).
+
+A user must record an independence statement on a case before their first disposition,
+claim verification or workpaper edit on it (else 409).
 
 A case that exists but is not visible to the caller gets the same 404 as an unknown
 id, so ids cannot be probed. Every request that reaches a handler is written to the
@@ -43,7 +49,15 @@ from api import dossier as dossier_db
 from api import review, settings_api
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
-from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitted
+from api.cases import (
+    Case,
+    CaseState,
+    CaseStore,
+    InvalidTransition,
+    NotPermitted,
+    ReviewNoteNotFound,
+    ReviewNotesOpen,
+)
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
 from api.text import validate_reason
@@ -54,10 +68,13 @@ from db.pool import make_pool
 from db.source import latest_extract_id, load_inputs_to_db, read_extract, read_manifest
 from db.tx import bound
 
-READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
-READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
+READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight, Role.qa})
+READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight, Role.qa})
 DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
 VERIFY_ROLES = frozenset({Role.auditor, Role.supervisor, Role.qa})
+REVIEW_NOTE_ROLES = frozenset({Role.supervisor, Role.qa})
+NEEDS_INDEPENDENCE = {"detail": "Independence statement required"}
+PARTIES_REQUIRED_RULES = frozenset({"VEND_EMP"})  # vendor-employee: say whom you checked
 NOT_FOUND = {"detail": "Case not found"}
 SOURCE_LOAD_LOCK_ID = 7262002  # serializes first-start source load + case seeding
 LOG = logging.getLogger(__name__)
@@ -120,6 +137,32 @@ class WorkpaperBody(BaseModel):
 
     _valid_body = field_validator("body_md")(
         lambda v: validate_reason(v, max_len=review.WORKPAPER_MAX))
+
+
+class IndependenceBody(BaseModel):
+    statement: str
+    parties_checked: list[str] = Field(max_length=review.PARTIES_MAX)
+
+    _valid_statement = field_validator("statement")(validate_reason)
+
+    @field_validator("parties_checked")
+    @classmethod
+    def _valid_parties(cls, value: list[str]) -> list[str]:
+        for party in value:
+            validate_reason(party, max_len=200)
+        return value
+
+
+class ReviewNoteBody(BaseModel):
+    body: str
+
+    _valid_body = field_validator("body")(validate_reason)
+
+
+class ResolutionBody(BaseModel):
+    resolution: str
+
+    _valid_resolution = field_validator("resolution")(validate_reason)
 
 
 class AssignBody(BaseModel):
@@ -276,7 +319,11 @@ def create_app(
         body = case_json(case, detail=True, evidence=evidence)
         body["extract"] = (read_extract(pool, case.extract_id)
                            if pool is not None and case.extract_id else None)
+        body.update(jsonable_encoder(review.review_state(store.pool, case.case_id)))
         return body
+
+    def independent(p: Principal, case_id: str) -> bool:
+        return review.has_independence(store.pool, case_id, p.user_id)
 
     def respond(p: Principal, action: str, target: str, status: int, body, **extra):
         audit.append(p.user_id, action, audit_target(target), {"outcome": status, **extra})
@@ -370,6 +417,8 @@ def create_app(
             return respond(p, "disposition", case_id, 404, NOT_FOUND)
         if not _can_disposition(p, case):
             return forbidden(p, "disposition", case_id)
+        if not independent(p, case_id):
+            return respond(p, "disposition", case_id, 409, NEEDS_INDEPENDENCE)
         moves = {"from_state": case.state.value, "to_state": body.state.value,
                  "reason": body.reason}
         try:
@@ -497,13 +546,106 @@ def create_app(
         try:
             updated = store.approve_referral(
                 case_id, p.user_id, body.reason,
-                audit=audit_change(p, "referral", case_id, reason=body.reason,
-                                   reason_sha256=_sha256(body.reason)),
+                audit=audit_change(
+                    p, "referral", case_id, reason=body.reason,
+                    reason_sha256=_sha256(body.reason),
+                    approval=lambda c: 1 if c.state is CaseState.confirmed else 2,
+                    to_state=lambda c: (CaseState.referral_pending_second.value
+                                        if c.state is CaseState.confirmed
+                                        else CaseState.referral_approved.value)),
             )
+        except NotPermitted as exc:
+            return denied(p, "referral", case_id, exc)
+        except ReviewNotesOpen:
+            return respond(p, "referral", case_id, 409, {
+                "detail": "Every review note on the case must be resolved before referral"})
         except InvalidTransition:
             return respond(p, "referral", case_id, 409, {
-                "detail": "Referral needs a confirmed case and an approver other than "
-                          "the person who confirmed it"})
+                "detail": "Referral needs a confirmed case awaiting approval"})
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=detail_json(updated))
+
+    @app.post("/cases/{case_id}/independence")
+    def record_independence(case_id: str, body: IndependenceBody, p: Caller):
+        action = "record_independence"  # the success record is "independence_recorded"
+        if not p.roles & (DISPOSITION_ROLES | {Role.qa}):
+            return forbidden(p, action, case_id)
+        case = store.get(case_id)
+        if case is None or not (Role.qa in p.roles or _can_read(p, case)):
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        if Role.qa not in p.roles and not _can_disposition(p, case):
+            return forbidden(p, action, case_id)
+        if case.finding.rule_id in PARTIES_REQUIRED_RULES and not body.parties_checked:
+            return respond(p, action, case_id, 422, {
+                "detail": "List the parties checked for this kind of case"})
+        parties_json = json.dumps(body.parties_checked, ensure_ascii=False)
+        try:
+            with store.pool.connection() as conn, bound(conn):
+                inserted = review.add_independence(
+                    store.pool, case_id=case_id, user_id=p.user_id,
+                    statement=body.statement, parties_checked=body.parties_checked)
+                if inserted:
+                    audit.append(p.user_id, "independence_recorded", audit_target(case_id),
+                                 {"outcome": 200, "statement_sha256": _sha256(body.statement),
+                                  "parties_sha256": _sha256(parties_json),
+                                  "parties_count": len(body.parties_checked)})
+        except Exception:  # noqa: BLE001 - row and audit record roll back together
+            return internal_error()
+        if not inserted:  # statements are append-only: one per user per case
+            return respond(p, action, case_id, 409, {
+                "detail": "Independence statement already recorded"})
+        return JSONResponse(status_code=200, content=detail_json(store.get(case_id)))
+
+    @app.post("/cases/{case_id}/review-notes")
+    def add_review_note(case_id: str, body: ReviewNoteBody, p: Caller):
+        action = "add_review_note"  # the success record is "review_note_added"
+        if not p.roles & REVIEW_NOTE_ROLES:
+            return forbidden(p, action, case_id)
+        if store.get(case_id) is None:
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        dossier = dossier_db.latest_dossier(pool, case_id) if pool is not None else None
+        run_id = None if dossier is None else dossier["run_id"]
+
+        def hook(case: Case, note_id: int) -> None:
+            try:
+                audit.append(p.user_id, "review_note_added", audit_target(case_id),
+                             {"outcome": 200, "note_id": note_id, "run_id": run_id,
+                              "body_sha256": _sha256(body.body)})
+            except Exception as exc:
+                raise AuditWriteError("audit write failed") from exc
+
+        try:
+            updated = store.add_review_note(case_id, p.user_id, body.body, run_id, audit=hook)
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=detail_json(updated))
+
+    @app.post("/cases/{case_id}/review-notes/{note_id}/resolution")
+    def resolve_review_note(case_id: str, note_id: int, body: ResolutionBody, p: Caller):
+        action = "resolve_review_note"  # the success record is "review_note_resolved"
+        if not p.roles & DISPOSITION_ROLES:
+            return forbidden(p, action, case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        if not _can_disposition(p, case):
+            return forbidden(p, action, case_id)
+        try:
+            updated = store.resolve_review_note(
+                case_id, note_id, p.user_id, body.resolution,
+                audit=audit_change(p, "review_note_resolved", case_id, note_id=note_id,
+                                   resolution_sha256=_sha256(body.resolution)),
+                authorize=lambda locked: authorize_disposition(locked, p),
+            )
+        except ReviewNoteNotFound:
+            return respond(p, action, case_id, 404, {"detail": "Review note not found"},
+                           note_id=note_id)
+        except NotPermitted as exc:
+            return denied(p, action, case_id, exc)
+        except InvalidTransition:
+            return respond(p, action, case_id, 409, {"detail": "Review note already resolved"},
+                           note_id=note_id)
         except AuditWriteError:
             return internal_error()
         return JSONResponse(status_code=200, content=detail_json(updated))
@@ -578,6 +720,8 @@ def create_app(
         dossier = dossier_db.latest_dossier(pool, case_id)
         if claim_id not in review.dossier_claim_ids(dossier):
             return respond(p, action, case_id, 404, {"detail": "Claim not found"})
+        if not independent(p, case_id):
+            return respond(p, action, case_id, 409, NEEDS_INDEPENDENCE)
         try:
             with pool.connection() as conn, bound(conn):
                 review.add_verification(
@@ -614,6 +758,8 @@ def create_app(
         denied_response, dossier = _workpaper_access(p, action, case_id, DISPOSITION_ROLES)
         if denied_response is not None:
             return denied_response
+        if not independent(p, case_id):
+            return respond(p, action, case_id, 409, NEEDS_INDEPENDENCE)
         try:
             with pool.connection() as conn, bound(conn):
                 review.add_workpaper_version(

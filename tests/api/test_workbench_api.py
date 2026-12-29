@@ -12,6 +12,8 @@ from api.evidence import EvidenceIndex
 from api.main import create_app
 from api.users import UserDirectory
 
+pytestmark = pytest.mark.usefixtures("independent")  # see conftest
+
 USERS = json.dumps({
     "auditor-1": {"display_name": "Dana R.", "roles": ["auditor"]},
     "auditor-2": {"display_name": "Eli K.", "roles": ["auditor"]},

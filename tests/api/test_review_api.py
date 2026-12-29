@@ -7,6 +7,8 @@ from psycopg.types.json import Jsonb
 
 from api.main import create_app
 
+pytestmark = pytest.mark.usefixtures("independent")  # see conftest
+
 DRAFT = "# Workpaper\nline one\nline two\n"
 
 

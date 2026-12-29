@@ -123,3 +123,27 @@ def audit(clean_db) -> AuditLog:
 def client(store, audit, verifier, monkeypatch) -> TestClient:
     monkeypatch.delenv("WEB_ORIGIN", raising=False)
     return TestClient(create_app(store, audit, verifier))
+
+
+INDEPENDENT_USERS = ("auditor-1", "auditor-2", "sup-1", "sup-2", "s-1", "s-2", "q-1", "q-2")
+
+
+def record_independence(pool, case_ids, users=INDEPENDENT_USERS) -> None:
+    """Record an independence statement for each user on each case (directly, unaudited)."""
+    with pool.connection() as conn:
+        for case_id in case_ids:
+            for user in users:
+                conn.execute(
+                    "INSERT INTO independence_statements (case_id, user_id, statement,"
+                    " parties_checked) VALUES (%s, %s, 'No conflict.', '[\"vendor\"]')"
+                    " ON CONFLICT DO NOTHING", (case_id, user))
+
+
+@pytest.fixture
+def independent(clean_db, case_ids) -> None:
+    """The usual test users have recorded independence on the three test cases.
+
+    Modules whose tests disposition, verify claims or edit workpapers use this via
+    ``pytestmark = pytest.mark.usefixtures("independent")``; the gate itself is tested
+    without it."""
+    record_independence(clean_db, case_ids.values())

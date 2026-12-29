@@ -6,6 +6,8 @@ import pytest
 from api.cases import CaseState
 from api.text import validate_reason
 
+pytestmark = pytest.mark.usefixtures("independent")  # see conftest
+
 BAD = [
     "", "   ", "\u200b\u200b", "\u202eabc", "\u202e", "a\x00b", "a\x07b", "\x85",
     "a\u2066b", "a\u2060b", "a\ufeffb", "a\x7fb", "x" * 2001,

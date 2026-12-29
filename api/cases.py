@@ -5,7 +5,12 @@ transitions::
 
     open            -> confirmed | not_an_exception | needs_follow_up
     needs_follow_up -> confirmed | not_an_exception
-    confirmed       -> referral_approved   (via approve_referral only; approver != confirmed_by)
+    confirmed               -> referral_pending_second  (first supervisor approval)
+    referral_pending_second -> referral_approved        (second, distinct supervisor approval)
+
+Referral moves only via approve_referral. An approver may not be the one who confirmed the
+case, may not have verified any of its claims, and may approve only once (403); no approval
+is taken while a review note on the case is unresolved (409).
 
 Everything else raises :class:`InvalidTransition`. Who may call what (roles,
 assignment) is enforced by the API layer; this module enforces the state machine
@@ -35,6 +40,7 @@ from enum import StrEnum
 
 from psycopg.types.json import Jsonb
 
+from api import review
 from db.tx import bound
 from detection.models import Finding
 
@@ -44,6 +50,7 @@ class CaseState(StrEnum):
     confirmed = "confirmed"
     not_an_exception = "not_an_exception"
     needs_follow_up = "needs_follow_up"
+    referral_pending_second = "referral_pending_second"
     referral_approved = "referral_approved"
 
 
@@ -61,6 +68,14 @@ Authorize = Callable[["Case"], None]
 
 class InvalidTransition(Exception):
     """The requested state change is not allowed from the case's current state."""
+
+
+class ReviewNotesOpen(InvalidTransition):
+    """A referral approval was refused because a review note on the case is unresolved."""
+
+
+class ReviewNoteNotFound(KeyError):
+    pass
 
 
 class NotPermitted(Exception):
@@ -148,6 +163,10 @@ STATEMENT_TIMEOUT = "15s"
 class CaseStore:
     def __init__(self, pool) -> None:
         self._pool = pool
+
+    @property
+    def pool(self):
+        return self._pool
 
     def seed(self, findings: Iterable[Finding], assignments: dict[str, set[str]],
              extract_id=None) -> int:
@@ -314,20 +333,65 @@ class CaseStore:
         self, case_id: str, approver: str, reason: str = "", audit: AuditHook | None = None,
         authorize: Authorize | None = None,
     ) -> Case:
+        """One supervisor's approval: confirmed -> referral_pending_second -> referral_approved.
+
+        Runs under the case row lock, so concurrent approvals are serialised: the second
+        re-reads the state and the approvals the first committed."""
         def validate(case: Case) -> None:
-            if case.state is not CaseState.confirmed:
+            if case.state not in (CaseState.confirmed, CaseState.referral_pending_second):
                 raise InvalidTransition("only confirmed cases can be referred")
-            if case.confirmed_by is None or approver == case.confirmed_by:
-                raise InvalidTransition(
-                    "referral must be approved by someone other than the confirming auditor"
-                )
 
         def apply(conn, case: Case) -> None:
-            self._record(
-                conn, case, approver, CaseState.referral_approved, reason, referred_by=approver
-            )
+            confirmed_it = approver == case.confirmed_by or any(
+                h.get("to_state") == CaseState.confirmed.value and h.get("actor") == approver
+                for h in case.history)
+            if (confirmed_it or review.has_verified(conn, case_id, approver)
+                    or review.has_approved(conn, case_id, approver)):
+                raise NotPermitted(403)
+            if review.has_unresolved_notes(conn, case_id):
+                raise ReviewNotesOpen("a review note on the case is unresolved")
+            review.add_referral_approval(conn, case_id, approver)
+            final = case.state is CaseState.referral_pending_second
+            new = CaseState.referral_approved if final else CaseState.referral_pending_second
+            self._record(conn, case, approver, new, reason,
+                         referred_by=approver if final else None)
 
         return self._mutate(case_id, audit, validate, apply, authorize)
+
+    def add_review_note(
+        self, case_id: str, author: str, body: str, run_id: str | None,
+        audit: Callable[[Case, int], None] | None = None, authorize: Authorize | None = None,
+    ) -> Case:
+        """Under the case row lock, so a note and a referral approval are serialised.
+
+        ``audit`` is called with the locked case and the new note's id."""
+        made: dict[str, int] = {}
+
+        def apply(conn, case: Case) -> None:
+            made["id"] = review.add_review_note(conn, case_id=case_id, run_id=run_id,
+                                                author=author, body=body)
+
+        hook = None if audit is None else (lambda case: audit(case, made["id"]))
+        return self._mutate(case_id, hook, lambda case: None, apply, authorize)
+
+    def resolve_review_note(
+        self, case_id: str, note_id: int, actor: str, resolution: str,
+        audit: AuditHook | None = None, authorize: Authorize | None = None,
+    ) -> Case:
+        """Raises ReviewNoteNotFound for a note not on this case, NotPermitted(403) when the
+        actor wrote it, and InvalidTransition when it is already resolved."""
+        def apply(conn, case: Case) -> None:
+            note = review.lock_review_note(conn, case_id, note_id)
+            if note is None:
+                raise ReviewNoteNotFound(note_id)
+            if note["author"] == actor:
+                raise NotPermitted(403)
+            if note["resolution"] is not None:
+                raise InvalidTransition("review note already resolved")
+            review.resolve_review_note(conn, note_id=note_id, resolution=resolution,
+                                       resolved_by=actor)
+
+        return self._mutate(case_id, audit, lambda case: None, apply, authorize)
 
     def add_note(
         self, case_id: str, author: str, text: str, audit: AuditHook | None = None,

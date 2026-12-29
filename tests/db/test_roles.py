@@ -148,3 +148,29 @@ def test_review_tables_append_only_for_app_runtime(make_login, clean_db, table):
 @pytest.mark.parametrize("table", ["claim_verifications", "workpaper_versions"])
 def test_mcp_reader_has_no_access_to_review_tables(make_login, table):
     _refused(make_login("mcp_reader"), f"SELECT * FROM {table}")
+
+
+@pytest.mark.parametrize("table", ["independence_statements", "referral_approvals"])
+def test_referral_and_independence_tables_append_only_for_app_runtime(make_login, clean_db, table):
+    url = make_login("app_runtime")
+    _refused(url, f"UPDATE {table} SET case_id = case_id")
+    _refused(url, f"DELETE FROM {table}")
+    with psycopg.connect(url) as conn:
+        conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+
+
+def test_review_notes_only_resolution_columns_updatable(make_login, clean_db):
+    url = make_login("app_runtime")
+    for col in ("body", "author", "case_id", "created_at", "run_id"):
+        _refused(url, f"UPDATE review_notes SET {col} = {col}")
+    _refused(url, "DELETE FROM review_notes")
+    with psycopg.connect(url) as conn:
+        conn.execute("INSERT INTO review_notes (case_id, author, body) VALUES ('c1', 'q', 'n')")
+        conn.execute("UPDATE review_notes SET resolution = 'done', resolved_by = 'a',"
+                     " resolved_at = now() WHERE case_id = 'c1'")
+        conn.rollback()
+
+
+@pytest.mark.parametrize("table", ["review_notes", "independence_statements", "referral_approvals"])
+def test_mcp_reader_has_no_access_to_referral_tables(make_login, table):
+    _refused(make_login("mcp_reader"), f"SELECT * FROM {table}")

@@ -6,6 +6,8 @@ import pytest
 
 from api.cases import CaseState, NotPermitted
 
+pytestmark = pytest.mark.usefixtures("independent")  # see conftest
+
 
 @pytest.fixture
 def stale_get(store, case_ids, monkeypatch):

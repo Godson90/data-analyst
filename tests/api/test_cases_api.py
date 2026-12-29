@@ -15,11 +15,14 @@ from api.cases import (
     CaseState,
     CaseStore,
     InvalidTransition,
+    NotPermitted,
     finding_from_json,
     finding_to_json,
 )
 from api.main import create_app, dev_app
 from tests.extracts import make_extract
+
+pytestmark = pytest.mark.usefixtures("independent")  # see conftest
 
 REF = {"reason": "Approved for referral"}
 
@@ -169,11 +172,14 @@ def test_invalid_transitions(store, case_ids, path):
 def test_store_two_person_rule(store, case_ids):
     store.disposition(case_ids["a1"], CaseState.confirmed, "sup-1", "ok")
     assert store.get(case_ids["a1"]).confirmed_by == "sup-1"
-    with pytest.raises(InvalidTransition):
+    with pytest.raises(NotPermitted):
         store.approve_referral(case_ids["a1"], "sup-1")
     case = store.approve_referral(case_ids["a1"], "sup-2")
-    assert case.state is CaseState.referral_approved and case.referred_by == "sup-2"
-    assert [h["to_state"] for h in case.history] == ["confirmed", "referral_approved"]
+    assert case.state is CaseState.referral_pending_second and case.referred_by is None
+    case = store.approve_referral(case_ids["a1"], "sup-3")
+    assert case.state is CaseState.referral_approved and case.referred_by == "sup-3"
+    assert [h["to_state"] for h in case.history] == [
+        "confirmed", "referral_pending_second", "referral_approved"]
 
 
 # --- API: visibility ----------------------------------------------------------------------
@@ -308,7 +314,7 @@ def test_same_person_cannot_confirm_and_refer(client, auth, case_ids, store):
     r = client.post(f"/cases/{case_ids['a2']}/disposition", headers=h,
                     json={"state": "confirmed", "reason": "verified"})
     assert r.status_code == 200
-    assert client.post(f"/cases/{case_ids['a2']}/referral", headers=h, json=REF).status_code == 409
+    assert client.post(f"/cases/{case_ids['a2']}/referral", headers=h, json=REF).status_code == 403
     assert store.get(case_ids["a2"]).state is CaseState.confirmed
 
 
@@ -317,8 +323,11 @@ def test_two_person_referral_succeeds(client, auth, case_ids):
                 json={"state": "confirmed", "reason": "verified"})
     r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     assert r.status_code == 200
-    assert r.json()["state"] == "referral_approved"
+    assert r.json()["state"] == "referral_pending_second"
     assert r.json()["history"][-1]["actor"] == "sup-1"
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-2", "supervisor"), json=REF)
+    assert r.status_code == 200
+    assert r.json()["state"] == "referral_approved" and r.json()["referred_by"] == "sup-2"
 
 
 def test_referral_from_open_state_409(client, auth, case_ids):
@@ -537,6 +546,9 @@ def test_seed_is_idempotent_under_concurrent_start(dev_env, clean_db):
     h = {"Authorization": f"Bearer {tokens['supervisor-1']}"}
     with TestClient(apps[0]) as c:
         case_id = c.get("/cases", headers=h).json()[0]["case_id"]
+        assert c.post(f"/cases/{case_id}/independence", headers=h,
+                      json={"statement": "No conflict.", "parties_checked": ["v"]}
+                      ).status_code == 200
         r = c.post(f"/cases/{case_id}/disposition", headers=h,
                    json={"state": "confirmed", "reason": "ok"})
         assert r.status_code == 200
@@ -641,7 +653,7 @@ def test_successful_changes_audited_in_apply_order(client, auth, case_ids, audit
     assert [r["seq"] for r in recs] == sorted(r["seq"] for r in recs)
     assert [(r["target"], r["detail"].get("to_state")) for r in recs] == [
         (case_ids["both"], "needs_follow_up"), (case_ids["a1"], "confirmed"),
-        (case_ids["both"], "confirmed"), (case_ids["a1"], None),
+        (case_ids["both"], "confirmed"), (case_ids["a1"], "referral_pending_second"),
     ]
     assert recs[1]["detail"]["from_state"] == "open"
     assert recs[2]["detail"]["from_state"] == "needs_follow_up"

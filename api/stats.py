@@ -50,7 +50,9 @@ def compute_stats(cases: list[Case], evidence: EvidenceIndex | None) -> dict:
             if paid:
                 months[paid[0]] += f.amount_at_risk
 
-    confirmed = by_state[CaseState.confirmed.value]
+    # a case awaiting its second referral sign-off is still awaiting referral
+    confirmed = (by_state[CaseState.confirmed.value]
+                 + by_state[CaseState.referral_pending_second.value])
     referred = by_state[CaseState.referral_approved.value]
     decided = confirmed + referred + by_state[CaseState.not_an_exception.value]
 

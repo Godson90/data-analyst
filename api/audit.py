@@ -112,6 +112,9 @@ CHANGE_ACTIONS = frozenset(
         "model_kill_switch",
         "claim_verified",
         "workpaper_edited",
+        "independence_recorded",
+        "review_note_added",
+        "review_note_resolved",
     }
 )
 _KINDS = frozenset({"all", "changes", "denied", "agent"})
