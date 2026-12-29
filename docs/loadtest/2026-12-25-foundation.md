@@ -124,3 +124,44 @@ row).
 - Only 149 cases for 240 auditors: most auditors have no case, which lowers case-endpoint
   traffic and raises `/stats` share. Supervisors and oversight list all cases per
   `/cases` call.
+
+## Phase 3A A8 re-run (audit_head lock taken last, 5 s lock / 15 s statement timeouts)
+
+Date 2026-12-28, code at 9232294 (`CaseStore._mutate` applies the change, then writes the
+audit record, so the global `audit_head` row lock is held only for the audit insert and commit).
+Same machine, data (`synth --payments 20000`, 149 cases, fresh `audit_load`, 300 dev users),
+`uvicorn --workers 4`, and Locust `-u 300 -r 30 -t 10m --stop-timeout 30` as the Final run.
+Deviations from the Final run, stated so the comparison is read correctly:
+
+- **Scenario file:** the current `loadtest/locustfile.py` is the Plan B mix (dossier runs and
+  referrals, which need the agent worker, MCP servers and keys; the worker was not started).
+  The re-run used the scenario as it stood at c9d0c0f (the Final run's file, no dossier or
+  referral traffic), kept outside the repo, so the mix matches the Phase 2 figures. A first
+  attempt with the current file was discarded: every referral call returned 422 (the scenario
+  posts no `reason`, which A6 made mandatory; a harness bug, not an API regression) and the
+  laptop slept mid-run (the 10-minute run took 23 minutes), so its latencies mean nothing.
+  The re-run was held awake with `caffeinate`.
+- **`AUDIT_FULL_VERIFY_SECONDS=300`** (the default) instead of 60, so the periodic full scan
+  fired fewer times than in the Final run (about 2 per worker instead of about 10). Some of the
+  improvement over the Final run is therefore not due to A8. A like-for-like effect of A8 alone
+  would need the Final run's 60 s setting; that was not measured.
+- `loadtest.check --baseline 0`: no readiness probe was sent, so there is no baseline row.
+
+| Endpoint | Requests | Failures | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| GET /cases | 23,790 | 0 | 8 | 15 | 63 | 483 |
+| GET /cases/{id} | 15,242 | 0 | 6 | 13 | 19 | 349 |
+| GET /cases/{id}/evidence | 8,590 | 0 | 6 | 13 | 18 | 282 |
+| GET /stats | 37,434 | 0 | 8 | 15 | 21 | 493 |
+| GET /audit?kind=changes | 939 | 0 | 14 | 30 | 43 | 70 |
+| GET /users (setup) | 39 | 0 | 20 | 93 | 100 | 100 |
+| POST /cases/{id}/notes | 4,020 | 0 | 10 | 19 | 27 | 248 |
+| POST /cases/{id}/disposition | 201 | 0 | 10 | 17 | 25 | 55 |
+| POST /cases/{id}/assignment | 238 | 0 | 11 | 21 | 25 | 28 |
+| **Aggregated** | **90,493** | **0** | 8 | **15** | 26 | 493 |
+
+- Aggregated p95 15 ms against the Phase 2 Final run's 150 ms; write p95 17-21 ms against
+  24-250 ms. At or below the Phase 2 figure on every row. 0 failures, 0 5xx, no traceback or
+  "verification FAILED" in the server log.
+- Audit integrity (`python -m loadtest.check`, exit 0):
+  `audit check PASS: verify=ok rows=90493 seq=1..90493 gap_free=True expected_audited_requests=90493 match=True`.
