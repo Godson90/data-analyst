@@ -145,7 +145,29 @@ describe("<DossierPanel>", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(view), { status: 200 })));
     render(<DossierPanel caseId={ID} canWork initial={ready([claim({})])} />);
     fireEvent.click(screen.getByRole("tab", { name: "Workpaper" }));
-    expect(await screen.findByText("AI-drafted, verify before relying")).toBeTruthy();
+    expect((await screen.findAllByText("AI-drafted, verify before relying")).length).toBe(2); // draft and editor
     expect(screen.getByLabelText("Your workpaper")).toBeTruthy();
+  });
+
+  it("labels the AI draft it copies and downloads", async () => {
+    vi.useRealTimers();
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const blobs: Blob[] = [];
+    const created = vi.spyOn(URL, "createObjectURL").mockImplementation((b) => {
+      blobs.push(b as Blob);
+      return "blob:x";
+    });
+    const revoked = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    render(<DossierPanel caseId={ID} canWork initial={ready([claim({})])} />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy AI draft" }));
+    fireEvent.click(screen.getByRole("button", { name: "Download AI draft (.md)" }));
+    const expected = "> AI-drafted, verify before relying\n\n# wp";
+    expect(writeText).toHaveBeenCalledWith(expected);
+    expect(await blobs[0].text()).toBe(expected);
+    created.mockRestore();
+    revoked.mockRestore();
+    click.mockRestore();
   });
 });

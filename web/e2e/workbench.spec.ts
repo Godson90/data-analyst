@@ -231,7 +231,7 @@ test("reviewer verifies a claim, edits the workpaper and exports the case", asyn
 
   // The workpaper tab: labelled AI draft, an edit saved as version 1, and the diff.
   await page.getByRole("tab", { name: "Workpaper" }).click();
-  await expect(page.getByText("AI-drafted, verify before relying")).toBeVisible();
+  await expect(page.getByText("AI-drafted, verify before relying").first()).toBeVisible();
   const editor = page.getByLabel("Your workpaper");
   await editor.fill(`${await editor.inputValue()}\nReviewer: tied payment to remittance.`);
   await page.getByRole("button", { name: "Save version" }).click();

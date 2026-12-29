@@ -16,6 +16,14 @@ export const WORKPAPER_MAX = 100_000;
 
 const PRE = "max-h-96 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap break-words";
 
+function AiDraftBadge() {
+  return (
+    <span className="rounded-sm border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+      {AI_DRAFT_LABEL}
+    </span>
+  );
+}
+
 function DiffView({ diff }: { diff: string }) {
   if (!diff) return <p className="text-sm text-muted-foreground">No changes from the AI draft.</p>;
   const lines = diff.replace(/\n$/, "").split("\n");
@@ -103,6 +111,9 @@ export function WorkpaperEditor({
   }
 
   const changed = text !== view.current && text.trim() !== "";
+  // Until someone saves a version, the current workpaper is the AI draft and is labelled as such.
+  // The label sits beside the text, never inside it.
+  const stillDraft = view.versions.length === 0;
 
   function save() {
     if (!changed) return;
@@ -125,9 +136,7 @@ export function WorkpaperEditor({
           <h3 id={draftId} className="text-sm font-semibold">
             AI draft
           </h3>
-          <span className="rounded-sm border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
-            {AI_DRAFT_LABEL}
-          </span>
+          <AiDraftBadge />
         </div>
         <pre className={PRE}>{view.ai_draft}</pre>
       </section>
@@ -140,9 +149,12 @@ export function WorkpaperEditor({
             save();
           }}
         >
-          <label htmlFor={editorId} className="text-sm font-semibold">
-            Your workpaper
-          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor={editorId} className="text-sm font-semibold">
+              Your workpaper
+            </label>
+            {stillDraft && <AiDraftBadge />}
+          </div>
           <Textarea
             id={editorId}
             value={text}
@@ -163,9 +175,12 @@ export function WorkpaperEditor({
         </form>
       ) : (
         <section aria-labelledby={currentId} className="space-y-1.5">
-          <h3 id={currentId} className="text-sm font-semibold">
-            Current workpaper
-          </h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 id={currentId} className="text-sm font-semibold">
+              Current workpaper
+            </h3>
+            {stillDraft && <AiDraftBadge />}
+          </div>
           <pre className={PRE}>{view.current}</pre>
         </section>
       )}

@@ -30,7 +30,7 @@ describe("<WorkpaperEditor>", () => {
   it("shows the AI draft read-only with its label", () => {
     render(<WorkpaperEditor caseId={ID} canEdit names={names} initial={draftOnly} />);
     expect(AI_DRAFT_LABEL).toBe("AI-drafted, verify before relying");
-    expect(screen.getByText(AI_DRAFT_LABEL)).toBeTruthy();
+    expect(screen.getAllByText(AI_DRAFT_LABEL).length).toBeGreaterThan(0);
     const draft = screen.getByRole("region", { name: "AI draft" });
     expect(draft.textContent).toContain("Amount 100");
     expect(draft.querySelector("textarea")).toBeNull();
@@ -59,7 +59,7 @@ describe("<WorkpaperEditor>", () => {
     render(<WorkpaperEditor caseId={ID} canEdit={false} names={names} initial={edited} />);
     expect(screen.queryByLabelText("Your workpaper")).toBeNull();
     expect(screen.queryByRole("button", { name: "Save version" })).toBeNull();
-    expect(screen.getByRole("region", { name: "Current workpaper" }).textContent).toContain("Amount 120");
+    expect(screen.getByRole("region", { name: /Current workpaper/ }).textContent).toContain("Amount 120");
   });
 
   it("loads the workpaper through the same-origin route when no initial view is given", async () => {
@@ -76,5 +76,25 @@ describe("<WorkpaperEditor>", () => {
     await userEvent.type(screen.getByLabelText("Your workpaper"), " more");
     await userEvent.click(screen.getByRole("button", { name: "Save version" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Internal error; no change was made"));
+  });
+
+  it("labels the editor while it still holds the AI draft, without putting the label in the text", async () => {
+    actions.saveWorkpaper.mockResolvedValue({ ok: true, view: edited });
+    render(<WorkpaperEditor caseId={ID} canEdit names={names} initial={draftOnly} />);
+    const editor = screen.getByLabelText("Your workpaper") as HTMLTextAreaElement;
+    expect(editor.value).not.toContain(AI_DRAFT_LABEL);
+    expect(screen.getAllByText(AI_DRAFT_LABEL)).toHaveLength(2); // the draft and the editor
+    await userEvent.type(editor, " more");
+    await userEvent.click(screen.getByRole("button", { name: "Save version" }));
+    await waitFor(() => expect(screen.getAllByText(AI_DRAFT_LABEL)).toHaveLength(1)); // only the draft
+  });
+
+  it("labels the read-only current workpaper while it is still the AI draft", () => {
+    render(<WorkpaperEditor caseId={ID} canEdit={false} names={names} initial={draftOnly} />);
+    const current = screen.getByRole("region", { name: /Current workpaper/ });
+    expect(current.textContent).toContain(AI_DRAFT_LABEL);
+    cleanup();
+    render(<WorkpaperEditor caseId={ID} canEdit={false} names={names} initial={edited} />);
+    expect(screen.getByRole("region", { name: /Current workpaper/ }).textContent).not.toContain(AI_DRAFT_LABEL);
   });
 });

@@ -11,7 +11,7 @@ import type { Citation, Claim, DossierState } from "@/lib/api";
 import { chipLabel, knownSourceType, safePage, safeSourceId } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { VerifyClaim } from "./verify-claim";
-import { WorkpaperEditor } from "./workpaper-editor";
+import { AI_DRAFT_LABEL, WorkpaperEditor } from "./workpaper-editor";
 
 export const DOSSIER_BANNER = "AI-drafted from the records below. Verify before relying on it.";
 export const UNSUPPORTED_LABEL = "Not supported by the records";
@@ -112,6 +112,11 @@ function ClaimItem({ caseId, claim, review }: { caseId: string; claim: Claim; re
   );
 }
 
+/** The AI draft as copied or downloaded: always carries the label on its first line. */
+export function labelledDraft(md: string): string {
+  return `> ${AI_DRAFT_LABEL}\n\n${md}`;
+}
+
 function copyText(text: string) {
   navigator.clipboard.writeText(text).then(
     () => toast.success("AI draft copied"),
@@ -210,14 +215,14 @@ export function DossierPanel({
         <div className="flex flex-wrap gap-2">
           {dossier && (
             <>
-              <Button type="button" size="sm" variant="outline" onClick={() => copyText(dossier.workpaper_md)}>
+              <Button type="button" size="sm" variant="outline" onClick={() => copyText(labelledDraft(dossier.workpaper_md))}>
                 Copy AI draft
               </Button>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => downloadText(dossier.workpaper_md, `dossier-${caseId}.md`)}
+                onClick={() => downloadText(labelledDraft(dossier.workpaper_md), `dossier-${caseId}.md`)}
               >
                 Download AI draft (.md)
               </Button>
