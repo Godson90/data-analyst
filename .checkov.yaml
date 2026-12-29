@@ -1,0 +1,17 @@
+# Checkov config for the IaC scan job (ci.yml: iac-scan). Pinned in CI: checkov==3.4.20.
+# No blanket skips: each skip names one check ID, the date, and the reason.
+framework:
+  - bicep
+directory:
+  - infra
+compact: true
+quiet: true
+soft-fail: false
+skip-check:
+  # 2026-12-29: Storage account networkAcls.bypass is 'None' on purpose (infra/modules/storage.bicep).
+  # The account has publicNetworkAccess Disabled and is reached only through the blob and dfs
+  # private endpoints; no Trusted Microsoft Service needs access. CKV_AZURE_36 wants
+  # bypass 'AzureServices', which would weaken the posture and change deployed behaviour.
+  # Revisit in Plan B when the hosted environment adds services (for example Azure Monitor export
+  # or backup) that may need the trusted-services bypass.
+  - CKV_AZURE_36
