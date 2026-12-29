@@ -27,7 +27,7 @@ def test_migrate_applies_all_then_nothing(database_url):
     try:
         pool = make_pool(make_conninfo(database_url, dbname=name), min_size=1, max_size=2)
         try:
-            assert migrate(pool) == ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014", "0015"]
+            assert migrate(pool) == ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014", "0015", "0016"]
             assert migrate(pool) == []
         finally:
             pool.close()

@@ -110,6 +110,8 @@ CHANGE_ACTIONS = frozenset(
         "dossier_run_succeeded",
         "dossier_run_failed",
         "model_kill_switch",
+        "claim_verified",
+        "workpaper_edited",
     }
 )
 _KINDS = frozenset({"all", "changes", "denied", "agent"})

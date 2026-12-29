@@ -134,3 +134,17 @@ def test_app_runtime_may_write_case_notes(make_login, clean_db):
             "VALUES ('c1', 'a', now(), 'n')"
         )
         conn.rollback()
+
+
+@pytest.mark.parametrize("table", ["claim_verifications", "workpaper_versions"])
+def test_review_tables_append_only_for_app_runtime(make_login, clean_db, table):
+    url = make_login("app_runtime")
+    _refused(url, f"UPDATE {table} SET case_id = case_id")
+    _refused(url, f"DELETE FROM {table}")
+    with psycopg.connect(url) as conn:
+        conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+
+
+@pytest.mark.parametrize("table", ["claim_verifications", "workpaper_versions"])
+def test_mcp_reader_has_no_access_to_review_tables(make_login, table):
+    _refused(make_login("mcp_reader"), f"SELECT * FROM {table}")

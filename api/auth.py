@@ -26,6 +26,7 @@ class Role(StrEnum):
     data_steward = "data_steward"
     admin = "admin"
     oversight = "oversight"
+    qa = "qa"  # may verify claims; granted nothing else until Task 10
 
 
 @dataclass(frozen=True)

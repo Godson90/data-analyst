@@ -34,13 +34,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from agents.gateway import daily_tokens_used, utc_today
 from agents.pipeline import provenance as agent_provenance
 from agents.queue import ActiveJobExists, enqueue
 from api import dossier as dossier_db
-from api import settings_api
+from api import review, settings_api
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
 from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitted
@@ -57,6 +57,7 @@ from db.tx import bound
 READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
 DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
+VERIFY_ROLES = frozenset({Role.auditor, Role.supervisor, Role.qa})
 NOT_FOUND = {"detail": "Case not found"}
 SOURCE_LOAD_LOCK_ID = 7262002  # serializes first-start source load + case seeding
 LOG = logging.getLogger(__name__)
@@ -101,6 +102,24 @@ class ReferralBody(BaseModel):
     reason: str
 
     _valid_reason = field_validator("reason")(validate_reason)
+
+
+class VerificationBody(BaseModel):
+    verdict: Literal["agree", "disagree", "could_not_trace"]
+    note: str = ""
+
+    @model_validator(mode="after")
+    def _note_rules(self):
+        if not (self.verdict == "agree" and self.note == ""):
+            validate_reason(self.note)
+        return self
+
+
+class WorkpaperBody(BaseModel):
+    body_md: str
+
+    _valid_body = field_validator("body_md")(
+        lambda v: validate_reason(v, max_len=review.WORKPAPER_MAX))
 
 
 class AssignBody(BaseModel):
@@ -534,9 +553,87 @@ def create_app(
             return no_pool(p, "read_dossier", case_id)
         run = dossier_db.latest_run(pool, case_id)
         prov = None if run is None else run.pop("provenance", None)
-        body = {"run": run, "dossier": dossier_db.latest_dossier(pool, case_id),
-                "provenance": prov}
+        dossier = dossier_db.latest_dossier(pool, case_id)
+        if dossier is not None:
+            by_claim = review.verifications_by_claim(pool, dossier["run_id"])
+            for section in dossier["sections"]:
+                for claim in section.get("claims", []):
+                    claim["verifications"] = by_claim.get(claim.get("id"), [])
+        body = {"run": run, "dossier": dossier, "provenance": prov}
         return respond(p, "read_dossier", case_id, 200, jsonable_encoder(body))
+
+    @app.post("/cases/{case_id}/dossier/claims/{claim_id}/verification")
+    def verify_claim(case_id: str, claim_id: str, body: VerificationBody, p: Caller):
+        action = "verify_claim"  # the success record is "claim_verified"
+        if not p.roles & VERIFY_ROLES:
+            return forbidden(p, action, case_id)
+        case = store.get(case_id)
+        # qa verifies any case (an independent second reviewer); others need case access.
+        if case is None or not (Role.qa in p.roles or _can_read(p, case)):
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        if Role.qa not in p.roles and not _can_disposition(p, case):
+            return forbidden(p, action, case_id)
+        if pool is None:
+            return no_pool(p, action, case_id)
+        dossier = dossier_db.latest_dossier(pool, case_id)
+        if claim_id not in review.dossier_claim_ids(dossier):
+            return respond(p, action, case_id, 404, {"detail": "Claim not found"})
+        try:
+            with pool.connection() as conn, bound(conn):
+                review.add_verification(
+                    pool, run_id=dossier["run_id"], case_id=case_id, claim_id=claim_id,
+                    verifier=p.user_id, verdict=body.verdict, note=body.note)
+                audit.append(p.user_id, "claim_verified", audit_target(case_id),
+                             {"outcome": 200, "run_id": dossier["run_id"],
+                              "claim_id": claim_id, "verdict": body.verdict,
+                              "note_sha256": _sha256(body.note)})
+        except Exception:  # noqa: BLE001 - row and audit record roll back together
+            return internal_error()
+        return JSONResponse(status_code=200, content={
+            "claim_id": claim_id, "verdict": body.verdict, "verifier": p.user_id})
+
+    def _workpaper_access(p: Principal, action: str, case_id: str, roles):
+        """(denial response, dossier): the denial is None when the caller may proceed."""
+        if not p.roles & roles:
+            return forbidden(p, action, case_id), None
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, action, case_id, 404, NOT_FOUND), None
+        if roles is DISPOSITION_ROLES and not _can_disposition(p, case):
+            return forbidden(p, action, case_id), None
+        if pool is None:
+            return no_pool(p, action, case_id), None
+        dossier = dossier_db.latest_dossier(pool, case_id)
+        if dossier is None:
+            return respond(p, action, case_id, 404, {"detail": "No dossier for this case"}), None
+        return None, dossier
+
+    @app.post("/cases/{case_id}/dossier/workpaper")
+    def edit_workpaper(case_id: str, body: WorkpaperBody, p: Caller):
+        action = "edit_workpaper"  # the success record is "workpaper_edited"
+        denied_response, dossier = _workpaper_access(p, action, case_id, DISPOSITION_ROLES)
+        if denied_response is not None:
+            return denied_response
+        try:
+            with pool.connection() as conn, bound(conn):
+                review.add_workpaper_version(
+                    pool, run_id=dossier["run_id"], case_id=case_id, author=p.user_id,
+                    body_md=body.body_md)
+                audit.append(p.user_id, "workpaper_edited", audit_target(case_id),
+                             {"outcome": 200, "run_id": dossier["run_id"],
+                              "body_sha256": _sha256(body.body_md)})
+        except Exception:  # noqa: BLE001 - row and audit record roll back together
+            return internal_error()
+        view = review.workpaper_view(pool, dossier["run_id"], dossier["workpaper_md"])
+        return JSONResponse(status_code=200, content=jsonable_encoder(view))
+
+    @app.get("/cases/{case_id}/dossier/workpaper")
+    def read_workpaper(case_id: str, p: Caller):
+        denied_response, dossier = _workpaper_access(p, "read_workpaper", case_id, READ_ROLES)
+        if denied_response is not None:
+            return denied_response
+        view = review.workpaper_view(pool, dossier["run_id"], dossier["workpaper_md"])
+        return respond(p, "read_workpaper", case_id, 200, jsonable_encoder(view))
 
     @app.get("/cases/{case_id}/documents/{doc_id}")
     def read_document(case_id: str, doc_id: str, p: Caller):
