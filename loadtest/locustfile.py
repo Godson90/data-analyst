@@ -259,6 +259,7 @@ class CaseUser(HttpUser):
             return
         case_id = random.choice(self.case_ids)
         with self.client.post(f"/cases/{case_id}/referral", headers=self.headers,
+                              json={"reason": "load test"},
                               name="/cases/{id}/referral", catch_response=True) as r:
             if r.status_code == 200:
                 _bump("referrals_ok")
