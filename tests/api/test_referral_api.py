@@ -62,8 +62,8 @@ def _resolve(c, case, note_id, h, text="Tied out; see workpaper."):
 
 @pytest.fixture
 def confirmed(rclient, auth, case_ids, clean_db):
-    """Case a1 confirmed by auditor-1 (who recorded independence first)."""
-    record_independence(clean_db, [case_ids["a1"]], ["auditor-1"])
+    """Case a1 confirmed by auditor-1; auditor-1 and supervisors sup-1..3 are independent."""
+    record_independence(clean_db, [case_ids["a1"]], ["auditor-1", "sup-1", "sup-2", "sup-3"])
     assert _disp(rclient, case_ids["a1"], auth("auditor-1", "auditor")).status_code == 200
     return case_ids["a1"]
 
@@ -187,8 +187,9 @@ def test_review_note_roles_and_audit(rclient, auth, audit, case_ids, clean_db, r
         b"Please tie the invoice to the PO.").hexdigest()
 
 
-def test_review_note_resolution_rules(rclient, auth, audit, case_ids):
+def test_review_note_resolution_rules(rclient, auth, audit, case_ids, clean_db):
     cid = case_ids["a1"]
+    record_independence(clean_db, [cid, case_ids["a2"]], ["s-1", "auditor-1", "sup-2", "q-1"])
     note_id = _note(rclient, cid, auth("s-1", "supervisor")).json()["review_notes"][0]["id"]
     assert _resolve(rclient, cid, note_id, auth("s-1", "supervisor")).status_code == 403  # author
     assert _resolve(rclient, cid, note_id, auth("auditor-2", "auditor")).status_code == 404
@@ -208,10 +209,26 @@ def test_review_note_resolution_rules(rclient, auth, audit, case_ids):
     assert audit.verify()[0]
 
 
-def test_qa_note_resolved_by_supervisor(rclient, auth, case_ids):
+def test_resolution_needs_independence(rclient, auth, case_ids):
     cid = case_ids["a1"]
     note_id = _note(rclient, cid, auth("q-1", "qa")).json()["review_notes"][0]["id"]
-    assert _resolve(rclient, cid, note_id, auth("sup-1", "supervisor")).status_code == 200
+    h = auth("sup-1", "supervisor")
+    r = _resolve(rclient, cid, note_id, h)
+    assert r.status_code == 409 and r.json() == NEED
+    assert _indep(rclient, cid, h).status_code == 200
+    assert _resolve(rclient, cid, note_id, h).status_code == 200
+
+
+def test_referral_needs_independence(rclient, auth, case_ids, clean_db):
+    cid = case_ids["a1"]
+    record_independence(clean_db, [cid], ["auditor-1"])
+    assert _disp(rclient, cid, auth("auditor-1", "auditor")).status_code == 200
+    h = auth("sup-9", "supervisor")
+    r = _ref(rclient, cid, h)
+    assert r.status_code == 409 and r.json() == NEED
+    assert rclient.get(f"/cases/{cid}", headers=h).json()["state"] == "confirmed"
+    assert _indep(rclient, cid, h).status_code == 200
+    assert _ref(rclient, cid, h).status_code == 200
 
 
 # --- two-supervisor referral --------------------------------------------------------------
@@ -255,6 +272,45 @@ def test_claim_verifier_may_not_approve(rclient, auth, confirmed, clean_db, run_
                         json={"verdict": "agree", "note": ""}).status_code == 200
     assert _ref(rclient, confirmed, h).status_code == 403
     assert _ref(rclient, confirmed, auth("sup-2", "supervisor")).status_code == 200
+
+
+def _verify(c, case, h):
+    return c.post(f"/cases/{case}/dossier/claims/c1/verification", headers=h,
+                  json={"verdict": "agree", "note": ""})
+
+
+def test_first_approver_may_not_then_verify_a_claim(rclient, auth, audit, confirmed, clean_db,
+                                                    run_id):
+    sup1 = auth("sup-1", "supervisor")
+    assert _ref(rclient, confirmed, sup1).status_code == 200
+    r = _verify(rclient, confirmed, sup1)
+    assert r.status_code == 403
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM claim_verifications").fetchone()["n"] == 0
+    assert not [x for x in audit.read(kind="changes") if x["action"] == "claim_verified"]
+    assert _verify(rclient, confirmed, auth("auditor-1", "auditor")).status_code == 200
+
+
+def test_second_approval_refused_when_a_first_approver_verified(rclient, auth, confirmed,
+                                                                clean_db, run_id):
+    assert _ref(rclient, confirmed, auth("sup-1", "supervisor")).status_code == 200
+    with clean_db.connection() as conn:  # bypass the API, as a pre-fix race could have
+        conn.execute("INSERT INTO claim_verifications (run_id, case_id, claim_id, verifier,"
+                     " verdict, note) VALUES (%s, %s, 'c1', 'sup-1', 'agree', '')",
+                     (run_id, confirmed))
+    r = _ref(rclient, confirmed, auth("sup-2", "supervisor"))
+    assert r.status_code == 403
+    assert rclient.get(f"/cases/{confirmed}", headers=auth("sup-2", "supervisor")).json()[
+        "state"] == "referral_pending_second"
+
+
+def test_store_verification_by_approver_refused(store, case_ids, clean_db, run_id):
+    cid = case_ids["a1"]
+    store.disposition(cid, CaseState.confirmed, "auditor-1", "ok")
+    store.approve_referral(cid, "sup-1", "r")
+    with pytest.raises(NotPermitted):
+        store.add_verification(cid, run_id=run_id, claim_id="c1", verifier="sup-1",
+                               verdict="agree", note="")
 
 
 def test_unresolved_review_note_blocks_referral(rclient, auth, confirmed):

@@ -136,6 +136,14 @@ def has_approved(conn, case_id: str, user_id: str) -> bool:
         (case_id, user_id)).fetchone() is not None
 
 
+def an_approver_verified(conn, case_id: str) -> bool:
+    """Whether anyone who already approved the referral has verified a claim on the case."""
+    return conn.execute(
+        "SELECT 1 FROM referral_approvals a JOIN claim_verifications v"
+        " ON v.case_id = a.case_id AND v.verifier = a.approver WHERE a.case_id = %s LIMIT 1",
+        (case_id,)).fetchone() is not None
+
+
 def add_referral_approval(conn, case_id: str, approver: str) -> None:
     conn.execute("INSERT INTO referral_approvals (case_id, approver) VALUES (%s, %s)",
                  (case_id, approver))

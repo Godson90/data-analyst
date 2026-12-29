@@ -11,7 +11,8 @@ Access rules (a principal with several roles gets the union):
 - data_steward / admin: no access to case data (403).
 
 A user must record an independence statement on a case before their first disposition,
-claim verification or workpaper edit on it (else 409).
+claim verification, workpaper edit, review-note resolution or referral approval on it
+(else 409). A referral approver may not verify claims on that case, before or after.
 
 A case that exists but is not visible to the caller gets the same 404 as an unknown
 id, so ids cannot be probed. Every request that reaches a handler is written to the
@@ -543,6 +544,8 @@ def create_app(
             return forbidden(p, "referral", case_id)
         if store.get(case_id) is None:
             return respond(p, "referral", case_id, 404, NOT_FOUND)
+        if not independent(p, case_id):
+            return respond(p, "referral", case_id, 409, NEEDS_INDEPENDENCE)
         try:
             updated = store.approve_referral(
                 case_id, p.user_id, body.reason,
@@ -631,6 +634,8 @@ def create_app(
             return respond(p, action, case_id, 404, NOT_FOUND)
         if not _can_disposition(p, case):
             return forbidden(p, action, case_id)
+        if not independent(p, case_id):
+            return respond(p, action, case_id, 409, NEEDS_INDEPENDENCE)
         try:
             updated = store.resolve_review_note(
                 case_id, note_id, p.user_id, body.resolution,
@@ -722,15 +727,18 @@ def create_app(
             return respond(p, action, case_id, 404, {"detail": "Claim not found"})
         if not independent(p, case_id):
             return respond(p, action, case_id, 409, NEEDS_INDEPENDENCE)
-        try:
-            with pool.connection() as conn, bound(conn):
-                review.add_verification(
-                    pool, run_id=dossier["run_id"], case_id=case_id, claim_id=claim_id,
-                    verifier=p.user_id, verdict=body.verdict, note=body.note)
-                audit.append(p.user_id, "claim_verified", audit_target(case_id),
-                             {"outcome": 200, "run_id": dossier["run_id"],
-                              "claim_id": claim_id, "verdict": body.verdict,
-                              "note_sha256": _sha256(body.note)})
+        def hook(_case: Case) -> None:
+            audit.append(p.user_id, "claim_verified", audit_target(case_id),
+                         {"outcome": 200, "run_id": dossier["run_id"],
+                          "claim_id": claim_id, "verdict": body.verdict,
+                          "note_sha256": _sha256(body.note)})
+
+        try:  # under the case row lock, serialised with referral approvals
+            store.add_verification(
+                case_id, run_id=dossier["run_id"], claim_id=claim_id, verifier=p.user_id,
+                verdict=body.verdict, note=body.note, audit=hook)
+        except NotPermitted:  # this user approved the referral: no longer independent of it
+            return forbidden(p, action, case_id)
         except Exception:  # noqa: BLE001 - row and audit record roll back together
             return internal_error()
         return JSONResponse(status_code=200, content={

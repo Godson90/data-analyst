@@ -346,7 +346,8 @@ class CaseStore:
                 h.get("to_state") == CaseState.confirmed.value and h.get("actor") == approver
                 for h in case.history)
             if (confirmed_it or review.has_verified(conn, case_id, approver)
-                    or review.has_approved(conn, case_id, approver)):
+                    or review.has_approved(conn, case_id, approver)
+                    or review.an_approver_verified(conn, case_id)):
                 raise NotPermitted(403)
             if review.has_unresolved_notes(conn, case_id):
                 raise ReviewNotesOpen("a review note on the case is unresolved")
@@ -357,6 +358,22 @@ class CaseStore:
                          referred_by=approver if final else None)
 
         return self._mutate(case_id, audit, validate, apply, authorize)
+
+    def add_verification(
+        self, case_id: str, *, run_id: str, claim_id: str, verifier: str, verdict: str,
+        note: str, audit: AuditHook | None = None,
+    ) -> Case:
+        """A claim verification under the case row lock, so it is serialised with referral
+        approvals: a user who approved the referral may not verify a claim (NotPermitted 403)."""
+        def apply(conn, case: Case) -> None:
+            if review.has_approved(conn, case_id, verifier):
+                raise NotPermitted(403)
+            with bound(conn):
+                review.add_verification(None, run_id=run_id, case_id=case_id,
+                                        claim_id=claim_id, verifier=verifier,
+                                        verdict=verdict, note=note)
+
+        return self._mutate(case_id, audit, lambda case: None, apply)
 
     def add_review_note(
         self, case_id: str, author: str, body: str, run_id: str | None,

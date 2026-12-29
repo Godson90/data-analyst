@@ -250,7 +250,7 @@ class CaseUser(HttpUser):
 
     def _ensure_independent(self, case_id: str) -> bool:
         """Record this user's independence statement on the case once (required before a
-        disposition). 409 means it is already recorded (e.g. by an earlier run)."""
+        disposition or a referral approval). 409 means it is already recorded (e.g. by an earlier run)."""
         if case_id in self.independent:
             return True
         with self.client.post(f"/cases/{case_id}/independence", headers=self.headers,
@@ -288,6 +288,8 @@ class CaseUser(HttpUser):
             self.add_note()
             return
         case_id = random.choice(self.case_ids)
+        if not self._ensure_independent(case_id):  # approving also needs independence
+            return
         with self.client.post(f"/cases/{case_id}/referral", headers=self.headers,
                               json={"reason": "load test"},
                               name="/cases/{id}/referral", catch_response=True) as r:
