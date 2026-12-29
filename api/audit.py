@@ -312,6 +312,16 @@ class AuditLog:
                 return False, seq
         return True, None
 
+    def read_target(self, target: str, upto: int | None = None) -> list[dict]:
+        """Every record whose target is ``target``, oldest first; with ``upto``, ``seq <= upto``."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"SELECT {_COLUMNS} FROM audit_log WHERE target = %s"
+                " AND (%s::bigint IS NULL OR seq <= %s) ORDER BY seq",
+                (target, upto, upto),
+            ).fetchall()
+        return rows
+
     def status(self) -> tuple[bool, str | None]:
         """``(verified, reason)`` for display. Outside ``APP_ENV=dev`` the chain counts as
         verified only if the out-of-process scan recorded an ok row within three scan intervals

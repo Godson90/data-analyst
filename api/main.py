@@ -47,7 +47,7 @@ from agents.gateway import daily_tokens_used, utc_today
 from agents.pipeline import provenance as agent_provenance
 from agents.queue import ActiveJobExists, enqueue
 from api import dossier as dossier_db
-from api import review, settings_api
+from api import export, review, settings_api
 from api.audit import AuditLog
 from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
 from api.cases import (
@@ -73,6 +73,7 @@ READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight, Role.qa})
 READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight, Role.qa})
 DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
 VERIFY_ROLES = frozenset({Role.auditor, Role.supervisor, Role.qa})
+EXPORT_ROLES = frozenset({Role.auditor, Role.supervisor, Role.qa})
 REVIEW_NOTE_ROLES = frozenset({Role.supervisor, Role.qa})
 NEEDS_INDEPENDENCE = {"detail": "Independence statement required"}
 PARTIES_REQUIRED_RULES = frozenset({"VEND_EMP"})  # vendor-employee: say whom you checked
@@ -829,6 +830,10 @@ def create_app(
         return respond(p, "read_run_steps", case_id, 200, jsonable_encoder(steps),
                        run_id=run_uuid, count=len(steps))
 
+    export.register(app, store=store, pool=pool, audit=audit, evidence=evidence, caller=Caller,
+                    respond=respond, forbidden=forbidden, no_pool=no_pool,
+                    internal_error=internal_error, roles=EXPORT_ROLES, can_read=_can_read,
+                    not_found=NOT_FOUND, case_body=detail_json, audit_target=audit_target)
     settings_api.register(app, pool=pool, audit=audit, caller=Caller, respond=respond,
                           forbidden=forbidden, no_pool=no_pool, internal_error=internal_error)
     return app
