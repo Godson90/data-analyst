@@ -40,11 +40,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from agents.gateway import daily_tokens_used, utc_today
-from agents.pipeline import provenance as agent_provenance
 from agents.queue import ActiveJobExists, enqueue
 from api import dossier as dossier_db
 from api import export, review, settings_api
@@ -682,9 +680,9 @@ def create_app(
             with pool.connection() as conn, bound(conn):
                 job_id = enqueue(pool, "dossier", {"run_id": run_id}, case_id=case_id)
                 conn.execute(
-                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by, provenance)"
-                    " VALUES (%s, %s, %s, %s, %s)",
-                    (run_id, case_id, job_id, p.user_id, Jsonb(agent_provenance())))
+                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by)"
+                    " VALUES (%s, %s, %s, %s)",  # provenance is the worker's to record
+                    (run_id, case_id, job_id, p.user_id))
                 audit.append(p.user_id, "dossier_run_requested", audit_target(case_id),
                              {"outcome": 202, "run_id": run_id})
         except ActiveJobExists:

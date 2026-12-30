@@ -7,7 +7,7 @@ import pytest
 from psycopg.rows import dict_row
 
 from agents import scripted
-from agents.dossier_job import record_expired, run_dossier
+from agents.dossier_job import record_expired, record_provenance, run_dossier
 from agents.gateway import Gateway
 from agents.pipeline import (
     CONCLUSION_NOTE,
@@ -15,6 +15,7 @@ from agents.pipeline import (
     make_checkpointer,
     states_conclusion,
 )
+from agents.pipeline import provenance as agent_provenance
 from agents.providers import ScriptedProvider
 from agents.queue import Job, claim, enqueue
 from agents.tools import InProcessToolClient, render_result, tool_client_from_env
@@ -1011,3 +1012,32 @@ def test_provenance_hashes_prompt_files(monkeypatch, tmp_path):
     q = pipeline.provenance()
     assert q["prompts"]["triage"] != p["prompts"]["triage"]
     assert q["prompts"]["critic"] == p["prompts"]["critic"]
+
+
+def _provenance(pool, run_id):
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT provenance FROM agent_runs WHERE run_id = %s", (run_id,)
+        ).fetchone()["provenance"]
+
+
+def test_worker_records_provenance_at_run_start(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=False)
+    job = _start_run(world.pool, f.finding_id)
+    run_id = job.payload["run_id"]
+    assert _provenance(world.pool, run_id) is None
+    run_dossier(job, _deps(world.pool, checkpointer, scripted.oracle))
+    assert _provenance(world.pool, run_id) == agent_provenance()
+
+
+def test_retry_keeps_first_provenance(world):  # noqa: F811
+    f = _case(world, docs=False)
+    job = _start_run(world.pool, f.finding_id)
+    run_id = job.payload["run_id"]
+    with world.pool.connection() as conn:
+        conn.execute(
+            "UPDATE agent_runs SET provenance = %s WHERE run_id = %s",
+            ('{"graph_version": "old"}', run_id),
+        )
+    record_provenance(world.pool, run_id)
+    assert _provenance(world.pool, run_id) == {"graph_version": "old"}
