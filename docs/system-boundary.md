@@ -76,7 +76,7 @@ flowchart LR
     end
     subgraph TB_SEC["Trust boundary 7: security services"]
       KV["Key Vault<br/>run-token signing key"]
-      MON["Azure Monitor<br/>logs and alerts"]
+      MON["Azure Monitor<br/>Plan B: not deployed"]
     end
   end
 
@@ -97,13 +97,19 @@ flowchart LR
   WORKER -->|"masked prompts only, via gateway"| FOUNDRY
   WORKER -->|"HTTP tool call with run token"| MCP
   MCP -->|"mcp_reader login, read-only session"| PG
-  API -->|"export audit records"| STORE
-  API -.->|"diagnostics"| MON
-  WORKER -.->|"diagnostics"| MON
-  KV -.->|"diagnostics"| MON
+  API -. "Planned (Plan B): export audit records" .-> STORE
+  API -. "Planned (Plan B): diagnostics" .-> MON
+  WORKER -. "Planned (Plan B): diagnostics" .-> MON
+  KV -. "Planned (Plan B): diagnostics" .-> MON
 ```
 
 Notes on the diagram:
+
+- Dashed lines labelled "Planned (Plan B)" are not built. What exists today: `db/export_audit.py` is a manual command-line
+  tool that writes a local JSONL file (the per-case export bundle goes to the user, not to storage), and the Bicep modules
+  for Key Vault, storage and PostgreSQL define diagnostics settings that have never been deployed. Nothing sends API or
+  worker diagnostics to Azure Monitor, and no alert rules exist. Dashed lines to Entra ID are real flows (sign-in and key
+  retrieval), drawn dashed only because they are control-plane exchanges.
 
 - Public ingress, the Application Gateway WAF, the hub firewall, private endpoints and Azure Monitor Private Link are Plan B. The
   modules in `infra/` define Key Vault, storage and PostgreSQL with public access disabled, but nothing has been deployed.
@@ -146,7 +152,7 @@ Status values: Implemented; Implemented, not yet exercised live; Partial; Planne
 | A7 | SI-10, SC-18 | Citation chips are built only from verified source ids, escaped, with no model text in attributes or URLs. | `web/components/case/dossier-panel.tsx` | `web/components/case/dossier-panel.test.tsx` "chips built from hostile citation fields show safe text and carry no payload in any attribute"; `web/e2e/hostile-labels.spec.ts` "hostile citation fields render as safe chip text with no payload in any attribute" | Implemented. The Playwright test is local only (not run in CI). |
 | A8 | AU-9, AU-12, SC-5 | The `audit_head` lock is taken as late as possible, with statement and lock timeouts. Audit and change commit atomically; a failed audit write rolls back the change. | `api/cases.py`, `api/audit.py`, `db/tx.py` | `tests/api/test_authz_race.py::test_mutation_of_another_case_does_not_wait_for_a_slow_one`; `tests/api/test_authz_race.py::test_lock_wait_timeout_is_500_and_changes_nothing`; `tests/api/test_authz_race.py::test_audit_write_failing_after_apply_rolls_back_everything`; `tests/api/test_audit.py::test_concurrent_appends_from_separate_pools_are_gap_free` | Implemented. A local load test (Task 7) measured p95 15 ms with 0 failures; it is not committed as a document. |
 | S1 | IA-2, IA-2(1), AC-2, AC-12 | Entra ID sign-in with MFA. The API verifies issuer, audience, expiry and signature against the JWKS and refuses a token without `mfa` in `amr`. Roles come from Entra app roles. The web app keeps the access and refresh tokens server-side, encrypted in the session cookie, and strips them from `/api/auth/session`. | `api/auth.py`, `web/auth.ts`, `web/lib/entra-token.ts`, `web/lib/session.ts`, `web/proxy.ts`, `docs/entra-app-registration.md` | `tests/api/test_auth.py::test_mfa_required_rejects_without_mfa_amr`; `tests/api/test_auth.py::test_wrong_audience_401`; `tests/api/test_auth.py::test_app_only_token_rejected`; `web/lib/entra-token.test.ts` "session callback output (served by GET and POST /api/auth/session) has no token fields"; `web/lib/session.test.ts` "outside dev, ignores the cookie, DEV_TOKENS and DEV_BEARER_TOKEN" | Implemented, not yet exercised live. The app registrations and the Conditional Access policy are waiting on the tenant owner. Every test mocks Entra. `next-auth` is a pinned beta (5.0.0-beta.32). |
-| S2 | SA-11, SA-15, RA-5, SR-4 | CI gates: CycloneDX SBOM for Python and web; Checkov on compiled ARM for every module plus Bicep source, failing on any finding or parse error; actions pinned to commit SHAs; CodeQL, gitleaks, pip-audit and Bicep lint. | `.github/workflows/ci.yml` (jobs `sbom`, `iac-scan`, `secrets`, `codeql`, `infra`), `.github/scripts/checkov_gate.py`, `.checkov.yaml` | No unit test. The evidence is the workflow itself; the `sbom` and `iac-scan` jobs ran locally in part (ARM compile and scan) but have not run on GitHub. | Implemented, not yet exercised live. Checkov has no PostgreSQL flexible-server checks, so `postgres.bicep` is parsed but nothing is asserted about it. Two checks are skipped by name with reasons (`CKV_AZURE_36`, `CKV_AZURE_43`). |
+| S2 | SA-11, SA-15, RA-5, SR-4 | CI gates: CycloneDX SBOM for Python and web; Checkov on compiled ARM for every module plus Bicep source, failing on any finding or parse error; actions pinned to commit SHAs; CodeQL, gitleaks, pip-audit and Bicep lint. | `.github/workflows/ci.yml` (jobs `sbom`, `iac-scan`, `secrets`, `codeql`, `infra`), `.github/scripts/checkov_gate.py`, `.checkov.yaml` | No unit test. The evidence is the workflow itself; the `sbom` and `iac-scan` jobs ran locally in part (ARM compile and scan) but have not run on GitHub. | Implemented, not yet exercised live: the CI jobs have never run on GitHub. Checkov has no PostgreSQL flexible-server checks, so `postgres.bicep` is parsed but nothing is asserted about it. Two checks are skipped by name with reasons (`CKV_AZURE_36`, `CKV_AZURE_43`). |
 | S3 | SI-12, PM-25, SA-3 | Synthetic-data attestation: a generator manifest (seed, version, row counts, SHA-256 of every file) and a scan for Luhn-valid card numbers, SSN patterns and names outside the generator's pools. The loader refuses data without a passing attestation whose hashes still match. The scan runs in CI and at load. | `common/attestation.py`, `scripts/attest_synthetic.py`, `scripts/synth.py`, `db/load_inputs.py`, `db/load_documents.py`, `db/migrations/0018_extract_attestation.sql` | `tests/scripts/test_attest_synthetic.py::test_fails_on_luhn_valid_number`; `tests/scripts/test_attest_synthetic.py::test_fails_on_ssn`; `tests/scripts/test_attest_synthetic.py::test_loader_refuses_without_attestation`; `tests/scripts/test_attest_synthetic.py::test_loader_refuses_files_changed_after_attestation`; `tests/db/test_documents.py::test_load_refuses_without_attestation` | Implemented. The name check compares against the generator's pools; it is not a real-name detector. Attestation is a control against accidents, not against a malicious operator (see TM-8 in the threat model). |
 | S4 | AC-3, SI-4, CM-5 | Model kill switch: a runtime setting read on every gateway call, changeable by an admin without a redeploy, requiring a reason, audited. Each blocked attempt is recorded. `mcp_reader` cannot read it. | `agents/kill_switch.py`, `agents/gateway.py`, `api/settings_api.py`, `db/migrations/0014_runtime_settings.sql` | `tests/agents/test_kill_switch.py::test_disabled_blocks_next_call_with_one_kill_switch_row`; `tests/agents/test_kill_switch.py::test_set_writes_audit_record_and_validates_reason`; `tests/agents/test_kill_switch.py::test_mcp_reader_has_no_access`; `tests/api/test_settings_api.py::test_others_cannot_post`; `tests/agents/test_pipeline.py::test_kill_switch_fails_run_cleanly_without_retry` | Implemented |
 | S5 | SC-7, SC-7(5), AC-4 | Azure Monitor private link; public ingestion and query disabled. | `infra/modules/monitor.bicep` | None. The module still sets `publicNetworkAccessForIngestion` and `publicNetworkAccessForQuery` to `Enabled`. | Planned (Plan B) |
@@ -209,4 +215,5 @@ These are tracked, not built in Plan A (spec 5.4). None is in place:
 ## 7. Maintenance of this document
 
 Update the SSP-lite table whenever a control, its test or its status changes. A row may be marked Implemented only when
-its cited test exists and passes. The residual risks that go with these controls are in `docs/threat-model.md`.
+its cited test exists and passes. A row whose control has never run in its real environment (a CI job on GitHub, Entra, Key Vault)
+is marked "Implemented, not yet exercised live". The residual risks that go with these controls are in `docs/threat-model.md`.
