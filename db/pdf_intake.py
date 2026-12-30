@@ -1,7 +1,7 @@
 """Strict PDF intake scan (S8): refuse any PDF with a refused action name, and refuse anything
 that cannot be inspected exactly.
 
-No PDF library is used. The file is read with a small tokenizer over an allowlist of structure:
+The file is first read with a small tokenizer over an allowlist of structure:
 ``N G obj ... endobj`` objects, ``xref`` tables, ``trailer`` dictionaries, ``startxref`` and
 comments, with only whitespace between them. Anything else is refused.
 
@@ -23,11 +23,21 @@ parser, so a parser blind spot cannot hide a name. Every classic xref entry, eve
 stream entry, every ``/ObjStm`` header offset, every ``startxref`` and every ``/Prev`` must land
 exactly on an object or section the parser parsed, so a reader cannot be sent into bytes the
 parser read as a string or stream body.
+
+R13: the last ``startxref`` in the file (the one readers use) must be the last one the parser
+parsed and may be followed only by whitespace and ``%%EOF``; no stream body, raw or decoded, may
+contain ``startxref``, ``%%EOF``, ``xref``, ``trailer`` or an ``N G obj`` header (a file hidden
+inside a stream is refused); and finally the bytes are opened with pypdf (strict, already a pinned
+runtime dependency) and every object its cross-reference resolves must be one the parser parsed
+at the same offset, with no refused name in any dictionary key or name value.
 """
 
 from __future__ import annotations
 
+import io
+import logging
 import re
+import warnings
 import zlib
 
 REFUSED_PDF_NAMES = frozenset({
@@ -58,6 +68,12 @@ _REF_TAIL = re.compile(rb"[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+R(?![^\x00\t\
 _XREF_TOKEN = re.compile(rb"(?:\d+|[nf])(?![^\x00\t\n\x0c\r ])")
 _NAME_ESCAPE = re.compile(rb"#([0-9A-Fa-f]{2})")
 _ANY_NAME = re.compile(rb"/([^\x00\t\n\x0c\r ()<>\[\]{}/%]+)")
+_STRUCT = re.compile(
+    rb"(?<![A-Za-z0-9])(?:startxref|%%EOF|xref|trailer)(?![A-Za-z0-9])"
+    rb"|\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+obj(?![A-Za-z0-9])")
+_TAIL = re.compile(rb"startxref[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]*(?:%%EOF)?"
+                   rb"[\x00\t\n\x0c\r ]*\Z")
+MAX_WALK_OBJECTS = 500_000
 _HEX_OK = re.compile(rb"[0-9A-Fa-f\x00\t\n\x0c\r ]*\Z")
 
 
@@ -87,6 +103,7 @@ class _Scan:
         self.xref_entries: list[tuple[int, int, int]] = []  # classic (num, offset, gen)
         self.xref_streams: list[tuple[dict, bytes]] = []
         self.startxrefs: list[int] = []
+        self.startxref_pos: list[int] = []  # offset of each parsed ``startxref`` keyword
         self.prevs: list[object] = []
 
     def note_names(self, data: bytes) -> None:
@@ -235,6 +252,7 @@ class _Parser:
                 if "Prev" in trailer:
                     self.scan.prevs.append(trailer["Prev"])
             elif d.startswith(b"startxref", self.pos):
+                self.scan.startxref_pos.append(self.pos)
                 self.pos += 9
                 self.skip_ws()
                 w = self.word()
@@ -310,6 +328,9 @@ class _Parser:
             data = self.scan.inflate(body)
         else:
             raise _Refuse("stream with a filter that cannot be inspected")
+        for part in (body, data):  # a file hidden inside a stream is refused outright
+            if _STRUCT.search(part):
+                raise _Refuse("stream body containing file structure")
         kind = dic.get("Type")
         self.scan.note_names(data)  # every decoded body, whatever its type
         if kind == "XRef":
@@ -397,6 +418,92 @@ def _check_offsets(scan: _Scan) -> None:
             raise _Refuse("/Prev does not land on a cross-reference section")
 
 
+def _check_tail(scan: _Scan, data: bytes) -> None:
+    """The last ``startxref`` found by raw search (as readers do) must be the last one parsed,
+    point at a parsed cross-reference section, and be followed only by ``%%EOF`` and whitespace."""
+    idx = data.rfind(b"startxref")
+    m = _TAIL.match(data, idx) if idx >= 0 else None
+    if m is None:
+        raise _Refuse("no valid startxref at the end of the file")
+    if not scan.startxref_pos or scan.startxref_pos[-1] != idx:
+        raise _Refuse("the last startxref in the file was not parsed as structure")
+    if int(m.group(1)) not in scan.xref_offsets:
+        raise _Refuse("the last startxref does not land on a parsed cross-reference section")
+
+
+class _Capture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.hit = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.hit = True
+
+
+def _walk_refused(root, reader, seen_budget: list[int]) -> str | None:
+    from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject
+
+    stack = [root]
+    while stack:
+        seen_budget[0] -= 1
+        if seen_budget[0] < 0:
+            raise _Refuse("too many objects to inspect")
+        obj = stack.pop()
+        if isinstance(obj, IndirectObject):
+            continue  # resolved objects are walked from the cross-reference list
+        if isinstance(obj, DictionaryObject):
+            for k, v in obj.items():
+                if str(k).lstrip("/") in REFUSED_PDF_NAMES:
+                    return str(k).lstrip("/")
+                stack.append(v)
+        elif isinstance(obj, ArrayObject):
+            stack.extend(obj)
+        elif isinstance(obj, NameObject) and str(obj).lstrip("/") in REFUSED_PDF_NAMES:
+            return str(obj).lstrip("/")
+    return None
+
+
+def _check_reader_view(data: bytes, scan: _Scan) -> None:
+    """Open the bytes with pypdf and compare what it resolves with what the parser parsed."""
+    from pypdf import PdfReader
+    from pypdf.generic import IndirectObject
+
+    cap, log = _Capture(), logging.getLogger("pypdf")
+    log.addHandler(cap)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            reader = PdfReader(io.BytesIO(data), strict=True)
+            if reader.is_encrypted:
+                raise _Refuse("encrypted PDF")
+            ids: list[tuple[int, int]] = []
+            for gen, entries in reader.xref.items():
+                for num, off in entries.items():
+                    if off not in scan.objects.get((num, gen), ()):
+                        raise _Refuse("the reader resolves an object the parser did not parse")
+                    ids.append((num, gen))
+            for num, (stm, idx) in reader.xref_objStm.items():
+                members = scan.objstms.get(stm)
+                if members is None or idx >= len(members) or members[idx] != num:
+                    raise _Refuse("the reader resolves an object stream member the parser "
+                                  "did not parse")
+                ids.append((num, 0))
+            budget = [MAX_WALK_OBJECTS]
+            roots = [reader.trailer] + [IndirectObject(n, g, reader).get_object() for n, g in ids]
+            for root in roots:
+                hit = _walk_refused(root, reader, budget)
+                if hit:
+                    raise _Refuse(f"contains refused PDF name /{hit}")
+    except _Refuse:
+        raise
+    except Exception as exc:
+        raise _Refuse("the reader could not read it exactly") from exc
+    finally:
+        log.removeHandler(cap)
+    if cap.hit:
+        raise _Refuse("the reader reported a problem reading it")
+
+
 def pdf_refusal(data: bytes) -> str | None:
     """Why ``data`` cannot be accepted as a document, or None when it passes."""
     if not data.startswith(b"%PDF-"):
@@ -405,10 +512,14 @@ def pdf_refusal(data: bytes) -> str | None:
     scan.note_names(data)  # whole raw file, independent of the parser below
     try:
         _Parser(data, scan).document()
+        hit = sorted(scan.names & REFUSED_PDF_NAMES)
+        if hit:
+            return f"contains refused PDF name /{hit[0]}"
         _check_offsets(scan)
+        _check_tail(scan, data)
+        _check_reader_view(data, scan)
     except _Refuse as exc:
         return str(exc)
     except (ValueError, IndexError, RecursionError, UnicodeError, zlib.error):
         return "cannot be parsed for inspection"
-    hit = sorted(scan.names & REFUSED_PDF_NAMES)
-    return f"contains refused PDF name /{hit[0]}" if hit else None
+    return None

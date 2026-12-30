@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import struct
 import zlib
 from datetime import date
@@ -58,7 +59,7 @@ def test_load_documents_idempotent(docs):
 def test_tampered_file_refused(docs):
     pool, out, truth, _ = docs
     victim = out / f"{truth.doc_id.iloc[-1]}.pdf"
-    victim.write_bytes(victim.read_bytes() + b"\n%x")
+    victim.write_bytes(victim.read_bytes() + b"\n\n")  # still a valid PDF, but not the attested bytes
     _reattest(out)  # past the attestation gate: the index sha256 still catches it
     with pytest.raises(DocumentMismatch):
         load_documents(pool, out)
@@ -236,17 +237,17 @@ def test_action_inside_a_compressed_stream_is_refused(docs):
 
 
 def test_uninspectable_pdfs_are_refused():
-    base = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
     stream = b"2 0 obj\n<< /Filter %b /Length 3 >>\nstream\nabc\nendstream\nendobj\n"
-    assert pdf_refusal(base + stream % b"/LZWDecode")
-    assert pdf_refusal(base + stream % b"/FlateDecode")  # not zlib data
-    assert pdf_refusal(base + b"2 0 obj\n<< /Length 3 >>\nstream\nabc")  # never terminated
-    assert pdf_refusal(base + b"2 0 obj\n<< >>\nstream\nabc\nendstream\nendobj\n")  # no length
-    assert pdf_refusal(base + b"stray bytes")
-    assert pdf_refusal(base + b"trailer << /Encrypt 5 0 R >>")
-    assert pdf_refusal(base + b"trailer << /XRefStm 5 >>")
+    assert pdf_refusal(_mini(stream % b"/LZWDecode")) == "stream with a filter that cannot be inspected"
+    assert "inflated" in pdf_refusal(_mini(stream % b"/FlateDecode"))  # not zlib data
+    assert pdf_refusal(_mini(b"2 0 obj\n<< /Length 3 >>\nstream\nabc"))  # never terminated
+    nolen = b"2 0 obj\n<< >>\nstream\nabc\nendstream\nendobj\n"
+    assert pdf_refusal(_mini(nolen)) == "stream without a direct /Length"
+    assert pdf_refusal(_mini(b"stray bytes"))
+    assert "Encrypt" in pdf_refusal(_mini(b"2 0 obj\n<< /Encrypt 5 0 R >>\nendobj\n"))
+    assert "XRefStm" in pdf_refusal(_mini(b"2 0 obj\n<< /XRefStm 5 >>\nendobj\n"))
     assert pdf_refusal(b"just some text") == "not a PDF file"
-    assert pdf_refusal(base) is None
+    assert pdf_refusal(_mini()) is None
 
 
 def test_flate_bomb_is_refused(monkeypatch):
@@ -271,7 +272,7 @@ def test_oversize_document_refused_and_limit_is_ten_mb(docs):
     pool, out, truth, _ = docs
     victim = f"{truth.doc_id.iloc[0]}.pdf"
     data = (out / victim).read_bytes()
-    pad = b"\n%" + b"x" * (MAX_DOCUMENT_BYTES - len(data) - 2)
+    pad = b" " * (MAX_DOCUMENT_BYTES - len(data))  # whitespace after %%EOF is allowed
     _replace_doc(out, victim, data + pad)  # exactly 10 MB: accepted
     assert load_documents(pool, out) == len(truth)
     _replace_doc(out, victim, data + pad + b"x")  # one byte over
@@ -325,8 +326,23 @@ def _stream(body: bytes, extra: bytes = b"", length: int | None = None) -> bytes
 
 
 def _mini(*objs: bytes) -> bytes:
-    return (b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n" + b"".join(objs)
-            + b"trailer\n<< /Root 1 0 R >>\n%%EOF\n")
+    """A small, valid PDF (classic xref) holding the catalog plus ``objs``; chunks that are not
+    ``N 0 obj`` objects (comments, junk) are included without an xref entry."""
+    import re as _re
+
+    out = b"%PDF-1.4\n"
+    entries = []
+    for chunk in (b"1 0 obj\n<< /Type /Catalog >>\nendobj\n", *objs):
+        m = _re.match(rb"(\d+) 0 obj", chunk)
+        if m:
+            entries.append((int(m.group(1)), len(out)))
+        out += chunk
+    xref = len(out)
+    out += b"xref\n0 1\n0000000000 65535 f \n"
+    for num, off in sorted(set(entries)):
+        out += b"%d 1\n%010d 00000 n \n" % (num, off)
+    size = max(n for n, _ in entries) + 1
+    return out + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, xref)
 
 
 def test_mini_pdf_baseline_passes():
@@ -545,6 +561,7 @@ def test_offset_attacks_are_refused_by_the_offset_check_alone(monkeypatch):
         assert pdf_refusal(pdf), name
     monkeypatch.undo()
     monkeypatch.setattr(d, "_check_offsets", lambda scan: None)  # no offset checks at all
+    monkeypatch.setattr(d, "_STRUCT", re.compile(rb"(?!)"))  # nor the stream-structure check
     for name, pdf in OFFSET_ATTACKS.items():
         # the ObjStm header offset is also checked while parsing, so it is refused either way
         assert pdf_refusal(pdf), name
@@ -624,3 +641,166 @@ def test_generator_and_writer_output_use_no_refused_name(docs):
     _, out, _, _ = docs
     for p in out.glob("*.pdf"):
         assert pdf_refusal(p.read_bytes()) is None, p.name
+
+
+# --- R13: reader-view check, authoritative startxref, no file inside a stream ---------------
+
+
+def _objstm_blob(members):
+    hdr, body = b"", b""
+    for num, txt in members:
+        hdr += b"%d %d " % (num, len(body))
+        body += txt + b" "
+    return zlib.compress(hdr + body, 9), len(hdr)
+
+
+def _hidden_startxref_pdf(with_real_xref: bool) -> bytes:
+    """A complete hidden cross-reference structure (Flate /XRef plus Flate /ObjStm carrying a
+    /JavaScript /OpenAction catalog, then its own startxref and %%EOF) inside an unfiltered
+    stream body; a reader that takes the last startxref in the file follows it."""
+    out = b"%PDF-1.5\n"
+    v1 = len(out)
+    out += b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    v2 = len(out)
+    out += b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+    v3 = len(out)
+    out += b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n"
+    if with_real_xref:
+        x = len(out)
+        out += b"xref\n0 4\n0000000000 65535 f \n" + b"".join(
+            b"%010d 00000 n \n" % o for o in (v1, v2, v3))
+        out += b"trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % x
+    osb, first = _objstm_blob([
+        (21, b"<< /Type /Catalog /Pages 22 0 R /OpenAction 24 0 R >>"),
+        (22, b"<< /Type /Pages /Kids [23 0 R] /Count 1 >>"),
+        (23, b"<< /Type /Page /Parent 22 0 R /MediaBox [0 0 612 792] >>"),
+        (24, b"<< /Type /Action /S /JavaScript /JS (app.alert\\(1\\)) >>")])
+    head = b"9 0 obj\n<< /Length %d >>\nstream\n"
+    cstart = len(out) + len(head % 0)
+    for _ in range(3):
+        o11 = cstart
+        hidden = (b"11 0 obj\n<< /Type /ObjStm /N 4 /First %d /Filter /FlateDecode /Length %d >>"
+                  b"\nstream\n" % (first, len(osb)) + osb + b"\nendstream\nendobj\n")
+        o12 = cstart + len(hidden)
+        rows = ([(0, 0, 65535)] + [(0, 0, 0)] * 10 + [(1, o11, 0), (1, o12, 0)]
+                + [(0, 0, 0)] * 8 + [(2, 11, i) for i in range(4)])
+        xs = zlib.compress(b"".join(struct.pack(">BIH", *r) for r in rows), 9)
+        hidden += (b"12 0 obj\n<< /Type /XRef /Size 25 /W [1 4 2] /Root 21 0 R /Filter"
+                   b" /FlateDecode /Length %d >>\nstream\n" % len(xs) + xs
+                   + b"\nendstream\nendobj\n")
+        hidden += b"startxref\n%d\n%%%%EOF\n" % o12
+        h = head % len(hidden)
+        if len(out) + len(h) == cstart:
+            break
+        cstart = len(out) + len(h)
+    return out + h + hidden + b"endstream\nendobj\n"
+
+
+@pytest.mark.parametrize("real", [False, True])
+def test_hidden_startxref_inside_a_stream_is_refused(real):
+    pdf = _hidden_startxref_pdf(real)
+    assert b"JavaScript" not in pdf  # nothing for a plain byte search to find
+    assert pdf_refusal(pdf)
+
+
+def test_hidden_startxref_is_refused_by_each_check_alone(monkeypatch):
+    import db.pdf_intake as d
+
+    pdf = _hidden_startxref_pdf(True)
+    monkeypatch.setattr(d, "_STRUCT", re.compile(rb"(?!)"))
+    assert pdf_refusal(pdf)  # without the stream-structure rule the tail/reader checks stop it
+    monkeypatch.setattr(d, "_check_tail", lambda scan, data: None)
+    assert pdf_refusal(pdf)  # and the reader-view comparison alone also stops it
+
+
+@pytest.mark.parametrize("word", [b"startxref", b"%%EOF", b"xref", b"trailer", b"12 0 obj"])
+def test_structure_keywords_inside_a_stream_are_refused(word):
+    assert pdf_refusal(_mini(_stream(b"BT (hi) Tj ET " + word + b" 5", b""))) == (
+        "stream body containing file structure")
+    assert pdf_refusal(_mini(_stream(zlib.compress(b"ET " + word), b"/Filter /FlateDecode")))
+
+
+def test_structure_words_need_a_token_boundary_and_plain_text_passes():
+    assert pdf_refusal(_mini(_stream(b"BT (xrefs and trailers) Tj ET", b""))) is None
+
+
+def test_the_last_startxref_must_be_the_parsed_one_and_end_the_file():
+    good = _mini()
+    assert pdf_refusal(good) is None
+    assert pdf_refusal(good + b"\n") is None  # whitespace may follow %%EOF
+    assert pdf_refusal(good + b"% startxref 5\n")  # anything else may not
+    assert pdf_refusal(good + b"startxref\n9\n%%EOF\n")  # a later one the parser sees must land
+    assert pdf_refusal(good.replace(b"startxref", b"startxrfe"))  # none at all
+    # a startxref the parser did not read as structure (inside a comment)
+    first, rest = good.split(b"startxref", 1)
+    assert pdf_refusal(first + b"% startxref" + rest)
+
+
+def _parsed(pdf):
+    import db.pdf_intake as d
+
+    scan = d._Scan()
+    d._Parser(pdf, scan).document()
+    return d, scan
+
+
+def test_reader_view_agrees_with_the_parser_on_valid_files():
+    d, scan = _parsed(_mini(_stream(b"BT (hi) Tj ET", b"")))
+    d._check_reader_view(_mini(_stream(b"BT (hi) Tj ET", b"")), scan)
+
+
+def test_reader_view_refuses_an_object_the_parser_did_not_parse():
+    d, scan = _parsed(_mini())
+    scan.objects.clear()
+    with pytest.raises(d._Refuse, match="did not parse"):
+        d._check_reader_view(_mini(), scan)
+
+
+def test_reader_view_finds_refused_names_in_resolved_objects():
+    pdf = _mini(b"7 0 obj\n<< /S /OpenAction /X [/URI] >>\nendobj\n",
+                b"8 0 obj\n<< /JS (x) >>\nendobj\n")
+    d, scan = _parsed(pdf)
+    with pytest.raises(d._Refuse, match="refused PDF name"):
+        d._check_reader_view(pdf, scan)  # independent of the parser's own name set
+
+
+def test_reader_view_refuses_reader_errors_warnings_and_oversize(monkeypatch):
+    import logging
+
+    import pypdf
+
+    d, scan = _parsed(_mini())
+    real = pypdf.PdfReader
+
+    def boom(*a, **k):
+        raise pypdf.errors.PdfReadError("broken")
+
+    monkeypatch.setattr(pypdf, "PdfReader", boom)
+    with pytest.raises(d._Refuse, match="could not read"):
+        d._check_reader_view(_mini(), scan)
+
+    def noisy(*a, **k):
+        logging.getLogger("pypdf").warning("odd")
+        return real(*a, **k)
+
+    monkeypatch.setattr(pypdf, "PdfReader", noisy)
+    with pytest.raises(d._Refuse, match="reported a problem"):
+        d._check_reader_view(_mini(), scan)
+    monkeypatch.setattr(pypdf, "PdfReader", real)
+    monkeypatch.setattr(d, "MAX_WALK_OBJECTS", 1)
+    with pytest.raises(d._Refuse, match="too many objects"):
+        d._check_reader_view(_mini(), scan)
+
+
+def test_generator_and_writer_pdfs_pass_every_check(docs):
+    _, out, _, _ = docs
+    import db.pdf_intake as d
+
+    for p in sorted(out.glob("*.pdf"))[:25]:
+        data = p.read_bytes()
+        scan = d._Scan()
+        d._Parser(data, scan).document()
+        d._check_offsets(scan)
+        d._check_tail(scan, data)
+        d._check_reader_view(data, scan)
+        assert pdf_refusal(data) is None
