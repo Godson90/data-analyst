@@ -16,7 +16,7 @@ from agents.gateway import (
     Outcome,
     daily_tokens_used,
 )
-from agents.providers import ModelRequest, ModelResponse, ScriptedProvider
+from agents.providers import ModelRequest, ModelResponse, ScriptedProvider, request_body_bytes
 from api.audit import AuditLog
 from api.cases import CaseStore
 from detection.models import Finding
@@ -228,6 +228,33 @@ def test_timeout_after_partial_usage_is_one_row(clean_db, case_id):
         used = conn.execute("SELECT tokens_used FROM agent_runs WHERE run_id = %s",
                             (run,)).fetchone()["tokens_used"]
     assert used == 45 and daily_tokens_used(clean_db, DAY1) == 45
+
+
+def test_timeout_charges_upper_estimate(clean_db, case_id):
+    run = new_run(clean_db, case_id)
+    gw = gateway(clean_db, _boom(httpx.ReadTimeout("t")))
+    req = make_req(max_tokens=1000, messages=[{"role": "user", "content": "x" * 3000}])
+    expected = 1000 + -(-len(request_body_bytes(req)) // 3)
+    assert expected > 2000  # body is a little over 3000 bytes
+    with pytest.raises(httpx.ReadTimeout):
+        gw.call(run, case_id, req)
+    steps, audit = _rows(clean_db)
+    assert len(steps) == 1 and steps[0]["outcome"] == "timeout"
+    assert steps[0]["tokens"] == expected
+    assert audit[0]["detail"]["tokens_estimated"] is True
+    assert audit[0]["detail"]["tokens"] == expected
+    with clean_db.connection() as conn:
+        used = conn.execute("SELECT tokens_used FROM agent_runs WHERE run_id = %s",
+                            (run,)).fetchone()["tokens_used"]
+    assert used == expected and daily_tokens_used(clean_db, DAY1) == expected
+
+
+def test_non_timeout_error_without_usage_is_not_estimated(clean_db, case_id):
+    run = new_run(clean_db, case_id)
+    with pytest.raises(RuntimeError):
+        gateway(clean_db, _boom(RuntimeError("down"))).call(run, case_id, make_req())
+    steps, audit = _rows(clean_db)
+    assert steps[0]["tokens"] == 0 and "tokens_estimated" not in audit[0]["detail"]
 
 
 def test_budget_denial_recorded_without_content(clean_db, case_id):

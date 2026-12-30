@@ -1,3 +1,5 @@
+import json
+import logging
 import threading
 import time
 
@@ -37,6 +39,27 @@ def test_full_verify_writes_ok_status(clean_db):
     assert row["checked_at"] is not None
     run_full_verify(clean_db)  # upsert, still one row
     assert len(_status(clean_db)) == 1
+
+
+def test_scan_emits_one_json_event(clean_db, caplog):
+    _seed(AuditLog(clean_db), 3)
+    with caplog.at_level(logging.INFO, logger="audit.verify"):
+        run_full_verify(clean_db, None, 300)
+    recs = [r for r in caplog.records if r.name == "audit.verify"]
+    assert len(recs) == 1
+    assert json.loads(recs[0].getMessage()) == {
+        "event": "audit_verify", "ok": True, "bad_seq": None, "head_seq": 3,
+        "interval_seconds": 300}
+
+
+def test_failed_scan_event_names_bad_seq(clean_db, tamper, caplog):
+    _seed(AuditLog(clean_db), 3)
+    _tamper_row(tamper, 2)
+    with caplog.at_level(logging.INFO, logger="audit.verify"):
+        run_full_verify(clean_db, None, 300)
+    (rec,) = [r for r in caplog.records if r.name == "audit.verify"]
+    ev = json.loads(rec.getMessage())
+    assert ev["ok"] is False and ev["bad_seq"] == 2 and ev["head_seq"] == 3
 
 
 def test_missing_status_row_counts_as_ok(clean_db):

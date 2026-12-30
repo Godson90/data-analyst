@@ -142,9 +142,26 @@ def check_worker_env() -> str:
                 f"refusing to start with dev settings present: {', '.join(dev_vars)}")
         if os.environ.get(SIGNING_KEY_ENV):
             raise RuntimeError(f"{SIGNING_KEY_ENV} must not be set in {env}: use Key Vault")
+        if os.environ.get("AGENT_TOOLS", "http").strip().lower() == "inprocess":
+            raise RuntimeError(f"AGENT_TOOLS=inprocess is not allowed in {env}")
         if not (os.environ.get(KEY_VAULT_KEY_ID_ENV) or "").strip():
             raise RuntimeError(f"{KEY_VAULT_KEY_ID_ENV} is required in {env}")
     return env
+
+
+def _configure_verify_event_log() -> None:
+    """Plain stdout handler so each ``audit.verify`` line is valid JSON."""
+    import sys
+
+    event_log = logging.getLogger("audit.verify")
+    if any(getattr(h, "_audit_verify", False) for h in event_log.handlers):
+        return
+    handler = logging.StreamHandler(sys.stdout)
+    handler._audit_verify = True  # type: ignore[attr-defined]
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    event_log.addHandler(handler)
+    event_log.setLevel(logging.INFO)
+    event_log.propagate = False
 
 
 def main() -> None:
@@ -152,6 +169,7 @@ def main() -> None:
     parser.add_argument("--url", required=True)
     args = parser.parse_args()
     env = check_worker_env()
+    _configure_verify_event_log()
     from agents.run_token import run_token_ttl, signer_from_env
 
     run_token_ttl()  # fail fast on a bad MCP_RUN_TOKEN_TTL_SECONDS

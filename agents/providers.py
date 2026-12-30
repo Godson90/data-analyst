@@ -50,7 +50,8 @@ class Provider(Protocol):
     def complete(self, req: ModelRequest) -> ModelResponse: ...
 
 
-def request_key(req: ModelRequest) -> str:
+def request_body_bytes(req: ModelRequest) -> bytes:
+    """The canonical request body the gateway hashes (and sizes for timeout estimates)."""
     body = {
         "model": req.model,
         "system": req.system,
@@ -59,7 +60,11 @@ def request_key(req: ModelRequest) -> str:
         "output_schema": req.output_schema,
         "effort": req.effort,
     }
-    return hashlib.sha256(canonical_json(body)).hexdigest()
+    return canonical_json(body)
+
+
+def request_key(req: ModelRequest) -> str:
+    return hashlib.sha256(request_body_bytes(req)).hexdigest()
 
 
 def usage_tokens(usage: dict) -> int:

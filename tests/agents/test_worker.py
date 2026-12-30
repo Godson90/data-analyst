@@ -147,6 +147,20 @@ def _prod_env(monkeypatch, env="pilot"):
     monkeypatch.setenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", "https://vault.example/keys/k/1")
 
 
+@pytest.mark.parametrize("env", ["pilot", "prod"])
+def test_pilot_worker_refuses_inprocess_tools(monkeypatch, env):
+    _prod_env(monkeypatch, env)
+    monkeypatch.setenv("AGENT_TOOLS", "inprocess")
+    with pytest.raises(RuntimeError, match=f"AGENT_TOOLS=inprocess is not allowed in {env}"):
+        worker.check_worker_env()
+
+
+def test_dev_worker_allows_inprocess_tools(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("AGENT_TOOLS", "inprocess")
+    assert worker.check_worker_env() == "dev"
+
+
 @pytest.mark.parametrize("value", [None, "", "staging"])
 def test_worker_refuses_unknown_app_env(monkeypatch, value):
     if value is None:

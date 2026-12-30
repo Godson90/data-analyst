@@ -7,6 +7,7 @@ holds content hashes, never content.
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, date, datetime
@@ -21,6 +22,7 @@ from agents.providers import (
     ModelRequest,
     ModelResponse,
     Provider,
+    request_body_bytes,
     request_key,
     usage_tokens,
 )
@@ -143,6 +145,11 @@ class Gateway:
         tokens = usage_tokens(usage)
         input_tokens = int(usage.get("input_tokens") or 0)
         output_tokens = int(usage.get("output_tokens") or 0)
+        estimated = False
+        if outcome is Outcome.timeout and tokens == 0:
+            # A timed-out call may still be billed: charge an upper estimate (RB6).
+            tokens = req.max_tokens + math.ceil(len(request_body_bytes(req)) / 3)
+            estimated = True
         denial = exc is None or outcome in (
             Outcome.budget_denied, Outcome.daily_cap_denied, Outcome.kill_switch
         )
@@ -158,6 +165,8 @@ class Gateway:
             "tokens": tokens,
             "request_sha256": req_sha,
         }
+        if estimated:
+            detail["tokens_estimated"] = True
         if error_class:
             detail["error_class"] = error_class
         if isinstance(status, int):
