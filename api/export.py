@@ -165,7 +165,7 @@ def _verifications(pool, case_id: str) -> list[dict]:
     return [{**dict(r), "run_id": str(r["run_id"])} for r in rows]
 
 
-def _provenance(pool, case, run_id: str) -> dict:
+def _provenance(pool, case, run_id: str, extract: dict | None = None) -> dict:
     with pool.connection() as conn:
         run = conn.execute("SELECT provenance FROM agent_runs WHERE run_id = %s",
                            (run_id,)).fetchone()
@@ -174,6 +174,7 @@ def _provenance(pool, case, run_id: str) -> dict:
             " request_sha256, created_at FROM agent_steps WHERE run_id = %s ORDER BY seq",
             (run_id,)).fetchall()
     return {"run_id": run_id, "run": run["provenance"] if run else None,
+            "extract": extract,
             "rule": {"rule_id": case.finding.rule_id, "rule_version": case.finding.rule_version},
             "steps": [dict(s) for s in steps]}
 
@@ -216,7 +217,7 @@ def build_bundle(*, pool, audit, case, case_body: dict, evidence, dossier: dict,
         "review_notes.json": _json(scrub(state["review_notes"])),
         "independence.json": _json(scrub(state["independence"])),
         "evidence_index.json": _json(evidence_index(dossier["sections"], ev)),
-        "provenance.json": _json(_provenance(pool, case, run_id)),
+        "provenance.json": _json(_provenance(pool, case, run_id, case_body.get("extract"))),
         "audit_excerpt.jsonl": "".join(
             json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n"
             for r in map(_masked_record, excerpt)).encode(),
@@ -224,8 +225,13 @@ def build_bundle(*, pool, audit, case, case_body: dict, evidence, dossier: dict,
             "verified": verified, "reason": reason, "head_seq": head_seq,
             "head_hash": head_hash, "checked_at": now.isoformat()}),
     }
+    extract = case_body.get("extract")
     manifest = _json({
         "case_id": case_id, "generated_at": now.isoformat(),
+        "extract": None if extract is None else {
+            "id": extract["id"], "attestation_sha256": extract.get("attestation_sha256"),
+            "control_totals_sha256": hashlib.sha256(
+                json.dumps(extract.get("control_totals"), sort_keys=True).encode()).hexdigest()},
         "files": [{"name": n, "sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)}
                   for n, b in sorted(files.items())]})
     files["manifest.json"] = manifest

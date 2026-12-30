@@ -628,7 +628,7 @@ def test_audit_failure_leaves_state_unchanged(store, audit, verifier, auth, case
     assert len(case.history) == 1
 
 
-def test_store_audit_callback_runs_before_apply_and_can_veto(store, case_ids):
+def test_store_audit_callback_sees_pre_change_snapshot_and_can_veto(store, case_ids):
     seen = []
 
     def cb(case):
@@ -867,6 +867,9 @@ def test_case_detail_returns_extract_and_rule_parameters(dev_env):
     assert set(body["extract"]["input_sha256"]) == {"payments", "vendors", "employees",
                                                     "exclusions"}
     assert body["extract"]["input_sha256"] == dev_env.manifest["input_sha256"]
+    assert body["extract"]["control_totals"]
+    assert body["extract"]["tie_out"]
+    assert len(body["extract"]["attestation_sha256"]) == 64
 
 
 def test_seed_requires_an_extract(clean_db, findings):

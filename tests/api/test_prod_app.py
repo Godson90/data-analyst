@@ -135,3 +135,25 @@ def test_happy_path_enforces_mfa_and_writes_nothing_on_startup(
     assert row is not None
     assert row["detail"]["reason"] == "mfa_required"
     assert row["detail"]["outcome"] == 401
+
+
+def test_prod_app_never_schedules_the_chain_scan_in_the_api(ready, monkeypatch, rsa_keys):
+    import threading
+
+    from api.auth import JwtVerifier
+
+    real = JwtVerifier.__init__
+
+    def fake_init(self, key_or_url, audience, issuer, require_mfa=False):
+        real(self, rsa_keys[1].decode(), audience, issuer, require_mfa)
+
+    monkeypatch.setattr(JwtVerifier, "__init__", fake_init)
+    app = main.prod_app()  # AUDIT_FULL_VERIFY_SECONDS=3600 is set and validated
+    with TestClient(app):
+        assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
+
+
+def test_prod_app_still_refuses_a_bad_scan_interval(ready, monkeypatch):
+    monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "0")
+    with pytest.raises(RuntimeError):
+        main.prod_app()

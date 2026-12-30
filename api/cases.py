@@ -25,8 +25,8 @@ rolls back), so a permission decision cannot go stale between a pre-lock read an
 
 Mutations take an optional ``audit`` callback. It is called inside the transaction,
 with the connection bound (``db.tx.bound``) so ``AuditLog.append`` joins it, after
-the transition is validated and before the change is applied, with a copy of the case
-as it is now. If it raises, everything rolls back and the exception propagates, so a
+the change is applied (still under the case row lock and the audit head lock), with a copy of
+the case as it was before the change. If it raises, everything rolls back and the exception propagates, so a
 state change and its audit record commit together or not at all.
 """
 

@@ -75,6 +75,32 @@ def run_id(clean_db, case_ids):
     return rid
 
 
+def test_bundle_carries_extract_control_totals_tie_out_and_attestation(
+        eclient, auth, case_ids, run_id, clean_db):
+    with clean_db.connection() as conn:
+        eid = conn.execute("SELECT extract_id FROM cases WHERE case_id = %s",
+                           (case_ids["a1"],)).fetchone()["extract_id"]
+        conn.execute(
+            "UPDATE data_extracts SET control_totals = %s, tie_out = %s, attestation_sha256 = %s"
+            " WHERE extract_id = %s",
+            (Jsonb({"payments": {"rows": 6, "amount": "7800.00"}}),
+             Jsonb({"payments": {"ok": True}}), "ab" * 32, eid))
+    z = _zip(_export(eclient, case_ids["a1"], auth("auditor-1", "auditor")))
+    case = json.loads(z.read("case.json"))
+    assert case["extract"]["control_totals"] == {"payments": {"rows": 6, "amount": "7800.00"}}
+    assert case["extract"]["tie_out"] == {"payments": {"ok": True}}
+    assert case["extract"]["attestation_sha256"] == "ab" * 32
+    prov = json.loads(z.read("provenance.json"))
+    assert prov["extract"]["attestation_sha256"] == "ab" * 32
+    assert prov["extract"]["tie_out"] == {"payments": {"ok": True}}
+    manifest = json.loads(z.read("manifest.json"))
+    assert manifest["extract"]["id"] == str(eid)
+    assert manifest["extract"]["attestation_sha256"] == "ab" * 32
+    assert len(manifest["extract"]["control_totals_sha256"]) == 64
+    for f in manifest["files"]:  # hashing of every file is unchanged
+        assert hashlib.sha256(z.read(f["name"])).hexdigest() == f["sha256"]
+
+
 def _export(client, case, headers):
     return client.get(f"/cases/{case}/export", headers=headers)
 

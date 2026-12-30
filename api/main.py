@@ -357,7 +357,8 @@ def create_app(
         return forbidden(p, action, case_id)
 
     def audit_change(p: Principal, action: str, target: str, **extra):
-        """Store hook: writes the 200 record under the store lock, before the change applies.
+        """Store hook: writes the 200 record under the store lock, after the change is applied
+        (the hook sees the pre-change snapshot; a failure rolls the change back).
 
         A callable extra is resolved against the locked case, so values that depend on
         current state are read inside the lock."""
@@ -981,7 +982,7 @@ def prod_app() -> FastAPI:
     if missing:
         raise RuntimeError(f"missing required settings: {', '.join(missing)}")
     try:
-        scan_seconds = audit_verify_seconds()
+        audit_verify_seconds()  # validate only; the worker is the scanner
     except SettingMissing as exc:
         raise RuntimeError(str(exc)) from exc
     try:
@@ -1015,7 +1016,8 @@ def prod_app() -> FastAPI:
         )
         evidence = EvidenceIndex.from_db(pool)
         return create_app(CaseStore(pool), AuditLog(pool), verifier, evidence=evidence,
-                          users=users, pool=pool, full_verify_seconds=scan_seconds)
+                          users=users, pool=pool,
+                          full_verify_seconds=None)  # the worker is the scanner
     except BaseException:
         pool.close()
         raise

@@ -129,13 +129,14 @@ def load_inputs_to_db(pool: ConnectionPool, input_dir: Path, manifest: dict, *,
 def read_extract(pool: ConnectionPool, extract_id) -> dict | None:
     with pool.connection() as conn:
         r = conn.execute(
-            "SELECT extract_id, source, as_of, input_sha256, row_counts, loaded_by, loaded_at"
-            " FROM data_extracts WHERE extract_id = %s", (extract_id,)).fetchone()
+            "SELECT extract_id, source, as_of, input_sha256, row_counts, control_totals, tie_out,"
+            " attestation_sha256, loaded_by, loaded_at FROM data_extracts WHERE extract_id = %s", (extract_id,)).fetchone()
     if r is None:
         return None
     return {"id": str(r["extract_id"]), "source": r["source"], "as_of": r["as_of"].isoformat(),
             "input_sha256": r["input_sha256"], "row_counts": r["row_counts"],
-            "loaded_by": r["loaded_by"], "loaded_at": r["loaded_at"].isoformat()}
+            "control_totals": r["control_totals"], "tie_out": r["tie_out"],
+            "attestation_sha256": r["attestation_sha256"], "loaded_by": r["loaded_by"], "loaded_at": r["loaded_at"].isoformat()}
 
 
 def latest_extract_id(pool: ConnectionPool) -> uuid.UUID | None:

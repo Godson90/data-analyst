@@ -73,10 +73,14 @@ assigned round-robin to the auditors in `DEV_USERS`.
 
 The API workers do not scan the whole audit chain. One process does, and records the result in
 `audit_verify_status`, which every API worker reads: run `python -m agents.worker --url "$DATABASE_URL"`
-(scans every `AUDIT_FULL_VERIFY_SECONDS`, default 300, `0` turns it off) or
+(scans every `AUDIT_FULL_VERIFY_SECONDS`) or
 `python -m db.verify_audit --url "$DATABASE_URL" [--every SECONDS]` (once, or in a loop). A bad result
-is sticky. Setting `AUDIT_FULL_VERIFY_SECONDS` > 0 on the API also starts the scan in each API worker, which
-you should not do in production.
+is sticky. `AUDIT_FULL_VERIFY_SECONDS` is required for the worker and for `prod_app`, with no default:
+unset, empty, `0` or non-numeric is refused. Set `AUDIT_FULL_VERIFY_SECONDS=300` when you start the
+worker. `prod_app` validates the value but never scans in the API process; only the worker (or
+`db.verify_audit`) scans, and the API reads the stored status and reports "unverified" if the
+worker's last run used a different interval. In development only, setting it for `dev_app` also scans
+inside the API process.
 
 ### Model provider (Foundry)
 
