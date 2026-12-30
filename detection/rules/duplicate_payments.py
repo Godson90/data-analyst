@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pandas as pd
 
-from detection.models import Finding, money
+from detection.models import THRESHOLD_SOURCE, THRESHOLD_VERSION, Finding, money
 from detection.normalize import norm_invoice
 
 RULE_ID = "DUP_PAY"
@@ -44,7 +44,8 @@ def _clusters(sub: pd.DataFrame, window_days: int) -> list[pd.DataFrame]:
     return out
 
 
-def _finding(vendor: str, grp: pd.DataFrame, score: float, near: bool) -> Finding:
+def _finding(vendor: str, grp: pd.DataFrame, score: float, near: bool,
+             window_days: int) -> Finding:
     amounts = list(grp["amount"])
     risk = money(sum(amounts, Decimal(0)) - max(amounts))
     what = "similar invoice numbers" if near else "the same invoice number"
@@ -54,6 +55,12 @@ def _finding(vendor: str, grp: pd.DataFrame, score: float, near: bool) -> Findin
         reason=(f"Potential duplicate payment: {len(grp)} payments to vendor {vendor} share "
                 f"{what} and amount {amounts[0]}; requires verification"),
         score=score,
+        parameters={
+            "window_days": str(NEAR_WINDOW_DAYS if near else window_days),
+            "match": "similar invoice number (one edit)" if near else "same invoice number",
+            "threshold_source": THRESHOLD_SOURCE,
+            "threshold_version": THRESHOLD_VERSION,
+        },
     )
 
 
@@ -82,7 +89,7 @@ def duplicate_payments(data: dict[str, pd.DataFrame], window_days: int = 90) -> 
     for (vendor, _i, _amt), sub in pos.groupby(["vendor_id", "inv", "amount"], sort=True):
         for grp in _clusters(sub, window_days):
             if len(grp) >= 2:
-                findings.append(_finding(vendor, grp, 0.95, near=False))
+                findings.append(_finding(vendor, grp, 0.95, near=False, window_days=window_days))
                 used.update(grp["payment_id"])
 
     # Second pass: same vendor and amount, invoice numbers one edit apart, paid within
@@ -107,5 +114,5 @@ def duplicate_payments(data: dict[str, pd.DataFrame], window_days: int = 90) -> 
                 seen.update(m.payment_id for m in members)
                 grp = sub[sub["payment_id"].isin([m.payment_id for m in members])]
                 grp = grp.sort_values(["pay_date", "payment_id"])
-                findings.append(_finding(vendor, grp, 0.75, near=True))
+                findings.append(_finding(vendor, grp, 0.75, near=True, window_days=window_days))
     return findings

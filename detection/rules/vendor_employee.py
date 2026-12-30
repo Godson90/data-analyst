@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pandas as pd
 
-from detection.models import Finding, money
+from detection.models import THRESHOLD_SOURCE, THRESHOLD_VERSION, Finding, money
 from detection.normalize import norm_digits, norm_text
 
 RULE_ID = "VEND_EMP"
@@ -60,5 +60,9 @@ def vendor_employee(data: dict[str, pd.DataFrame]) -> list[Finding]:
                 reason=(f"Vendor shares {', '.join(fields)} with an employee; "
                         f"requires verification"),
                 score=max(s for _, s in matched[emp]),
+                parameters={"fields_checked": ",".join(f for f, _, _ in _FIELDS),
+                            "fields_matched": ",".join(fields),
+                            "threshold_source": THRESHOLD_SOURCE,
+            "threshold_version": THRESHOLD_VERSION},
             ))
     return findings

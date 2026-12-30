@@ -83,8 +83,10 @@ export default async function globalSetup() {
     APP_ENV: "dev",
     MODEL_PROVIDER: "scripted",
     AGENT_TOOLS: "inprocess",
-    MCP_RUN_TOKEN_SECRET: "e2e-run-token-secret",
     AGENT_WORKERS: "1",
+    // Required by the worker (it runs the full audit-chain scan); unset, it exits at start.
+    // Not set on the API, which would otherwise run the scan in each of its workers too.
+    AUDIT_FULL_VERIFY_SECONDS: "300",
   });
   start("web", "npx", ["next", "dev", "-p", "3765"], WEB, {
     APP_ENV: "dev",

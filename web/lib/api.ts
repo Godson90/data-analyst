@@ -5,20 +5,24 @@ export class ApiError extends Error {
   readonly status: number;
   /** The API's `detail` message, when it sent one. */
   readonly detail?: string;
-  constructor(status: number, detail?: string) {
+  /** The API answered 401 with `insufficient_claims` (the token lacks MFA): the session is invalid. */
+  readonly insufficientClaims: boolean;
+  constructor(status: number, detail?: string, insufficientClaims = false) {
     super(`API request failed with status ${status}`);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.insufficientClaims = insufficientClaims;
   }
 }
 
-export type Role = "auditor" | "supervisor" | "oversight" | "data_steward" | "admin";
+export type Role = "auditor" | "supervisor" | "oversight" | "qa" | "data_steward" | "admin";
 export type CaseState =
   | "open"
   | "needs_follow_up"
   | "confirmed"
   | "not_an_exception"
+  | "referral_pending_second"
   | "referral_approved";
 
 export type Me = { user_id: string; display_name: string; roles: Role[] };
@@ -56,7 +60,28 @@ export type HistoryEntry = {
 
 export type Note = { author: string; created_at: string; text: string };
 
-export type CaseDetail = CaseSummary & { history: HistoryEntry[]; notes: Note[] };
+/** A supervisory review note (T7); open until someone other than its author resolves it. */
+export type ReviewNote = {
+  id: number;
+  run_id: string | null;
+  author: string;
+  body: string;
+  created_at: string;
+  resolution: string | null;
+  resolved_by: string | null;
+  resolved_at: string | null;
+};
+export type IndependenceStatement = { user_id: string; statement: string; parties_checked: string[]; created_at: string };
+export type ReferralApproval = { approver: string; created_at: string };
+
+export type CaseDetail = CaseSummary & {
+  history: HistoryEntry[];
+  notes: Note[];
+  /** Absent only from older fixtures; the API always sends these. */
+  review_notes?: ReviewNote[];
+  independence?: IndependenceStatement[];
+  referral_approvals?: ReferralApproval[];
+};
 
 export type EvidencePayment = {
   payment_id: string;
@@ -107,6 +132,12 @@ export type AuditPage = { records: AuditRecord[]; verified: boolean; reason?: st
 
 const CASE_ID_RE = /^[0-9a-f]{64}$/;
 
+/** ApiError for a non-2xx answer; a 401 `insufficient_claims` is flagged so callers send the user to sign in again. */
+async function apiError(res: Response): Promise<ApiError> {
+  const claims = res.status === 401 && (res.headers.get("WWW-Authenticate") ?? "").includes("insufficient_claims");
+  return new ApiError(res.status, await errorDetail(res), claims);
+}
+
 async function errorDetail(res: Response): Promise<string | undefined> {
   try {
     const body: unknown = await res.json();
@@ -134,7 +165,7 @@ async function request<T>(path: string, init?: { method: "POST"; body?: unknown 
     body: init?.body === undefined ? undefined : JSON.stringify(init.body),
     cache: "no-store",
   });
-  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  if (!res.ok) throw await apiError(res);
   return (await res.json()) as T;
 }
 
@@ -158,8 +189,8 @@ export const getNotes = async (id: string) => request<Note[]>(casePath(id, "/not
 
 export const postDisposition = async (id: string, state: CaseState, reason: string) =>
   request<CaseDetail>(casePath(id, "/disposition"), { method: "POST", body: { state, reason } });
-export const postReferral = async (id: string) =>
-  request<CaseDetail>(casePath(id, "/referral"), { method: "POST" });
+export const postReferral = async (id: string, reason: string) =>
+  request<CaseDetail>(casePath(id, "/referral"), { method: "POST", body: { reason } });
 export const postNote = async (id: string, text: string) =>
   request<CaseDetail>(casePath(id, "/notes"), { method: "POST", body: { text } });
 export const postAssignment = async (id: string, assignee: string) =>
@@ -171,8 +202,12 @@ export type Citation = {
   page?: number | null;
   quote?: string | null;
 };
+export type Verdict = "agree" | "disagree" | "could_not_trace";
+/** The latest verification per verifier, newest first. */
+export type Verification = { verifier: string; verdict: Verdict; note: string; created_at: string };
 export type Claim = {
   id: string;
+  verifications?: Verification[];
   text: string;
   citations: Citation[];
   status: "supported" | "unsupported" | "removed";
@@ -195,6 +230,50 @@ export const getDossier = async (id: string) => request<DossierState>(casePath(i
 export const postDossierRun = async (id: string) =>
   request<{ run_id: string }>(casePath(id, "/dossier/runs"), { method: "POST" });
 
+/** Claim ids come from the dossier; only plain ids are ever put in a request path. */
+const CLAIM_ID_RE = /^[A-Za-z0-9:_-]{1,64}$/;
+
+export const postVerification = async (id: string, claimId: string, verdict: Verdict, note: string) => {
+  if (!CLAIM_ID_RE.test(claimId)) throw new ApiError(404);
+  return request<{ claim_id: string; verdict: Verdict; verifier: string }>(
+    casePath(id, `/dossier/claims/${claimId}/verification`),
+    { method: "POST", body: { verdict, note } },
+  );
+};
+
+export type WorkpaperVersion = { id: number; author: string; body_md: string; created_at: string };
+/** The AI draft, the auditor's current text (the draft until a version is saved), versions newest first, and a unified diff. */
+export type WorkpaperView = { ai_draft: string; current: string; versions: WorkpaperVersion[]; diff: string };
+
+export const getWorkpaper = async (id: string) => request<WorkpaperView>(casePath(id, "/dossier/workpaper"));
+export const postWorkpaper = async (id: string, bodyMd: string) =>
+  request<WorkpaperView>(casePath(id, "/dossier/workpaper"), { method: "POST", body: { body_md: bodyMd } });
+
+export const postReviewNote = async (id: string, body: string) =>
+  request<CaseDetail>(casePath(id, "/review-notes"), { method: "POST", body: { body } });
+export const postResolution = async (id: string, noteId: number, resolution: string) => {
+  if (!Number.isSafeInteger(noteId) || noteId < 1) throw new ApiError(404);
+  return request<CaseDetail>(casePath(id, `/review-notes/${noteId}/resolution`), { method: "POST", body: { resolution } });
+};
+export const postIndependence = async (id: string, statement: string, partiesChecked: string[]) =>
+  request<CaseDetail>(casePath(id, "/independence"), {
+    method: "POST",
+    body: { statement, parties_checked: partiesChecked },
+  });
+
+/** The raw export zip response (the caller streams it on); throws ApiError for any non-2xx answer. */
+export async function fetchExport(id: string): Promise<Response> {
+  const path = casePath(id, "/export");
+  const session = await getSession();
+  if (!session) throw new ApiError(401);
+  const res = await fetch(`${session.apiBase.replace(/\/+$/, "")}${path}`, {
+    headers: { Authorization: `Bearer ${session.token}`, Accept: "application/zip" },
+    cache: "no-store",
+  });
+  if (!res.ok) throw await apiError(res);
+  return res;
+}
+
 const DOC_ID_RE = /^D\d{5}$/;
 
 /** The raw PDF response (the caller streams it on); throws ApiError for any non-2xx answer. */
@@ -206,6 +285,6 @@ export async function fetchDocument(id: string, docId: string): Promise<Response
     headers: { Authorization: `Bearer ${session.token}`, Accept: "application/pdf" },
     cache: "no-store",
   });
-  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  if (!res.ok) throw await apiError(res);
   return res;
 }

@@ -32,7 +32,7 @@ def run_status(error: str | None, has_dossier: bool, job_status: str | None) -> 
 def latest_run(pool, case_id: str) -> dict | None:
     with pool.connection() as conn:
         r = conn.execute(
-            "SELECT r.run_id, r.current_step, r.error, r.created_at, r.updated_at,"
+            "SELECT r.run_id, r.current_step, r.error, r.created_at, r.updated_at, r.provenance,"
             " j.status AS job_status,"
             " EXISTS (SELECT 1 FROM dossiers d WHERE d.run_id = r.run_id) AS has_dossier"
             " FROM agent_runs r LEFT JOIN jobs j ON j.id = r.job_id"
@@ -49,6 +49,7 @@ def latest_run(pool, case_id: str) -> dict | None:
         "error": r["error"],
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
+        "provenance": r["provenance"],
     }
 
 

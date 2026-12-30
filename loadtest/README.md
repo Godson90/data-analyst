@@ -47,7 +47,9 @@ cases than auditors (every auditor then owns one); the realised mix is computed 
 stats and reported in the results doc. A referral is a supervisor POSTing `/referral` on one of their cases; 409 (not confirmed, own
 confirmation, already approved) is expected. Run it against the API plus `python -m agents.worker` with `MODEL_PROVIDER=scripted`,
 `AGENT_WORKERS=4`, `AGENT_TOOLS=http`, `AUDIT_FULL_VERIFY_SECONDS=60`, the three MCP servers
-(`python -m mcp_servers.ledger|vendor|docs --port 8711|8712|8713`, same `MCP_RUN_TOKEN_SECRET`),
+(`python -m mcp_servers.ledger|vendor|docs --port 8711|8712|8713`; the worker gets
+`MCP_RUN_TOKEN_SIGNING_KEY` and the servers the matching `MCP_RUN_TOKEN_PUBLIC_KEYS`, from
+`python -m scripts.run_token_keys --out out/dev`),
 docs from `synth --docs-out out/docs` (`DEV_DOCS_DIR`) and a raised `AGENT_DAILY_TOKEN_CAP`. The
 worker also writes audit rows (`agent:*`, `system:*` actors); `loadtest.check` excludes them from
 the request match and reports them as `agent_rows`; it also requires the worker's run-outcome

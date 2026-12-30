@@ -44,10 +44,18 @@ def test_confirm_rate_and_none_when_no_decisions():
     assert compute_stats([_case(1, "1")], None)["totals"]["confirm_rate"] is None
 
 
-def test_by_state_has_all_five_keys():
+def test_by_state_has_all_six_keys():
     by_state = compute_stats([], None)["totals"]["by_state"]
     assert by_state == {s.value: 0 for s in CaseState}
-    assert len(by_state) == 5
+    assert len(by_state) == 6
+
+
+def test_pending_second_sign_off_counts_as_awaiting_referral_and_confirmed():
+    cases = [_case(1, "1", CaseState.referral_pending_second), _case(2, "1", CaseState.confirmed),
+             _case(3, "1", CaseState.not_an_exception)]
+    t = compute_stats(cases, None)["totals"]
+    assert t["awaiting_referral"] == 2 and t["referrals_approved"] == 0
+    assert t["confirm_rate"] == round(2 / 3, 4)
 
 
 def test_flagged_exposure_excludes_dismissed():

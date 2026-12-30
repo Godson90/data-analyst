@@ -10,8 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
-from api.cases import CaseStore
-
 _PREFIXES = ("vendor:", "employee:", "exclusion:")
 
 
@@ -38,13 +36,15 @@ def parse_date(value: object) -> date | None:
 
 
 def load_scope(pool, case_id: str) -> Scope:
-    case = CaseStore(pool).get(case_id)
-    if case is None:
+    with pool.connection() as conn:
+        row = conn.execute("SELECT finding FROM cases WHERE case_id = %s", (case_id,)).fetchone()
+    if row is None:
         raise UnknownCase(case_id)
+    evidence_ids = row["finding"]["evidence_ids"]
     payment_ids: set[str] = set()
     vendor_ids: set[str] = set()
     employee_ids: set[str] = set()
-    for e in case.finding.evidence_ids:
+    for e in evidence_ids:
         if e.startswith("vendor:"):
             vendor_ids.add(e[len("vendor:"):])
         elif e.startswith("employee:"):

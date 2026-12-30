@@ -20,10 +20,16 @@ export function DismissDialog({
   open,
   onOpenChange,
   onSubmit,
+  title = "Mark not an exception",
+  description = "Record why this flag does not need further action.",
+  required = REASON_REQUIRED,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSubmit: (reason: string) => void;
+  title?: string;
+  description?: string;
+  required?: string;
 }) {
   const [reason, setReason] = useState("");
   const hintId = useId();
@@ -48,8 +54,8 @@ export function DismissDialog({
           }}
         >
           <DialogHeader>
-            <DialogTitle>Mark not an exception</DialogTitle>
-            <DialogDescription>Record why this flag does not need further action.</DialogDescription>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
           </DialogHeader>
           <div className="grid gap-1.5">
             <label htmlFor={fieldId} className="text-sm font-medium">
@@ -66,7 +72,7 @@ export function DismissDialog({
               className="max-h-64 break-words"
             />
             <p id={hintId} className="text-xs text-muted-foreground">
-              {empty ? REASON_REQUIRED : `${reason.length} / ${REASON_MAX}`}
+              {empty ? required : `${reason.length} / ${REASON_MAX}`}
             </p>
           </div>
           <DialogFooter>
@@ -74,7 +80,7 @@ export function DismissDialog({
               Cancel
             </Button>
             <Button type="submit" disabled={empty}>
-              Mark not an exception
+              {title}
             </Button>
           </DialogFooter>
         </form>

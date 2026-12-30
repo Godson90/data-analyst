@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import threading
 from collections import Counter
@@ -14,10 +15,16 @@ from api.cases import (
     CaseState,
     CaseStore,
     InvalidTransition,
+    NotPermitted,
     finding_from_json,
     finding_to_json,
 )
 from api.main import create_app, dev_app
+from tests.extracts import make_extract
+
+pytestmark = pytest.mark.usefixtures("independent")  # see conftest
+
+REF = {"reason": "Approved for referral"}
 
 # --- CaseStore unit tests ---------------------------------------------------------------
 
@@ -32,7 +39,8 @@ def test_store_builds_cases_from_findings(store, findings, case_ids):
 
 def test_store_rejects_assignment_for_unknown_case(clean_db, findings):
     with pytest.raises(ValueError):
-        CaseStore.from_findings(clean_db, findings, {"no-such-case": {"auditor-1"}})
+        CaseStore.from_findings(clean_db, findings, {"no-such-case": {"auditor-1"}},
+                                make_extract(clean_db))
 
 
 def test_finding_json_round_trip_preserves_id(findings):
@@ -44,9 +52,10 @@ def test_finding_json_round_trip_preserves_id(findings):
 def test_seed_skips_existing_cases(clean_db, findings, case_ids):
     store = CaseStore(clean_db)
     assignments = {case_ids["a1"]: {"auditor-1"}}
-    assert store.seed(findings, assignments) == 3
+    ex = make_extract(clean_db)
+    assert store.seed(findings, assignments, ex) == 3
     store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "ok")
-    assert store.seed(findings, assignments) == 0
+    assert store.seed(findings, assignments, ex) == 0
     case = store.get(case_ids["a1"])
     assert case.state is CaseState.confirmed and len(case.history) == 1
     assert case.assignees == {"auditor-1"}
@@ -115,7 +124,7 @@ def test_nul_in_body_is_422(client, auth, case_ids):
 def test_list_preserves_seed_order(clean_db, findings, auth, verifier, audit, monkeypatch):
     monkeypatch.delenv("WEB_ORIGIN", raising=False)
     rev = list(reversed(findings))
-    store = CaseStore.from_findings(clean_db, rev, {})
+    store = CaseStore.from_findings(clean_db, rev, {}, make_extract(clean_db))
     expected = [f.finding_id for f in rev]
     assert [c.case_id for c in store.list()] == expected
     c = TestClient(create_app(store, audit, verifier))
@@ -163,11 +172,14 @@ def test_invalid_transitions(store, case_ids, path):
 def test_store_two_person_rule(store, case_ids):
     store.disposition(case_ids["a1"], CaseState.confirmed, "sup-1", "ok")
     assert store.get(case_ids["a1"]).confirmed_by == "sup-1"
-    with pytest.raises(InvalidTransition):
+    with pytest.raises(NotPermitted):
         store.approve_referral(case_ids["a1"], "sup-1")
     case = store.approve_referral(case_ids["a1"], "sup-2")
-    assert case.state is CaseState.referral_approved and case.referred_by == "sup-2"
-    assert [h["to_state"] for h in case.history] == ["confirmed", "referral_approved"]
+    assert case.state is CaseState.referral_pending_second and case.referred_by is None
+    case = store.approve_referral(case_ids["a1"], "sup-3")
+    assert case.state is CaseState.referral_approved and case.referred_by == "sup-3"
+    assert [h["to_state"] for h in case.history] == [
+        "confirmed", "referral_pending_second", "referral_approved"]
 
 
 # --- API: visibility ----------------------------------------------------------------------
@@ -215,7 +227,7 @@ def test_steward_forbidden_403(client, auth, case_ids, role):
     r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=h,
                     json={"state": "confirmed", "reason": "x"})
     assert r.status_code == 403
-    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h).status_code == 403
+    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h, json=REF).status_code == 403
 
 
 def test_no_roles_forbidden_403(client, auth):
@@ -246,7 +258,7 @@ def test_oversight_is_read_only_403(client, auth, case_ids):
     r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=h,
                     json={"state": "confirmed", "reason": "x"})
     assert r.status_code == 403
-    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h).status_code == 403
+    assert client.post(f"/cases/{case_ids['a1']}/referral", headers=h, json=REF).status_code == 403
 
 
 def test_auditor_plus_oversight_cannot_disposition_unassigned_403(client, auth, case_ids):
@@ -293,7 +305,7 @@ def test_invalid_transition_409(client, auth, case_ids):
 def test_auditor_cannot_refer_403(client, auth, case_ids):
     client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
                 json={"state": "confirmed", "reason": "ok"})
-    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("auditor-1", "auditor"))
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("auditor-1", "auditor"), json=REF)
     assert r.status_code == 403
 
 
@@ -302,26 +314,29 @@ def test_same_person_cannot_confirm_and_refer(client, auth, case_ids, store):
     r = client.post(f"/cases/{case_ids['a2']}/disposition", headers=h,
                     json={"state": "confirmed", "reason": "verified"})
     assert r.status_code == 200
-    assert client.post(f"/cases/{case_ids['a2']}/referral", headers=h).status_code == 409
+    assert client.post(f"/cases/{case_ids['a2']}/referral", headers=h, json=REF).status_code == 403
     assert store.get(case_ids["a2"]).state is CaseState.confirmed
 
 
 def test_two_person_referral_succeeds(client, auth, case_ids):
     client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
                 json={"state": "confirmed", "reason": "verified"})
-    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     assert r.status_code == 200
-    assert r.json()["state"] == "referral_approved"
+    assert r.json()["state"] == "referral_pending_second"
     assert r.json()["history"][-1]["actor"] == "sup-1"
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-2", "supervisor"), json=REF)
+    assert r.status_code == 200
+    assert r.json()["state"] == "referral_approved" and r.json()["referred_by"] == "sup-2"
 
 
 def test_referral_from_open_state_409(client, auth, case_ids):
-    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    r = client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     assert r.status_code == 409
 
 
 def test_referral_unknown_case_404(client, auth):
-    assert client.post("/cases/nope/referral", headers=auth("sup-1", "supervisor")).status_code == 404
+    assert client.post("/cases/nope/referral", headers=auth("sup-1", "supervisor"), json=REF).status_code == 404
 
 
 # --- API: audit, headers, CORS ------------------------------------------------------------
@@ -343,9 +358,9 @@ def test_every_action_audited_and_chain_valid(client, auth, case_ids, audit):
                 json={"state": "not_an_exception", "reason": " "})           # 422
     client.post(f"/cases/{c}/disposition", headers=a1,
                 json={"state": "confirmed", "reason": "verified"})           # 200
-    client.post(f"/cases/{c}/referral", headers=a1)                          # 403
-    client.post(f"/cases/{case_ids['a2']}/referral", headers=sup1)           # 409
-    client.post(f"/cases/{c}/referral", headers=sup2)                        # 200
+    client.post(f"/cases/{c}/referral", headers=a1, json=REF)                          # 403
+    client.post(f"/cases/{case_ids['a2']}/referral", headers=sup1, json=REF)           # 409
+    client.post(f"/cases/{c}/referral", headers=sup2, json=REF)                        # 200
 
     assert audit.verify() == (True, None)
     recs = _records(audit)
@@ -417,10 +432,10 @@ def test_dev_app_refuses_outside_dev(monkeypatch, env):
 @pytest.fixture(scope="module")
 def synth_dir(tmp_path_factory):
     from scripts.synth import generate
+    from tests.extracts import attested_dataset
 
     d = tmp_path_factory.mktemp("synth")
-    for name, df in generate(7).items():
-        df.to_csv(d / f"{name}.csv", index=False)
+    attested_dataset(generate(7), d)
     return d
 
 
@@ -532,6 +547,9 @@ def test_seed_is_idempotent_under_concurrent_start(dev_env, clean_db):
     h = {"Authorization": f"Bearer {tokens['supervisor-1']}"}
     with TestClient(apps[0]) as c:
         case_id = c.get("/cases", headers=h).json()[0]["case_id"]
+        assert c.post(f"/cases/{case_id}/independence", headers=h,
+                      json={"statement": "No conflict.", "parties_checked": ["v"]}
+                      ).status_code == 200
         r = c.post(f"/cases/{case_id}/disposition", headers=h,
                    json={"state": "confirmed", "reason": "ok"})
         assert r.status_code == 200
@@ -544,14 +562,13 @@ def test_seed_is_idempotent_under_concurrent_start(dev_env, clean_db):
 
 def test_dev_app_refuses_stale_source_data(dev_env):
     from detection.run import load_inputs, run_detection, write_run
-    from scripts.synth import generate
+    from scripts.synth import generate, write_dataset
 
     with TestClient(dev_app()):
         pass
     other = Path("out/synth2")
     other.mkdir()
-    for name, df in generate(8).items():
-        df.to_csv(other / f"{name}.csv", index=False)
+    write_dataset(generate(8), other)
     newer = run_detection(load_inputs(other))
     newer.manifest["started_at"] = "2999-01-01T00:00:00+00:00"
     assert newer.manifest["input_sha256"] != dev_env.manifest["input_sha256"]
@@ -604,14 +621,14 @@ def test_audit_failure_leaves_state_unchanged(store, audit, verifier, auth, case
     store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "ok")
     c = TestClient(create_app(store, _FailingAudit(audit, "referral"), verifier),
                    raise_server_exceptions=False)
-    r = c.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    r = c.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     assert r.status_code == 500
     case = store.get(case_ids["a1"])
     assert case.state is CaseState.confirmed and case.referred_by is None
     assert len(case.history) == 1
 
 
-def test_store_audit_callback_runs_before_apply_and_can_veto(store, case_ids):
+def test_store_audit_callback_sees_pre_change_snapshot_and_can_veto(store, case_ids):
     seen = []
 
     def cb(case):
@@ -632,12 +649,12 @@ def test_successful_changes_audited_in_apply_order(client, auth, case_ids, audit
                 json={"state": "confirmed", "reason": "ok"})
     client.post(f"/cases/{case_ids['both']}/disposition", headers=a1,
                 json={"state": "confirmed", "reason": "docs ok"})
-    client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"))
+    client.post(f"/cases/{case_ids['a1']}/referral", headers=auth("sup-1", "supervisor"), json=REF)
     recs = [r for r in _records(audit) if r["detail"]["outcome"] == 200]
     assert [r["seq"] for r in recs] == sorted(r["seq"] for r in recs)
     assert [(r["target"], r["detail"].get("to_state")) for r in recs] == [
         (case_ids["both"], "needs_follow_up"), (case_ids["a1"], "confirmed"),
-        (case_ids["both"], "confirmed"), (case_ids["a1"], None),
+        (case_ids["both"], "confirmed"), (case_ids["a1"], "referral_pending_second"),
     ]
     assert recs[1]["detail"]["from_state"] == "open"
     assert recs[2]["detail"]["from_state"] == "needs_follow_up"
@@ -683,6 +700,7 @@ def test_disposition_reason_in_audit_detail(client, auth, case_ids, audit):
     rec = _records(audit)[-1]
     assert rec["action"] == "disposition" and rec["detail"]["outcome"] == 200
     assert rec["detail"]["reason"] == reason
+    assert rec["detail"]["reason_sha256"] == hashlib.sha256(reason.encode("utf-8")).hexdigest()
 
 
 def test_disposition_reason_in_audit_on_409_and_422(client, auth, case_ids, audit):
@@ -690,7 +708,6 @@ def test_disposition_reason_in_audit_on_409_and_422(client, auth, case_ids, audi
     url = f"/cases/{case_ids['a1']}/disposition"
     client.post(url, headers=h, json={"state": "not_an_exception", "reason": "  "})
     assert _records(audit)[-1]["detail"]["outcome"] == 422
-    assert _records(audit)[-1]["detail"]["reason"] == "  "
     client.post(url, headers=h, json={"state": "confirmed", "reason": "ok"})
     client.post(url, headers=h, json={"state": "not_an_exception", "reason": "changed mind"})
     rec = _records(audit)[-1]
@@ -768,6 +785,9 @@ def test_dev_app_loads_documents_when_present(dev_env, clean_db, monkeypatch):
 
     docs_dir = Path("custom_docs")
     generate_documents(generate(7), seed=7, out_dir=docs_dir)
+    from scripts.synth import attest_outputs
+
+    attest_outputs(Path("out/synth"), docs_dir)
     monkeypatch.setenv("DEV_DOCS_DIR", str(docs_dir))
     dev_app()
     with clean_db.connection() as conn:
@@ -822,3 +842,56 @@ def test_list_and_stats_ignore_notes_and_history(client, store, case_ids, auth, 
     monkeypatch.setattr(store._pool, "connection", spied, raising=False)
     store.list()
     assert seen and not any("case_notes" in q or "case_history" in q for q in seen)
+
+
+def test_disposition_audit_detail_unchanged_by_hook_order(client, auth, audit, case_ids):
+    r = client.post(f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+                    json={"state": "confirmed", "reason": "checked"})
+    assert r.status_code == 200
+    rec = next(x for x in audit.read(kind="changes") if x["action"] == "disposition")
+    assert rec["detail"] == {
+        "outcome": 200, "from_state": "open", "to_state": "confirmed", "reason": "checked",
+        "reason_sha256": hashlib.sha256(b"checked").hexdigest(),
+    }
+
+
+
+def test_case_detail_returns_extract_and_rule_parameters(dev_env):
+    c = TestClient(dev_app())
+    tok = json.loads(Path("out/dev/tokens.json").read_text())["supervisor-1"]
+    h = {"Authorization": f"Bearer {tok}"}
+    case_id = c.get("/cases", headers=h).json()[0]["case_id"]
+    body = c.get(f"/cases/{case_id}", headers=h).json()
+    assert body["rule_parameters"]["threshold_source"] == "configured default (synthetic)"
+    assert body["extract"]["source"] == "synthetic dev"
+    assert set(body["extract"]["input_sha256"]) == {"payments", "vendors", "employees",
+                                                    "exclusions"}
+    assert body["extract"]["input_sha256"] == dev_env.manifest["input_sha256"]
+    assert body["extract"]["control_totals"]
+    assert body["extract"]["tie_out"]
+    assert len(body["extract"]["attestation_sha256"]) == 64
+
+
+def test_seed_requires_an_extract(clean_db, findings):
+    with pytest.raises(ValueError, match="extract_id is required"):
+        CaseStore(clean_db).seed(findings, {})
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"] == 0
+
+
+def test_every_seeded_case_has_an_extract(store, clean_db):
+    with clean_db.connection() as conn:
+        rows = conn.execute("SELECT extract_id FROM cases").fetchall()
+    assert rows and all(r["extract_id"] is not None for r in rows)
+    assert all(c.extract_id for c in store.list())
+
+
+def test_dev_app_refuses_when_no_extract_recorded(dev_env, clean_db):
+    import json as _json
+
+    manifest = _json.loads(next(Path("out/runs").glob("*/manifest.json")).read_text())
+    with clean_db.connection() as conn:
+        conn.execute("INSERT INTO src_manifest (id, manifest) VALUES (1, %s::jsonb)",
+                     (_json.dumps(manifest),))
+    with pytest.raises(RuntimeError, match="no data extract recorded"):
+        dev_app()

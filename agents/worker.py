@@ -11,6 +11,7 @@ from collections.abc import Callable
 from psycopg_pool import ConnectionPool
 
 from agents.queue import Job, claim, complete, fail, heartbeat
+from common.settings import audit_verify_seconds
 from db.pool import make_pool
 from db.verify_audit import start_scan_loop
 
@@ -32,7 +33,7 @@ def _on_expired(row: dict) -> None:
         handler(row)
 
 
-def configure_dossier(pool: ConnectionPool, url: str) -> Callable[[], None]:
+def configure_dossier(pool: ConnectionPool, url: str, signer=None) -> Callable[[], None]:
     """Register the ``dossier`` job: checkpointer on its own connection pool (``setup()`` runs
     here), gateway from env, tool client per ``AGENT_TOOLS``. Returns a close function."""
     from agents.dossier_job import record_expired, run_dossier
@@ -56,7 +57,7 @@ def configure_dossier(pool: ConnectionPool, url: str) -> Callable[[], None]:
         raise
     deps = PipelineDeps(
         pool=pool, gateway=gateway, audit=audit, checkpointer=saver,
-        tools_for=lambda case_id, run_id: tool_client_from_env(pool, case_id, run_id),
+        tools_for=lambda case_id, run_id: tool_client_from_env(pool, case_id, run_id, signer=signer),
     )
     HANDLERS["dossier"] = lambda job: run_dossier(job, deps)
     EXPIRED_HANDLERS["dossier"] = lambda row: record_expired(pool, audit, row)
@@ -126,16 +127,47 @@ def run_worker(
         t.join()
 
 
+def check_worker_env() -> str:
+    """Refuse an unsafe environment; return ``APP_ENV``. In pilot/prod any ``DEV_*`` variable
+    or a local run-token key is an error: the Key Vault signer is required."""
+    from agents.run_token import KEY_VAULT_KEY_ID_ENV, SIGNING_KEY_ENV
+
+    env = os.environ.get("APP_ENV")
+    if env not in ("dev", "pilot", "prod"):
+        raise RuntimeError(f"APP_ENV must be dev, pilot or prod, got {env!r}")
+    if env in ("pilot", "prod"):
+        dev_vars = sorted(k for k in os.environ if k.startswith("DEV_"))
+        if dev_vars:
+            raise RuntimeError(
+                f"refusing to start with dev settings present: {', '.join(dev_vars)}")
+        if os.environ.get(SIGNING_KEY_ENV):
+            raise RuntimeError(f"{SIGNING_KEY_ENV} must not be set in {env}: use Key Vault")
+        if not (os.environ.get(KEY_VAULT_KEY_ID_ENV) or "").strip():
+            raise RuntimeError(f"{KEY_VAULT_KEY_ID_ENV} is required in {env}")
+    return env
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the agent job worker pool.")
     parser.add_argument("--url", required=True)
     args = parser.parse_args()
+    env = check_worker_env()
+    from agents.run_token import run_token_ttl, signer_from_env
+
+    run_token_ttl()  # fail fast on a bad MCP_RUN_TOKEN_TTL_SECONDS
+    signer = None  # built once here and shared by every tool client
+    if os.environ.get("AGENT_TOOLS", "http").strip().lower() != "inprocess":
+        try:
+            signer = signer_from_env()
+        except RuntimeError:
+            if env != "dev":  # dev may run without tool servers; pilot/prod never
+                raise
     concurrency = int(os.environ.get("AGENT_WORKERS", "4"))
     pool = make_pool(args.url, min_size=1, max_size=concurrency * 2 + 1)
     stop = threading.Event()
-    verify_seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS") or "300")
-    close_dossier = configure_dossier(pool, args.url)
-    stop_scan = start_scan_loop(pool, verify_seconds) if verify_seconds > 0 else None
+    verify_seconds = audit_verify_seconds()
+    close_dossier = configure_dossier(pool, args.url, signer)
+    stop_scan = start_scan_loop(pool, verify_seconds)
     try:
         run_worker(pool, concurrency=concurrency, stop=stop)
     except KeyboardInterrupt:

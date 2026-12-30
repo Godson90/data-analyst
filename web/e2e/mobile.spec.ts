@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { UNDO_WINDOW_MS, expect, test } from "./helpers";
+import { UNDO_WINDOW_MS, answerIndependence, expect, test } from "./helpers";
 
 async function menuItem(page: Page, name: RegExp) {
   await page.getByRole("button", { name: "More options" }).click();
@@ -55,6 +55,7 @@ test("mobile: auditor confirms a case from the pinned action bar", async ({ page
   await expect(confirm).toBeInViewport();
   await confirm.click();
   await expect(page.locator("[data-sonner-toast]").first()).toContainText("Confirmed");
+  await answerIndependence(page); // the first change to a case asks for the statement, then resends
   await page.waitForTimeout(UNDO_WINDOW_MS);
   await page.reload();
   await expect(page.locator("main p", { hasText: "score" }).getByText("Confirmed", { exact: true })).toBeVisible();

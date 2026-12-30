@@ -173,4 +173,8 @@ def generate_documents(
     pd.DataFrame(
         index_rows, columns=["doc_id", "payment_id", "vendor_id", "invoice_no", "file", "sha256"]
     ).to_csv(out_dir / "index.csv", index=False)
+    from scripts.synth import write_generator_manifest
+
+    write_generator_manifest(out_dir, name="scripts.synth_docs", seed=seed,
+                             row_counts={"documents": len(index_rows)})
     return pd.DataFrame(truth_rows, columns=["doc_id", "payment_id", "tamper_class", "injection"])

@@ -12,7 +12,7 @@ const HEADERS = { "Cache-Control": "no-store" };
 /** Pages the palette can open; mirrors the sidebar's role rules (the API enforces access). */
 function pagesFor(roles: readonly string[]): { label: string; href: string }[] {
   const has = (r: string) => roles.includes(r);
-  const readsAll = has("supervisor") || has("oversight");
+  const readsAll = has("supervisor") || has("oversight") || has("qa");
   return [
     { label: "Dashboard", href: "/" },
     ...(has("auditor") || has("supervisor") ? [{ label: "My queue", href: "/queue" }] : []),

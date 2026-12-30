@@ -7,7 +7,8 @@ masked; the model receives match flags and last-4 digits at most. Run:
 
 from __future__ import annotations
 
-from db.documents import _flag, _last4, split_address
+from common.masking import mask as _mask
+from db.documents import _flag, split_address
 from detection.matching import VEND_EMP_FIELDS, match_exclusion
 from detection.normalize import norm_digits, norm_text
 from mcp_servers.ledger import not_found
@@ -15,10 +16,6 @@ from mcp_servers.scope import Scope
 
 DEFAULT_PORT = 8712
 CITY_STATE = "Capitol City, ST"
-
-
-def _mask(value: str | None) -> str | None:
-    return None if norm_digits(value) is None else _last4(value)
 
 
 def vendor_record(pool, scope: Scope, *, vendor_id: str) -> dict:

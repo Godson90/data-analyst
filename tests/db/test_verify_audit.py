@@ -1,8 +1,15 @@
 import threading
 import time
 
+import pytest
+
 from api.audit import AuditLog
 from db.verify_audit import run_full_verify
+
+
+@pytest.fixture(autouse=True)
+def _interval(monkeypatch):
+    monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "300")
 
 
 def _seed(log, n=4):
@@ -92,3 +99,45 @@ def test_periodic_verify_thread_stops_and_survives_errors(clean_db):
     assert any(t.name == "audit-full-verify" for t in threading.enumerate())
     stop()
     assert not any(t.name == "audit-full-verify" for t in threading.enumerate())
+
+
+def test_cli_one_shot_without_setting_fails_fast(database_url, clean_db, monkeypatch, capsys):
+    from db import verify_audit
+
+    monkeypatch.delenv("AUDIT_FULL_VERIFY_SECONDS", raising=False)
+    monkeypatch.setattr("sys.argv", ["verify_audit", "--url", database_url])
+    with pytest.raises(SystemExit) as exc:
+        verify_audit.main()
+    assert "AUDIT_FULL_VERIFY_SECONDS is not set" in str(exc.value)
+    assert _status(clean_db) == []
+
+
+def test_cli_one_shot_reports_and_records_shared_setting(database_url, clean_db, monkeypatch, capsys):
+    from db import verify_audit
+
+    _seed(AuditLog(clean_db))
+    monkeypatch.setattr("sys.argv", ["verify_audit", "--url", database_url])
+    with pytest.raises(SystemExit) as exc:
+        verify_audit.main()
+    assert exc.value.code == 0
+    assert "audit chain ok" in capsys.readouterr().out
+    assert _status(clean_db)[0]["interval_seconds"] == 300.0
+
+
+def test_cli_every_records_its_own_interval(database_url, clean_db, monkeypatch):
+    from db import verify_audit
+
+    monkeypatch.delenv("AUDIT_FULL_VERIFY_SECONDS", raising=False)
+    monkeypatch.setattr("sys.argv", ["verify_audit", "--url", database_url, "--every", "0.05"])
+
+    class _Stop:  # main() waits on this; let the loop run briefly, then return
+        def set(self):
+            pass
+
+        def wait(self):
+            time.sleep(0.4)
+
+    monkeypatch.setattr(verify_audit, "threading", type("T", (), {"Event": _Stop}))
+    verify_audit.main()
+    rows = _status(clean_db)
+    assert rows and rows[0]["interval_seconds"] == 0.05

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createPendingStore, type CommitResult, type PendingAction } from "./pending";
+import type { CaseDetail } from "./api";
+import { applyPending, createPendingStore, partiesRequired, type CommitResult, type PendingAction } from "./pending";
 
-const CONFIRM: PendingAction = { kind: "disposition", state: "confirmed", reason: "", label: "Confirmed" };
+const CONFIRM: PendingAction = { kind: "disposition", state: "confirmed", reason: "Confirmed", label: "Confirmed" };
 const okResult = { ok: true } as CommitResult;
 
 beforeEach(() => {
@@ -83,7 +84,7 @@ describe("createPendingStore", () => {
     const commit = vi.fn(async () => okResult);
     const store = createPendingStore({ commit });
     store.schedule("c1", CONFIRM);
-    store.schedule("c2", { kind: "referral", label: "Referral approved" });
+    store.schedule("c2", { kind: "referral", reason: "ok", label: "Referral approved" });
     await store.flushAll();
     expect(commit).toHaveBeenCalledTimes(2);
     expect(store.hasPending()).toBe(false);
@@ -139,9 +140,40 @@ describe("createPendingStore", () => {
       },
     });
     store.schedule("c1", CONFIRM);
-    store.schedule("c1", { kind: "referral", label: "Referral approved" });
+    store.schedule("c1", { kind: "referral", reason: "ok", label: "Referral approved" });
     expect(store.pendingFor("c1")?.label).toBe("Referral approved");
     await store.flushAll();
     expect(order).toEqual(["Confirmed", "Referral approved"]);
+  });
+});
+
+describe("applyPending", () => {
+  const base = {
+    case_id: "a".repeat(64), rule_id: "DUP_PAY", rule_version: "1", domain: "ap", entity_key: "V00001",
+    evidence_ids: [], amount_at_risk: "1.00", score: 1, reason: "r", state: "confirmed", assignees: [],
+    confirmed_by: "auditor-1", referred_by: null, vendor_name: null, history: [], notes: [], referral_approvals: [],
+  } as CaseDetail;
+  const REFER: PendingAction = { kind: "referral", reason: "ok", label: "Referral approved" };
+
+  it("a first approval leaves the case awaiting a second sign-off, with no referrer yet", () => {
+    const out = applyPending(base, [REFER], "supervisor-1");
+    expect(out.state).toBe("referral_pending_second");
+    expect(out.referred_by).toBeNull();
+    expect(out.referral_approvals?.map((a) => a.approver)).toEqual(["supervisor-1"]);
+  });
+
+  it("the second approval approves the referral and names the referrer", () => {
+    const pending = { ...base, state: "referral_pending_second" as const, referral_approvals: [{ approver: "supervisor-1", created_at: "x" }] };
+    const out = applyPending(pending, [REFER], "supervisor-2");
+    expect(out.state).toBe("referral_approved");
+    expect(out.referred_by).toBe("supervisor-2");
+    expect(out.referral_approvals?.map((a) => a.approver)).toEqual(["supervisor-1", "supervisor-2"]);
+  });
+});
+
+describe("partiesRequired", () => {
+  it("is true for vendor-employee cases only", () => {
+    expect(partiesRequired("VEND_EMP")).toBe(true);
+    expect(partiesRequired("DUP_PAY")).toBe(false);
   });
 });

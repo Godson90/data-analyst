@@ -12,7 +12,7 @@ from functools import cache
 from pathlib import Path
 
 from agents.config import agent_config
-from agents.gateway import Gateway
+from agents.gateway import FAILURE_STATUS, Gateway, Outcome
 from agents.providers import ModelRequest, ModelResponse
 from agents.tools import ToolClient, render_result
 
@@ -66,6 +66,8 @@ def run_agent(
 ) -> dict:
     cfg = agent_config(role)
     system = system_prompt(role)
+    if tools is not None:
+        tools = tools.for_role(role)  # one run token per agent step, listing the role's tools
     defs = tools.definitions(role) if tools is not None else []
     allowed = {d["name"] for d in defs}
     messages: list[dict] = [{"role": "user", "content": user_content}]
@@ -91,14 +93,24 @@ def run_agent(
         results = []
         for use in uses:
             name, args = use.get("name"), use.get("input")
+            attempt: Outcome | None = None
+            error_class: str | None = None
             if name in allowed and tools is not None:
-                result = tools.call(name, args if isinstance(args, dict) else {})
+                try:
+                    result = tools.call(name, args if isinstance(args, dict) else {})
+                    outcome = tool_outcome(result)
+                except Exception as exc:  # noqa: BLE001 - recorded by class name only, never the message
+                    error_class = type(exc).__name__
+                    result = {"error": "tool_exception", "detail": error_class}
+                    outcome = FAILURE_STATUS[Outcome.tool_exception]
+                    attempt = Outcome.tool_exception
             else:
                 result = {"error": "unknown_tool", "detail": f"tool {name!r} is not available"}
-            outcome = tool_outcome(result)
+                outcome = FAILURE_STATUS[Outcome.unknown_tool]
+                attempt = Outcome.unknown_tool
             gateway.record_tool(
                 run_id, case_id, role, str(name), args if isinstance(args, dict) else {},
-                result, outcome,
+                result, outcome, attempt=attempt, error_class=error_class,
             )
             results.append(
                 {

@@ -2,10 +2,17 @@
 
 Access rules (a principal with several roles gets the union):
 - auditor: reads and dispositions only the cases assigned to them;
-- supervisor: reads and dispositions all cases; approves referrals, but never for a
-  case they confirmed themselves (two-person rule);
+- supervisor: reads and dispositions all cases; writes and resolves review notes; approves
+  referrals. A referral needs two distinct supervisors, neither of whom confirmed the case or
+  verified any of its claims, and no unresolved review note;
+- qa: reads all cases (dossiers and workpapers included), verifies claims on any case and
+  writes review notes; never dispositions, reassigns, edits workpapers or approves referrals;
 - oversight: reads all cases, changes nothing;
 - data_steward / admin: no access to case data (403).
+
+A user must record an independence statement on a case before their first disposition,
+claim verification, workpaper edit, review-note resolution or referral approval on it
+(else 409). A referral approver may not verify claims on that case, before or after.
 
 A case that exists but is not visible to the caller gets the same 404 as an unknown
 id, so ids cannot be probed. Every request that reaches a handler is written to the
@@ -23,39 +30,58 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
+import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field, field_validator
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from agents.gateway import daily_tokens_used, utc_today
+from agents.pipeline import provenance as agent_provenance
 from agents.queue import ActiveJobExists, enqueue
 from api import dossier as dossier_db
+from api import export, review, settings_api
 from api.audit import AuditLog
-from api.auth import AuthError, JwtVerifier, Principal, Role, TokenVerifier
-from api.cases import Case, CaseState, CaseStore, InvalidTransition, NotPermitted
+from api.auth import AuthError, JwtVerifier, MfaRequired, Principal, Role, TokenVerifier
+from api.cases import (
+    Case,
+    CaseState,
+    CaseStore,
+    InvalidTransition,
+    NotPermitted,
+    ReviewNoteNotFound,
+    ReviewNotesOpen,
+)
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
+from api.text import validate_reason
 from api.users import UserDirectory
+from common.settings import SettingMissing, audit_verify_seconds
 from db.migrate import migrate
 from db.pool import make_pool
-from db.source import load_inputs_to_db, read_manifest
+from db.source import latest_extract_id, load_inputs_to_db, read_extract, read_manifest
 from db.tx import bound
 
-READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight})
-READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight})
+READ_ROLES = frozenset({Role.auditor, Role.supervisor, Role.oversight, Role.qa})
+READ_ALL_ROLES = frozenset({Role.supervisor, Role.oversight, Role.qa})
 DISPOSITION_ROLES = frozenset({Role.auditor, Role.supervisor})
+VERIFY_ROLES = frozenset({Role.auditor, Role.supervisor, Role.qa})
+EXPORT_ROLES = frozenset({Role.auditor, Role.supervisor, Role.qa})
+REVIEW_NOTE_ROLES = frozenset({Role.supervisor, Role.qa})
+NEEDS_INDEPENDENCE = {"detail": "Independence statement required"}
+PARTIES_REQUIRED_RULES = frozenset({"VEND_EMP"})  # vendor-employee: say whom you checked
 NOT_FOUND = {"detail": "Case not found"}
 SOURCE_LOAD_LOCK_ID = 7262002  # serializes first-start source load + case seeding
 LOG = logging.getLogger(__name__)
 CASE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
-FIXED_TARGETS = frozenset({"cases", "users", "stats", "audit", "me"})  # non-case audit targets
+FIXED_TARGETS = frozenset({"cases", "users", "stats", "audit", "me", "model-calls"})  # non-case audit targets
 SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -73,6 +99,10 @@ class AuditWriteError(RuntimeError):
     """The audit record for a state change could not be written; the change was vetoed."""
 
 
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _reject_nul(value: str) -> str:
     # Postgres jsonb/text cannot store NUL; refuse it at the edge (422).
     if "\x00" in value:
@@ -82,9 +112,59 @@ def _reject_nul(value: str) -> str:
 
 class DispositionBody(BaseModel):
     state: CaseState
-    reason: str = Field(max_length=2000)
+    reason: str
 
-    _no_nul = field_validator("reason")(_reject_nul)
+    _valid_reason = field_validator("reason")(validate_reason)
+
+
+class ReferralBody(BaseModel):
+    reason: str
+
+    _valid_reason = field_validator("reason")(validate_reason)
+
+
+class VerificationBody(BaseModel):
+    verdict: Literal["agree", "disagree", "could_not_trace"]
+    note: str = ""
+
+    @model_validator(mode="after")
+    def _note_rules(self):
+        if not (self.verdict == "agree" and self.note == ""):
+            validate_reason(self.note)
+        return self
+
+
+class WorkpaperBody(BaseModel):
+    body_md: str
+
+    _valid_body = field_validator("body_md")(
+        lambda v: validate_reason(v, max_len=review.WORKPAPER_MAX))
+
+
+class IndependenceBody(BaseModel):
+    statement: str
+    parties_checked: list[str] = Field(max_length=review.PARTIES_MAX)
+
+    _valid_statement = field_validator("statement")(validate_reason)
+
+    @field_validator("parties_checked")
+    @classmethod
+    def _valid_parties(cls, value: list[str]) -> list[str]:
+        for party in value:
+            validate_reason(party, max_len=200)
+        return value
+
+
+class ReviewNoteBody(BaseModel):
+    body: str
+
+    _valid_body = field_validator("body")(validate_reason)
+
+
+class ResolutionBody(BaseModel):
+    resolution: str
+
+    _valid_resolution = field_validator("resolution")(validate_reason)
 
 
 class AssignBody(BaseModel):
@@ -94,9 +174,9 @@ class AssignBody(BaseModel):
 
 
 class NoteBody(BaseModel):
-    text: str = Field(min_length=1, max_length=2000)
+    text: str
 
-    _no_nul = field_validator("text")(_reject_nul)
+    _valid_text = field_validator("text")(validate_reason)
 
 
 def case_json(case: Case, *, detail: bool = False, evidence: EvidenceIndex | None = None) -> dict:
@@ -120,6 +200,7 @@ def case_json(case: Case, *, detail: bool = False, evidence: EvidenceIndex | Non
     if detail:
         body["history"] = case.history
         body["notes"] = case.notes
+        body["rule_parameters"] = dict(f.parameters)
     return body
 
 
@@ -155,19 +236,34 @@ def _principal(request: Request) -> Principal:
         if scheme.lower() != "bearer" or not token.strip():
             raise AuthError("missing token")
         p = verifier.verify(token.strip())
-    except AuthError:
+    except AuthError as exc:
+        mfa = isinstance(exc, MfaRequired)
         target = audit_target(_path_target(request))
-        audit.append("anonymous", "auth_failed", target, {"outcome": 401})
+        extra = {"reason": "mfa_required"} if mfa else {}
+        audit.append("anonymous", "auth_failed", target, {"outcome": 401, **extra})
         raise HTTPException(
             status_code=401,
             detail="Not authenticated",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate":
+                     'Bearer error="insufficient_claims"' if mfa else "Bearer"},
         ) from None
     request.state.principal = p
     return p
 
 
 Caller = Annotated[Principal, Depends(_principal)]
+
+
+def _manifest_as_of(manifest: dict) -> date:
+    """The manifest's date when it has one (``as_of`` or ``created_at``), else today."""
+    for key in ("as_of", "created_at"):
+        value = manifest.get(key)
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value[:10])
+            except ValueError:
+                continue
+    return datetime.now(UTC).date()
 
 
 def create_app(
@@ -182,10 +278,9 @@ def create_app(
 ) -> FastAPI:
     """Build the API. The full audit-chain scan is off here by default (it runs in the agent
     worker or ``python -m db.verify_audit``, and ``audit.verify()`` reads its stored result).
-    Set ``full_verify_seconds`` (or ``AUDIT_FULL_VERIFY_SECONDS`` > 0) to run it in-process
+    Pass ``full_verify_seconds`` > 0 to run it in-process
     from the ASGI lifespan. On shutdown the lifespan stops it and closes ``pool`` if given."""
-    if full_verify_seconds is None:
-        full_verify_seconds = float(os.environ.get("AUDIT_FULL_VERIFY_SECONDS") or "0")
+    full_verify_seconds = full_verify_seconds or 0.0
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -225,6 +320,16 @@ def create_app(
             response.headers[name] = value
         return response
 
+    def detail_json(case: Case) -> dict:
+        body = case_json(case, detail=True, evidence=evidence)
+        body["extract"] = (read_extract(pool, case.extract_id)
+                           if pool is not None and case.extract_id else None)
+        body.update(jsonable_encoder(review.review_state(store.pool, case.case_id)))
+        return body
+
+    def independent(p: Principal, case_id: str) -> bool:
+        return review.has_independence(store.pool, case_id, p.user_id)
+
     def respond(p: Principal, action: str, target: str, status: int, body, **extra):
         audit.append(p.user_id, action, audit_target(target), {"outcome": status, **extra})
         return JSONResponse(status_code=status, content=body)
@@ -252,7 +357,8 @@ def create_app(
         return forbidden(p, action, case_id)
 
     def audit_change(p: Principal, action: str, target: str, **extra):
-        """Store hook: writes the 200 record under the store lock, before the change applies.
+        """Store hook: writes the 200 record under the store lock, after the change is applied
+        (the hook sees the pre-change snapshot; a failure rolls the change back).
 
         A callable extra is resolved against the locked case, so values that depend on
         current state are read inside the lock."""
@@ -264,6 +370,12 @@ def create_app(
             except Exception as exc:  # any audit failure must veto the change
                 raise AuditWriteError("audit write failed") from exc
         return hook
+
+    @app.exception_handler(psycopg.errors.LockNotAvailable)
+    @app.exception_handler(psycopg.errors.QueryCanceled)
+    async def timed_out(request: Request, exc: Exception):
+        # lock_timeout / statement_timeout fired in a mutation: it rolled back, nothing changed.
+        return internal_error()
 
     @app.exception_handler(RequestValidationError)
     async def audited_validation_error(request: Request, exc: RequestValidationError):
@@ -280,7 +392,11 @@ def create_app(
         action = endpoint.__name__ if endpoint is not None else "invalid_request"
         target = audit_target(_path_target(request))
         audit.append(p.user_id, action, target, {"outcome": 422})
-        return await request_validation_exception_handler(request, exc)
+        # Never echo the submitted value (FastAPI's default includes it as "input"): it may
+        # hold characters that cannot be encoded in the response, and reasons are free text.
+        errors = [{k: v for k, v in e.items() if k not in ("input", "ctx")}
+                  for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
     @app.get("/cases")
     def list_cases(p: Caller):
@@ -296,7 +412,7 @@ def create_app(
         case = store.get(case_id)
         if case is None or not _can_read(p, case):
             return respond(p, "read_case", case_id, 404, NOT_FOUND)
-        return respond(p, "read_case", case_id, 200, case_json(case, detail=True, evidence=evidence))
+        return respond(p, "read_case", case_id, 200, detail_json(case))
 
     @app.post("/cases/{case_id}/disposition")
     def disposition(case_id: str, body: DispositionBody, p: Caller):
@@ -307,17 +423,15 @@ def create_app(
             return respond(p, "disposition", case_id, 404, NOT_FOUND)
         if not _can_disposition(p, case):
             return forbidden(p, "disposition", case_id)
+        if not independent(p, case_id):
+            return respond(p, "disposition", case_id, 409, NEEDS_INDEPENDENCE)
         moves = {"from_state": case.state.value, "to_state": body.state.value,
                  "reason": body.reason}
-        if body.state is CaseState.not_an_exception and not body.reason.strip():
-            return respond(p, "disposition", case_id, 422,
-                           {"detail": "A reason is required to mark a case not_an_exception"},
-                           **moves)
         try:
             updated = store.disposition(
                 case_id, body.state, p.user_id, body.reason,
                 audit=audit_change(p, "disposition", case_id, to_state=body.state.value,
-                                   reason=body.reason),
+                                   reason=body.reason, reason_sha256=_sha256(body.reason)),
                 authorize=lambda locked: authorize_disposition(locked, p),
             )
         except NotPermitted as exc:
@@ -327,7 +441,7 @@ def create_app(
                            {"detail": "Transition not allowed from the current state"}, **moves)
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+        return JSONResponse(status_code=200, content=detail_json(updated))
 
     @app.get("/me")
     def read_me(p: Caller):
@@ -362,7 +476,7 @@ def create_app(
             )
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+        return JSONResponse(status_code=200, content=detail_json(updated))
 
     @app.get("/stats")
     def read_stats(p: Caller):
@@ -417,9 +531,7 @@ def create_app(
             return respond(p, "add_note", case_id, 404, NOT_FOUND)
         if not _can_disposition(p, case):
             return forbidden(p, "add_note", case_id)
-        text = body.text.strip()
-        if not text:
-            return respond(p, "add_note", case_id, 422, {"detail": "Note text is required"})
+        text = body.text  # stored exactly as entered
         try:
             updated = store.add_note(
                 case_id, p.user_id, text, audit=audit_change(p, "add_note", case_id, note=text),
@@ -429,25 +541,124 @@ def create_app(
             return denied(p, "add_note", case_id, exc)
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+        return JSONResponse(status_code=200, content=detail_json(updated))
 
     @app.post("/cases/{case_id}/referral")
-    def referral(case_id: str, p: Caller):
+    def referral(case_id: str, body: ReferralBody, p: Caller):
         if Role.supervisor not in p.roles:
             return forbidden(p, "referral", case_id)
         if store.get(case_id) is None:
             return respond(p, "referral", case_id, 404, NOT_FOUND)
+        if not independent(p, case_id):
+            return respond(p, "referral", case_id, 409, NEEDS_INDEPENDENCE)
         try:
             updated = store.approve_referral(
-                case_id, p.user_id, audit=audit_change(p, "referral", case_id)
+                case_id, p.user_id, body.reason,
+                audit=audit_change(
+                    p, "referral", case_id, reason=body.reason,
+                    reason_sha256=_sha256(body.reason),
+                    approval=lambda c: 1 if c.state is CaseState.confirmed else 2,
+                    to_state=lambda c: (CaseState.referral_pending_second.value
+                                        if c.state is CaseState.confirmed
+                                        else CaseState.referral_approved.value)),
             )
+        except NotPermitted as exc:
+            return denied(p, "referral", case_id, exc)
+        except ReviewNotesOpen:
+            return respond(p, "referral", case_id, 409, {
+                "detail": "Every review note on the case must be resolved before referral"})
         except InvalidTransition:
             return respond(p, "referral", case_id, 409, {
-                "detail": "Referral needs a confirmed case and an approver other than "
-                          "the person who confirmed it"})
+                "detail": "Referral needs a confirmed case awaiting approval"})
         except AuditWriteError:
             return internal_error()
-        return JSONResponse(status_code=200, content=case_json(updated, detail=True, evidence=evidence))
+        return JSONResponse(status_code=200, content=detail_json(updated))
+
+    @app.post("/cases/{case_id}/independence")
+    def record_independence(case_id: str, body: IndependenceBody, p: Caller):
+        action = "record_independence"  # the success record is "independence_recorded"
+        if not p.roles & (DISPOSITION_ROLES | {Role.qa}):
+            return forbidden(p, action, case_id)
+        case = store.get(case_id)
+        if case is None or not (Role.qa in p.roles or _can_read(p, case)):
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        if Role.qa not in p.roles and not _can_disposition(p, case):
+            return forbidden(p, action, case_id)
+        if case.finding.rule_id in PARTIES_REQUIRED_RULES and not body.parties_checked:
+            return respond(p, action, case_id, 422, {
+                "detail": "List the parties checked for this kind of case"})
+        parties_json = json.dumps(body.parties_checked, ensure_ascii=False)
+        try:
+            with store.pool.connection() as conn, bound(conn):
+                inserted = review.add_independence(
+                    store.pool, case_id=case_id, user_id=p.user_id,
+                    statement=body.statement, parties_checked=body.parties_checked)
+                if inserted:
+                    audit.append(p.user_id, "independence_recorded", audit_target(case_id),
+                                 {"outcome": 200, "statement_sha256": _sha256(body.statement),
+                                  "parties_sha256": _sha256(parties_json),
+                                  "parties_count": len(body.parties_checked)})
+        except Exception:  # noqa: BLE001 - row and audit record roll back together
+            return internal_error()
+        if not inserted:  # statements are append-only: one per user per case
+            return respond(p, action, case_id, 409, {
+                "detail": "Independence statement already recorded"})
+        return JSONResponse(status_code=200, content=detail_json(store.get(case_id)))
+
+    @app.post("/cases/{case_id}/review-notes")
+    def add_review_note(case_id: str, body: ReviewNoteBody, p: Caller):
+        action = "add_review_note"  # the success record is "review_note_added"
+        if not p.roles & REVIEW_NOTE_ROLES:
+            return forbidden(p, action, case_id)
+        if store.get(case_id) is None:
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        dossier = dossier_db.latest_dossier(pool, case_id) if pool is not None else None
+        run_id = None if dossier is None else dossier["run_id"]
+
+        def hook(case: Case, note_id: int) -> None:
+            try:
+                audit.append(p.user_id, "review_note_added", audit_target(case_id),
+                             {"outcome": 200, "note_id": note_id, "run_id": run_id,
+                              "body_sha256": _sha256(body.body)})
+            except Exception as exc:
+                raise AuditWriteError("audit write failed") from exc
+
+        try:
+            updated = store.add_review_note(case_id, p.user_id, body.body, run_id, audit=hook)
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=detail_json(updated))
+
+    @app.post("/cases/{case_id}/review-notes/{note_id}/resolution")
+    def resolve_review_note(case_id: str, note_id: int, body: ResolutionBody, p: Caller):
+        action = "resolve_review_note"  # the success record is "review_note_resolved"
+        if not p.roles & DISPOSITION_ROLES:
+            return forbidden(p, action, case_id)
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        if not _can_disposition(p, case):
+            return forbidden(p, action, case_id)
+        if not independent(p, case_id):
+            return respond(p, action, case_id, 409, NEEDS_INDEPENDENCE)
+        try:
+            updated = store.resolve_review_note(
+                case_id, note_id, p.user_id, body.resolution,
+                audit=audit_change(p, "review_note_resolved", case_id, note_id=note_id,
+                                   resolution_sha256=_sha256(body.resolution)),
+                authorize=lambda locked: authorize_disposition(locked, p),
+            )
+        except ReviewNoteNotFound:
+            return respond(p, action, case_id, 404, {"detail": "Review note not found"},
+                           note_id=note_id)
+        except NotPermitted as exc:
+            return denied(p, action, case_id, exc)
+        except InvalidTransition:
+            return respond(p, action, case_id, 409, {"detail": "Review note already resolved"},
+                           note_id=note_id)
+        except AuditWriteError:
+            return internal_error()
+        return JSONResponse(status_code=200, content=detail_json(updated))
 
     def no_pool(p: Principal, action: str, case_id: str):
         return respond(p, action, case_id, 503, {"detail": "Dossier service not configured"})
@@ -471,8 +682,9 @@ def create_app(
             with pool.connection() as conn, bound(conn):
                 job_id = enqueue(pool, "dossier", {"run_id": run_id}, case_id=case_id)
                 conn.execute(
-                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by)"
-                    " VALUES (%s, %s, %s, %s)", (run_id, case_id, job_id, p.user_id))
+                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by, provenance)"
+                    " VALUES (%s, %s, %s, %s, %s)",
+                    (run_id, case_id, job_id, p.user_id, Jsonb(agent_provenance())))
                 audit.append(p.user_id, "dossier_run_requested", audit_target(case_id),
                              {"outcome": 202, "run_id": run_id})
         except ActiveJobExists:
@@ -491,9 +703,96 @@ def create_app(
             return respond(p, "read_dossier", case_id, 404, NOT_FOUND)
         if pool is None:
             return no_pool(p, "read_dossier", case_id)
-        body = {"run": dossier_db.latest_run(pool, case_id),
-                "dossier": dossier_db.latest_dossier(pool, case_id)}
+        run = dossier_db.latest_run(pool, case_id)
+        prov = None if run is None else run.pop("provenance", None)
+        dossier = dossier_db.latest_dossier(pool, case_id)
+        if dossier is not None:
+            by_claim = review.verifications_by_claim(pool, dossier["run_id"])
+            for section in dossier["sections"]:
+                for claim in section.get("claims", []):
+                    claim["verifications"] = by_claim.get(claim.get("id"), [])
+        body = {"run": run, "dossier": dossier, "provenance": prov}
         return respond(p, "read_dossier", case_id, 200, jsonable_encoder(body))
+
+    @app.post("/cases/{case_id}/dossier/claims/{claim_id}/verification")
+    def verify_claim(case_id: str, claim_id: str, body: VerificationBody, p: Caller):
+        action = "verify_claim"  # the success record is "claim_verified"
+        if not p.roles & VERIFY_ROLES:
+            return forbidden(p, action, case_id)
+        case = store.get(case_id)
+        # qa verifies any case (an independent second reviewer); others need case access.
+        if case is None or not (Role.qa in p.roles or _can_read(p, case)):
+            return respond(p, action, case_id, 404, NOT_FOUND)
+        if Role.qa not in p.roles and not _can_disposition(p, case):
+            return forbidden(p, action, case_id)
+        if pool is None:
+            return no_pool(p, action, case_id)
+        dossier = dossier_db.latest_dossier(pool, case_id)
+        if claim_id not in review.dossier_claim_ids(dossier):
+            return respond(p, action, case_id, 404, {"detail": "Claim not found"})
+        if not independent(p, case_id):
+            return respond(p, action, case_id, 409, NEEDS_INDEPENDENCE)
+        def hook(_case: Case) -> None:
+            audit.append(p.user_id, "claim_verified", audit_target(case_id),
+                         {"outcome": 200, "run_id": dossier["run_id"],
+                          "claim_id": claim_id, "verdict": body.verdict,
+                          "note_sha256": _sha256(body.note)})
+
+        try:  # under the case row lock, serialised with referral approvals
+            store.add_verification(
+                case_id, run_id=dossier["run_id"], claim_id=claim_id, verifier=p.user_id,
+                verdict=body.verdict, note=body.note, audit=hook)
+        except NotPermitted:  # this user approved the referral: no longer independent of it
+            return forbidden(p, action, case_id)
+        except Exception:  # noqa: BLE001 - row and audit record roll back together
+            return internal_error()
+        return JSONResponse(status_code=200, content={
+            "claim_id": claim_id, "verdict": body.verdict, "verifier": p.user_id})
+
+    def _workpaper_access(p: Principal, action: str, case_id: str, roles):
+        """(denial response, dossier): the denial is None when the caller may proceed."""
+        if not p.roles & roles:
+            return forbidden(p, action, case_id), None
+        case = store.get(case_id)
+        if case is None or not _can_read(p, case):
+            return respond(p, action, case_id, 404, NOT_FOUND), None
+        if roles is DISPOSITION_ROLES and not _can_disposition(p, case):
+            return forbidden(p, action, case_id), None
+        if pool is None:
+            return no_pool(p, action, case_id), None
+        dossier = dossier_db.latest_dossier(pool, case_id)
+        if dossier is None:
+            return respond(p, action, case_id, 404, {"detail": "No dossier for this case"}), None
+        return None, dossier
+
+    @app.post("/cases/{case_id}/dossier/workpaper")
+    def edit_workpaper(case_id: str, body: WorkpaperBody, p: Caller):
+        action = "edit_workpaper"  # the success record is "workpaper_edited"
+        denied_response, dossier = _workpaper_access(p, action, case_id, DISPOSITION_ROLES)
+        if denied_response is not None:
+            return denied_response
+        if not independent(p, case_id):
+            return respond(p, action, case_id, 409, NEEDS_INDEPENDENCE)
+        try:
+            with pool.connection() as conn, bound(conn):
+                review.add_workpaper_version(
+                    pool, run_id=dossier["run_id"], case_id=case_id, author=p.user_id,
+                    body_md=body.body_md)
+                audit.append(p.user_id, "workpaper_edited", audit_target(case_id),
+                             {"outcome": 200, "run_id": dossier["run_id"],
+                              "body_sha256": _sha256(body.body_md)})
+        except Exception:  # noqa: BLE001 - row and audit record roll back together
+            return internal_error()
+        view = review.workpaper_view(pool, dossier["run_id"], dossier["workpaper_md"])
+        return JSONResponse(status_code=200, content=jsonable_encoder(view))
+
+    @app.get("/cases/{case_id}/dossier/workpaper")
+    def read_workpaper(case_id: str, p: Caller):
+        denied_response, dossier = _workpaper_access(p, "read_workpaper", case_id, READ_ROLES)
+        if denied_response is not None:
+            return denied_response
+        view = review.workpaper_view(pool, dossier["run_id"], dossier["workpaper_md"])
+        return respond(p, "read_workpaper", case_id, 200, jsonable_encoder(view))
 
     @app.get("/cases/{case_id}/documents/{doc_id}")
     def read_document(case_id: str, doc_id: str, p: Caller):
@@ -535,6 +834,12 @@ def create_app(
         return respond(p, "read_run_steps", case_id, 200, jsonable_encoder(steps),
                        run_id=run_uuid, count=len(steps))
 
+    export.register(app, store=store, pool=pool, audit=audit, evidence=evidence, caller=Caller,
+                    respond=respond, forbidden=forbidden, no_pool=no_pool,
+                    internal_error=internal_error, roles=EXPORT_ROLES, can_read=_can_read,
+                    not_found=NOT_FOUND, case_body=detail_json, audit_target=audit_target)
+    settings_api.register(app, pool=pool, audit=audit, caller=Caller, respond=respond,
+                          forbidden=forbidden, no_pool=no_pool, internal_error=internal_error)
     return app
 
 
@@ -616,14 +921,23 @@ def dev_app() -> FastAPI:
                         raise RuntimeError(
                             "DEV_INPUT_DIR must point at the CSVs the detection run used")
                     try:
-                        load_inputs_to_db(pool, Path(input_dir), run_manifest)
+                        load_inputs_to_db(
+                            pool, Path(input_dir), run_manifest, source="synthetic dev",
+                            as_of=_manifest_as_of(run_manifest),
+                            loaded_by="system:dev-loader")
                     except InputMismatch as exc:
                         raise RuntimeError(
                             f"DEV_INPUT_DIR does not match the detection run: {exc}") from exc
+                extract_id = latest_extract_id(pool)
+                if extract_id is None:
+                    raise RuntimeError(
+                        "no data extract recorded: reload with python -m db.load_inputs "
+                        "or reset the dev DB")
                 _load_dev_documents(pool)
                 store = CaseStore.from_findings(
                     pool, findings,
-                    _assign_round_robin([f.finding_id for f in findings], users.auditors()))
+                    _assign_round_robin([f.finding_id for f in findings], users.auditors()),
+                    extract_id=extract_id)
             finally:
                 lock_conn.execute("SELECT pg_advisory_unlock(%s)", (SOURCE_LOAD_LOCK_ID,))
                 lock_conn.commit()
@@ -638,4 +952,72 @@ def dev_app() -> FastAPI:
         raise
 
     audit = AuditLog(pool)
-    return create_app(store, audit, verifier, evidence=evidence, users=users, pool=pool)
+    try:  # dev opt-in: run the scan in this process when the setting is present
+        scan_seconds = audit_verify_seconds()
+    except SettingMissing:
+        scan_seconds = None
+    return create_app(store, audit, verifier, evidence=evidence, users=users, pool=pool,
+                      full_verify_seconds=scan_seconds)
+
+
+_PROD_ENVS = {"pilot", "prod"}
+_PROD_REQUIRED = ("DATABASE_URL", "ENTRA_TENANT_ID", "ENTRA_API_AUDIENCE", "WEB_ORIGIN",
+                  "AUDIT_FULL_VERIFY_SECONDS", "USER_DIRECTORY_JSON")
+
+
+def prod_app() -> FastAPI:
+    """Pilot/production app: ``APP_ENV=pilot uvicorn api.main:prod_app --factory``.
+
+    Fails closed: refuses to start with any ``DEV_*`` variable, an ``APP_ENV`` other than
+    pilot/prod, a missing required variable, pending migrations or no data extract. It
+    never migrates, seeds or loads files; tokens must be Entra ID tokens carrying ``mfa``.
+    """
+    env = os.environ.get("APP_ENV")
+    if env not in _PROD_ENVS:
+        raise RuntimeError(f"prod_app() requires APP_ENV=pilot or prod, got {env!r}")
+    dev_vars = sorted(k for k in os.environ if k.startswith("DEV_"))
+    if dev_vars:
+        raise RuntimeError(f"refusing to start with dev settings present: {', '.join(dev_vars)}")
+    missing = [n for n in _PROD_REQUIRED if not (os.environ.get(n) or "").strip()]
+    if missing:
+        raise RuntimeError(f"missing required settings: {', '.join(missing)}")
+    try:
+        audit_verify_seconds()  # validate only; the worker is the scanner
+    except SettingMissing as exc:
+        raise RuntimeError(str(exc)) from exc
+    try:
+        users = UserDirectory.from_json(os.environ["USER_DIRECTORY_JSON"])
+    except ValueError as exc:
+        raise RuntimeError(f"USER_DIRECTORY_JSON is invalid: {exc}") from exc
+    tenant = os.environ["ENTRA_TENANT_ID"].strip()
+    base = f"https://login.microsoftonline.com/{tenant}"
+
+    pool = make_pool(os.environ["DATABASE_URL"])
+    try:
+        from db.migrate import MIGRATIONS_DIR
+
+        expected = {p.name.split("_", 1)[0] for p in MIGRATIONS_DIR.glob("*.sql")}
+        with pool.connection() as conn:
+            exists = conn.execute(
+                "SELECT to_regclass('public.schema_migrations') AS t").fetchone()["t"]
+            applied = ({r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
+                       if exists else set())
+        pending = sorted(expected - applied)
+        if pending:
+            raise RuntimeError(
+                f"pending migrations: {', '.join(pending)}; run python -m db.migrate first")
+        if latest_extract_id(pool) is None:
+            raise RuntimeError("no data extract recorded: load the source data before starting")
+        verifier = JwtVerifier(
+            f"{base}/discovery/v2.0/keys",
+            audience=os.environ["ENTRA_API_AUDIENCE"].strip(),
+            issuer=f"{base}/v2.0",
+            require_mfa=True,
+        )
+        evidence = EvidenceIndex.from_db(pool)
+        return create_app(CaseStore(pool), AuditLog(pool), verifier, evidence=evidence,
+                          users=users, pool=pool,
+                          full_verify_seconds=None)  # the worker is the scanner
+    except BaseException:
+        pool.close()
+        raise

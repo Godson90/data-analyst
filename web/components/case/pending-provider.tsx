@@ -4,15 +4,25 @@ import { createContext, useContext, useEffect, useState, useSyncExternalStore, t
 import { toast } from "sonner";
 import { approveReferral, disposeCase, reassignCase } from "@/app/actions";
 import { createPendingStore, type PendingAction, type PendingStore } from "@/lib/pending";
+import { needsIndependence, useIndependence } from "./independence-dialog";
 
 /** Window event fired by instrumentation-client.ts when an App Router navigation starts. */
 export const NAVIGATION_START = "app:navigation-start";
+
+export const REFERRAL_FORBIDDEN =
+  "Not saved: you confirmed this case, verified its claims or already signed off, so another supervisor must approve the referral.";
+
+function failureMessage(action: PendingAction, failure: { status: number; message: string }): string {
+  if (needsIndependence({ ok: false, ...failure })) return "Not saved: record an independence statement for this case first.";
+  if (action.kind === "referral" && failure.status === 403) return REFERRAL_FORBIDDEN;
+  return failure.message;
+}
 
 const PendingContext = createContext<PendingStore | null>(null);
 
 function commit(caseId: string, a: PendingAction) {
   if (a.kind === "disposition") return disposeCase(caseId, a.state, a.reason);
-  if (a.kind === "referral") return approveReferral(caseId);
+  if (a.kind === "referral") return approveReferral(caseId, a.reason);
   return reassignCase(caseId, a.assignee);
 }
 
@@ -22,10 +32,14 @@ function commit(caseId: string, a: PendingAction) {
  * reloading the tab with something unsent asks first.
  */
 export function PendingProvider({ children }: { children: ReactNode }) {
+  // Disposition and referral need the caller's independence statement: on the API's 409 the
+  // dialog opens and the action is sent once more after a statement is recorded. The provider's
+  // ask function is stable, so this one is too and the store can keep it.
+  const withIndependence = useIndependence();
   const [store] = useState(() =>
     createPendingStore({
-      commit,
-      onError: (_id, _action, failure) => toast.error(failure.message),
+      commit: (caseId, a) => withIndependence(caseId, () => commit(caseId, a), { partiesRequired: a.partiesRequired }),
+      onError: (_id, action, failure) => toast.error(failureMessage(action, failure)),
     }),
   );
 

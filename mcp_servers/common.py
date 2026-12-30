@@ -1,8 +1,10 @@
 """MCP wrapper shared by the case-scoped, read-only servers.
 
-Each tool is a pure function ``(pool, scope, **args) -> dict``. The wrapper verifies the run
-token from the ``Authorization: Bearer`` header of the incoming HTTP request (never a tool
-argument, so it never reaches the model), loads the case scope and calls the function.
+Each tool is a pure function ``(pool, scope, **args) -> dict``. The wrapper verifies the ES256
+run token from the ``Authorization: Bearer`` header of the incoming HTTP request (never a tool
+argument, so it never reaches the model) with public keys only, refuses a tool the token does not
+list and a run that has finished, loads the case scope and calls the function. A refusal is a tool
+error, which the agent loop records like any other tool result.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import os
+import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -18,7 +21,14 @@ import uvicorn
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from agents.run_token import InvalidRunToken, RunScope, secret_from_env, verify
+from agents.run_token import (
+    KEY_VAULT_KEY_ID_ENV,
+    SIGNING_KEY_ENV,
+    InvalidRunToken,
+    RunScope,
+    public_keys_from_env,
+    verify,
+)
 from mcp_servers.scope import UnknownCase, load_scope
 
 HOST = "127.0.0.1"
@@ -33,24 +43,47 @@ def bearer_token(headers: Mapping[str, str] | None) -> str | None:
     return None
 
 
-def _run_scope(ctx: Context, secret: bytes) -> RunScope:
+def _run_scope(ctx: Context, public_keys: Mapping[str, Any]) -> RunScope:
     token = bearer_token(ctx.headers)
     if token is None:
         raise ToolError("unauthorized: missing run token")
     try:
-        return verify(token, secret=secret)
+        return verify(token, public_keys=public_keys)
     except InvalidRunToken as exc:
         raise ToolError(f"unauthorized: {exc}") from exc
 
 
-def _wrap(tool_name: str, fn: Callable[..., dict], pool, secret: bytes) -> Callable:
+def check_run(pool, run_id: str) -> None:
+    """Refuse a run that has finished (a token dies with its run) or that does not exist.
+    Reads only ``agent_runs (run_id, finished_at)``, which ``mcp_reader`` may select."""
+    try:
+        rid = uuid.UUID(run_id)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ToolError("unauthorized: unknown run") from exc
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT finished_at FROM agent_runs WHERE run_id = %s", (rid,)
+        ).fetchone()
+    if row is None:
+        raise ToolError("unauthorized: unknown run")
+    finished = row["finished_at"] if isinstance(row, Mapping) else row[0]
+    if finished is not None:
+        raise ToolError("unauthorized: run finished")
+
+
+def _wrap(
+    tool_name: str, fn: Callable[..., dict], pool, public_keys: Mapping[str, Any]
+) -> Callable:
     params = list(inspect.signature(fn).parameters.values())[2:]  # after (pool, scope)
     hints = inspect.get_annotations(fn, eval_str=True)
 
     async def wrapper(*, ctx: Context, **kwargs: Any) -> dict[str, Any]:
-        run = _run_scope(ctx, secret)
+        run = _run_scope(ctx, public_keys)
+        if tool_name not in run.tools:
+            raise ToolError("unauthorized: tool not allowed")
 
         def call() -> dict:
+            check_run(pool, run.run_id)
             try:
                 scope = load_scope(pool, run.case_id)
             except UnknownCase:
@@ -77,16 +110,18 @@ def _wrap(tool_name: str, fn: Callable[..., dict], pool, secret: bytes) -> Calla
 
 
 def build_server(
-    name: str, tools: Mapping[str, Callable[..., dict]], *, pool, secret: bytes
+    name: str, tools: Mapping[str, Callable[..., dict]], *, pool, public_keys: Mapping[str, Any]
 ) -> MCPServer:
     """Wrap pure tool functions as MCP tools. Their arguments are exactly the function's
-    keyword arguments after ``(pool, scope)``; there is no token argument."""
-    if not secret:
-        raise ValueError("a run token secret is required")
+    keyword arguments after ``(pool, scope)``; there is no token argument. ``public_keys``
+    maps each trusted ``kid`` to its P-256 public key."""
+    if not public_keys:
+        raise ValueError("at least one run-token public key is required")
+    keys = dict(public_keys)
     server = MCPServer(name)
     for tool_name, fn in tools.items():
         desc = (fn.__doc__ or "").strip() or None
-        server.tool(name=tool_name, description=desc)(_wrap(tool_name, fn, pool, secret))
+        server.tool(name=tool_name, description=desc)(_wrap(tool_name, fn, pool, keys))
     return server
 
 
@@ -95,18 +130,32 @@ def make_uvicorn_server(server: MCPServer, port: int) -> uvicorn.Server:
     return uvicorn.Server(uvicorn.Config(app, host=HOST, port=port, log_level="warning"))
 
 
+def mcp_dsn(env: Mapping[str, str]) -> str:
+    """The MCP servers' DSN: ``MCP_DATABASE_URL`` (the mcp_reader login), forced read-only."""
+    from psycopg.conninfo import make_conninfo
+
+    url = env.get("MCP_DATABASE_URL")
+    if not url:
+        raise SystemExit("MCP_DATABASE_URL is not set (log in as the mcp_reader role)")
+    # Belt and braces: the role is read-only, and so is every session it opens.
+    return make_conninfo(url, options="-c default_transaction_read_only=on")
+
+
 def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: int) -> None:
     parser = argparse.ArgumentParser(description=f"{name} MCP server (read-only, case-scoped)")
     parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args()
-    secret = secret_from_env()  # refuses to start without MCP_RUN_TOKEN_SECRET
-    url = os.environ.get("DATABASE_URL")
-    if not url:
-        raise SystemExit("DATABASE_URL is not set")
+    if os.environ.get(SIGNING_KEY_ENV):
+        raise SystemExit(f"{SIGNING_KEY_ENV} is set: tool servers must not hold a private key")
+    if os.environ.get(KEY_VAULT_KEY_ID_ENV):
+        raise SystemExit(f"{KEY_VAULT_KEY_ID_ENV} is set: tool servers must not sign run tokens")
+    public_keys = public_keys_from_env()  # refuses to start without MCP_RUN_TOKEN_PUBLIC_KEYS
+    url = mcp_dsn(os.environ)
     from db.pool import make_pool
 
     pool = make_pool(url, min_size=1, max_size=4)
     try:
-        make_uvicorn_server(build_server(name, tools, pool=pool, secret=secret), args.port).run()
+        server = build_server(name, tools, pool=pool, public_keys=public_keys)
+        make_uvicorn_server(server, args.port).run()
     finally:
         pool.close()

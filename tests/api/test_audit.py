@@ -385,3 +385,21 @@ def test_status_in_dev_keeps_scanning_without_a_row(log, monkeypatch):
     monkeypatch.setenv("APP_ENV", "dev")
     _seed(log, 2)
     assert log.status() == (True, None)
+
+
+def test_status_unverified_when_worker_interval_differs(log, clean_db, monkeypatch):
+    from db.verify_audit import run_full_verify
+
+    monkeypatch.delenv("APP_ENV", raising=False)
+    log.append("u", "read", "cases", {"outcome": 200})
+    monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "300")
+    run_full_verify(clean_db, log)  # the worker's scan stores interval 300
+    assert log.status() == (True, None)
+    monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "60")
+    assert log.status() == (False, "verifier interval differs from this process")
+
+
+def test_status_unverified_when_setting_missing(log, monkeypatch):
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("AUDIT_FULL_VERIFY_SECONDS", raising=False)
+    assert log.status() == (False, "AUDIT_FULL_VERIFY_SECONDS is not set")

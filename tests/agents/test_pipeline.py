@@ -322,6 +322,17 @@ def test_budget_exceeded_fails_run_without_dossier(world, checkpointer):  # noqa
     assert failed[0]["detail"] == {"outcome": 200, "run_id": run_id, "error": "budget exceeded"}
 
 
+def test_kill_switch_fails_run_cleanly_without_retry(world, checkpointer):  # noqa: F811
+    from agents.kill_switch import set_model_calls
+
+    f = _case(world, docs=True)
+    job = _start_run(world.pool, f.finding_id)
+    set_model_calls(world.pool, AuditLog(world.pool), enabled=False, actor="a", reason="stop")
+    run_dossier(job, _deps(world.pool, checkpointer, scripted.oracle))  # does not raise
+    assert _run(world.pool, f.finding_id)["error"] == "model calls are disabled"
+    assert _dossiers(world.pool, job.payload["run_id"]) == []
+
+
 def test_lifecycle_audit_kinds(world, checkpointer):  # noqa: F811
     f = _case(world, docs=True)
     job = _start_run(world.pool, f.finding_id)
@@ -407,6 +418,32 @@ def test_inprocess_tools_refused_outside_dev(monkeypatch, clean_db):
         tool_client_from_env(clean_db, "c" * 64, "run-1")
 
 
+def test_http_tool_client_from_env_mints_role_scoped_tokens(monkeypatch, clean_db):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from agents.run_token import key_thumbprint, verify
+    from agents.tools import ROLE_TOOLS
+
+    monkeypatch.setenv("AGENT_TOOLS", "http")
+    monkeypatch.delenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", raising=False)
+    monkeypatch.delenv("MCP_RUN_TOKEN_SIGNING_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="MCP_RUN_TOKEN_SIGNING_KEY"):
+        tool_client_from_env(clean_db, "c" * 64, "run-1")
+    key = ec.generate_private_key(ec.SECP256R1())
+    monkeypatch.setenv("MCP_RUN_TOKEN_SIGNING_KEY", key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode("ascii"))
+    client = tool_client_from_env(clean_db, "c" * 64, "run-1")
+    keys = {key_thumbprint(key.public_key()): key.public_key()}
+    for role in ("triage", "invoice_document", "vendor", "critic"):
+        scope = verify(client.for_role(role)._token, public_keys=keys)
+        assert (scope.case_id, scope.run_id, scope.role) == ("c" * 64, "run-1", role)
+        assert scope.tools == frozenset(ROLE_TOOLS[role])
+    with pytest.raises(ValueError):
+        client.for_role("admin")
+
+
 def test_tool_definitions_are_strict_and_tokenless():
     client = InProcessToolClient(None, None)
     expected = {
@@ -480,39 +517,136 @@ def test_enqueue_joins_bound_transaction(clean_db):
         assert conn.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] == 0
 
 
-def test_http_tool_client_sends_run_token(world):  # noqa: F811
-    import socket
-    import threading
-    import time
+class _Served:
+    """The ledger MCP server on a free port, trusting the test signer's public key."""
 
-    from agents.run_token import mint
-    from agents.tools import HttpToolClient
-    from mcp_servers import ledger
-    from mcp_servers.common import build_server, make_uvicorn_server
+    def __init__(self, pool):
+        import socket
+        import threading
+        import time
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    secret = b"pipeline-http-secret"
-    uv = make_uvicorn_server(build_server("ledger", ledger.TOOLS, pool=world.pool,
-                                          secret=secret), port)
-    t = threading.Thread(target=uv.run)
-    t.start()
-    try:
+        from mcp_servers import ledger
+        from mcp_servers.common import build_server, make_uvicorn_server
+        from tests.mcp_servers.test_http import KEYS
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}/mcp"
+        self._uv = make_uvicorn_server(
+            build_server("ledger", ledger.TOOLS, pool=pool, public_keys=KEYS), port)
+        self._t = threading.Thread(target=self._uv.run)
+        self._t.start()
         deadline = time.time() + 10
-        while not uv.started and time.time() < deadline:
+        while not self._uv.started and time.time() < deadline:
             time.sleep(0.02)
+        assert self._uv.started
+
+    def close(self):
+        self._uv.should_exit = True
+        self._t.join(10)
+
+
+def _minter(case_id, run_id, minted):
+    from agents.run_token import mint
+    from agents.tools import ROLE_TOOLS
+    from tests.mcp_servers.test_http import SIGNER
+
+    def mint_for_role(role):
+        minted.append(role)
+        return mint(case_id, run_id, role, ROLE_TOOLS[role], signer=SIGNER)
+
+    return mint_for_role
+
+
+def test_http_tool_client_sends_run_token(world):  # noqa: F811
+    from agents.run_token import verify
+    from agents.tools import HttpToolClient
+    from tests.mcp_servers.test_http import KEYS, new_run
+
+    served = _Served(world.pool)
+    try:
         f = world.dup_case()
         pid = min(world.scope(f).payment_ids)
-        url = f"http://127.0.0.1:{port}/mcp"
-        client = HttpToolClient({"ledger": url}, mint(f.finding_id, "run-1", secret=secret))
+        run_id = new_run(world.pool, f.finding_id)
+        minted: list[str] = []
+        base = HttpToolClient({"ledger": served.url}, _minter(f.finding_id, run_id, minted))
+        assert minted == []  # no token until a role is chosen
+        with pytest.raises(RuntimeError, match="for_role"):
+            base.call("get_payment", {"payment_id": pid})
+        client = base.for_role("triage")
+        assert minted == ["triage"]
+        scope = verify(client._token, public_keys=KEYS)
+        assert scope.role == "triage" and "get_payment" in scope.tools
         assert client.call("get_payment", {"payment_id": pid})["source_id"] == f"payment:{pid}"
         assert client.call("get_payment", {"payment_id": "P999999"})["error"] == "not_found"
-        bad = HttpToolClient({"ledger": url}, "forged.token")
-        assert "error" in bad.call("get_payment", {"payment_id": pid})
+        # the invoice examiner's token does not list payments_by_invoice
+        doc = base.for_role("invoice_document")
+        res = doc.call("payments_by_invoice", {"invoice_no": "X"})
+        assert res["error"] == "unauthorized" and "tool not allowed" in res["detail"]
+        bad = HttpToolClient({"ledger": served.url}, lambda role: "forged.token.x")
+        assert bad.for_role("triage").call("get_payment", {"payment_id": pid})["error"] \
+            == "unauthorized"
     finally:
-        uv.should_exit = True
-        t.join(10)
+        served.close()
+
+
+def test_run_agent_mints_one_token_per_agent_step(world):  # noqa: F811
+    from agents.agent_loop import run_agent
+    from agents.tools import HttpToolClient
+
+    f = world.dup_case()
+    run_id = str(_start_run(world.pool, f.finding_id).payload["run_id"])
+    minted: list[str] = []
+    client = HttpToolClient({}, _minter(f.finding_id, run_id, minted))
+    gateway = Gateway(world.pool, ScriptedProvider(lambda req: scripted._final(req, {})),
+                      AuditLog(world.pool), run_budget=150_000, daily_cap=3_000_000)
+    for role in ("triage", "vendor"):
+        run_agent(gateway, client, run_id, f.finding_id, role, "go", output_schema={})
+    assert minted == ["triage", "vendor"]
+
+
+def test_refusal_for_a_run_finished_mid_step_is_recorded(world):  # noqa: F811
+    """Review Focus 2: the run finishes while the agent is between tool calls; the next call
+    is refused with ``unauthorized: run finished`` and the refusal is itself recorded."""
+    from agents.agent_loop import run_agent
+    from agents.tools import HttpToolClient
+    from tests.mcp_servers.test_http import finish_run
+
+    served = _Served(world.pool)
+    try:
+        f = world.dup_case()
+        pid = min(world.scope(f).payment_ids)
+        run_id = str(_start_run(world.pool, f.finding_id).payload["run_id"])
+        calls = {"n": 0}
+
+        def responder(req):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return scripted._tools(req, [("get_payment", {"payment_id": pid})])
+            if calls["n"] == 2:
+                finish_run(world.pool, run_id)  # e.g. the run was failed elsewhere
+                return scripted._tools(req, [("get_payment", {"payment_id": pid})])
+            return scripted._final(req, {})
+
+        gateway = Gateway(world.pool, ScriptedProvider(responder), AuditLog(world.pool),
+                          run_budget=150_000, daily_cap=3_000_000)
+        client = HttpToolClient({"ledger": served.url}, _minter(f.finding_id, run_id, []))
+        run_agent(gateway, client, run_id, f.finding_id, "triage", "go", output_schema={})
+        with world.pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT outcome, response FROM agent_steps WHERE run_id = %s AND kind = 'tool'"
+                " ORDER BY seq", (run_id,)).fetchall()
+            audit = conn.execute(
+                "SELECT detail FROM audit_log WHERE action = 'tool_call'"
+                " AND detail->>'run_id' = %s ORDER BY seq", (run_id,)).fetchall()
+        assert [r["outcome"] for r in rows] == ["200", "400"]
+        assert rows[1]["response"]["error"] == "unauthorized"
+        assert "unauthorized: run finished" in rows[1]["response"]["detail"]
+        assert [a["detail"]["outcome"] for a in audit] == [200, 400]
+        assert "Bearer" not in str(rows) + str(audit)
+    finally:
+        served.close()
 
 
 def test_conclusion_guard_targets_conclusions_only():
@@ -816,3 +950,64 @@ def test_repair_reply_for_another_claim_id_is_ignored(world, checkpointer):  # n
     body = _dossiers(world.pool, job.payload["run_id"])[0]["body"]
     assert next(c for c in _claims(body) if c["id"] == "triage-1")["status"] == "supported"
     assert next(c for c in _claims(body) if c["text"] == text)["status"] == "unsupported"
+
+
+class _RaisingTools(InProcessToolClient):
+    def __init__(self, inner):
+        self._inner = inner
+
+    def definitions(self, role):
+        return self._inner.definitions(role)
+
+    def call(self, tool, args):
+        raise RuntimeError("secret tool failure")
+
+
+def test_tool_exception_is_recorded_and_run_continues(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=True)
+    deps = _deps(world.pool, checkpointer, scripted.oracle)
+    deps.tools_for = lambda case_id, run_id: _RaisingTools(
+        InProcessToolClient(world.pool, load_scope(world.pool, case_id)))
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, deps)
+    run_id = job.payload["run_id"]
+    assert len(_dossiers(world.pool, run_id)) == 1
+    assert _run(world.pool, f.finding_id)["finished_at"] is not None
+    with world.pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT outcome, error_class, response FROM agent_steps"
+            " WHERE run_id = %s AND kind = 'tool'", (run_id,)).fetchall()
+        audit = conn.execute(
+            "SELECT detail FROM audit_log WHERE action = 'tool_call'").fetchall()
+    assert rows and all(r["outcome"] == "500" and r["error_class"] == "RuntimeError" for r in rows)
+    assert rows[0]["response"] == {"error": "tool_exception", "detail": "RuntimeError"}
+    assert all(a["detail"]["outcome"] == 500 and a["detail"]["attempt"] == "tool_exception"
+               for a in audit)
+    assert "secret tool failure" not in str(audit) + str(rows)
+
+
+def test_failure_sets_finished_at(world, checkpointer):  # noqa: F811
+    f = _case(world, docs=True)
+    job = _start_run(world.pool, f.finding_id)
+    run_dossier(job, _deps(world.pool, checkpointer, scripted.oracle, run_budget=1))
+    assert _run(world.pool, f.finding_id)["finished_at"] is not None
+
+
+def test_provenance_hashes_prompt_files(monkeypatch, tmp_path):
+    import hashlib
+    import shutil
+
+    from agents import pipeline
+
+    p = pipeline.provenance()
+    assert p["graph_version"] == pipeline.GRAPH_VERSION == "3a.1"
+    triage = (pipeline.PROMPTS / "triage.md").read_bytes()
+    assert p["prompts"]["triage"] == hashlib.sha256(triage).hexdigest()
+    assert set(p["models"]) == set(p["prompts"])
+    copy = tmp_path / "prompts"
+    shutil.copytree(pipeline.PROMPTS, copy)
+    (copy / "triage.md").write_bytes(triage + b"\nchanged\n")
+    monkeypatch.setattr(pipeline, "PROMPTS", copy)
+    q = pipeline.provenance()
+    assert q["prompts"]["triage"] != p["prompts"]["triage"]
+    assert q["prompts"]["critic"] == p["prompts"]["critic"]

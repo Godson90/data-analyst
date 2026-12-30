@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -17,7 +18,7 @@ from api.cases import CaseStore
 from db.documents import load_documents
 from db.source import load_inputs_to_db
 from detection.run import load_inputs, run_detection
-from scripts.synth import generate
+from scripts.synth import attest_outputs, generate, write_dataset, write_generator_manifest
 from scripts.synth_docs import generate_documents
 
 SEED = 7
@@ -55,15 +56,18 @@ def seed_world(pool, workdir: Path, seed: int = SEED) -> Path:
     inp = workdir / "synth"
     inp.mkdir(parents=True, exist_ok=True)
     data = generate(seed)
-    for name, df in data.items():
-        df.to_csv(inp / f"{name}.csv", index=False)
+    write_dataset(data, inp, seed=seed)
     docs = workdir / "docs"
     generate_documents(data, seed=seed, out_dir=docs).to_csv(
         inp / "truth_documents.csv", index=False)
+    write_generator_manifest(inp, name="scripts.synth", seed=seed,
+                             row_counts={k: len(v) for k, v in data.items()})
+    attest_outputs(inp, docs)
     result = run_detection(load_inputs(inp))
-    load_inputs_to_db(pool, inp, result.manifest)
+    extract_id = load_inputs_to_db(pool, inp, result.manifest, source="synthetic eval",
+                        as_of=date(2026, 1, 1), loaded_by="system:eval-loader")
     load_documents(pool, docs)
-    CaseStore.from_findings(pool, result.findings, {})
+    CaseStore.from_findings(pool, result.findings, {}, extract_id)
     return inp
 
 

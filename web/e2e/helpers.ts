@@ -131,3 +131,17 @@ export async function pressUntil(page: Page, key: string, expected: Locator) {
     await expect(expected).toBeVisible({ timeout: 1_500 });
   }).toPass({ timeout: 15_000 });
 }
+
+/**
+ * Answer the independence dialog that opens on the first change a user makes to a case (the API
+ * answers 409 until a statement is recorded; the action is then sent again). Parties are always
+ * listed so vendor–employee cases pass too.
+ */
+export async function answerIndependence(page: Page) {
+  const dialog = page.getByRole("dialog", { name: "Independence statement" });
+  await expect(dialog).toBeVisible({ timeout: 20_000 });
+  await dialog.getByLabel("Statement", { exact: true }).fill("I have no relationship with the parties to this case.");
+  await dialog.getByLabel(/Parties checked/).fill("Vendor master record\nEmployee master record");
+  await dialog.getByRole("button", { name: "Record statement" }).click();
+  await expect(dialog).toBeHidden();
+}

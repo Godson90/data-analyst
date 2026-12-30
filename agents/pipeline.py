@@ -20,7 +20,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import ValidationError
 
-from agents.agent_loop import run_agent
+from agents.agent_loop import PROMPTS, run_agent
 from agents.conclusion import CONCLUSION_NOTE, states_conclusion  # noqa: F401  (re-exported)
 from agents.dossier import SECTION_NAMES, Citation, Claim, Dossier, Section, claims_schema
 from agents.gateway import Gateway
@@ -36,6 +36,24 @@ from agents.grounding import (
 from agents.tools import ToolClient, untrusted
 from api.audit import AuditLog, canonical_json
 from mcp_servers.scope import load_scope
+
+GRAPH_VERSION = "3a.1"
+
+
+def provenance() -> dict:
+    """What produced a run: graph version, sha256 of each prompt file, model per role."""
+    import hashlib
+
+    from agents.config import agent_config, deployment_name
+
+    roles = sorted(p.stem for p in PROMPTS.glob("*.md"))
+    return {
+        "graph_version": GRAPH_VERSION,
+        "prompts": {r: hashlib.sha256((PROMPTS / f"{r}.md").read_bytes()).hexdigest()
+                    for r in roles},
+        "models": {r: deployment_name(agent_config(r).model, r) for r in roles},
+    }
+
 
 BANNER = "AI-drafted from the records below. Verify before relying on it."
 

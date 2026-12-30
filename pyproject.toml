@@ -22,6 +22,8 @@ dependencies = [
   "anthropic==2.25.0",
   "langgraph==1.3.6",
   "langgraph-checkpoint-postgres==3.3.0",
+  "azure-keyvault-keys==4.12.0",
+  "azure-identity==1.27.1",
 ]
 
 [project.optional-dependencies]
@@ -35,7 +37,7 @@ loadtest = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["detection*", "scripts*", "api*", "db*", "agents*", "mcp_servers*", "loadtest*", "evals*"]
+include = ["common*", "detection*", "scripts*", "api*", "db*", "agents*", "mcp_servers*", "loadtest*", "evals*"]
 
 [tool.setuptools.package-data]
 agents = ["prompts/*.md"]

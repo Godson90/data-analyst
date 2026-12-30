@@ -6,6 +6,8 @@ import pytest
 
 from api.cases import CaseState, NotPermitted
 
+pytestmark = pytest.mark.usefixtures("independent")  # see conftest
+
 
 @pytest.fixture
 def stale_get(store, case_ids, monkeypatch):
@@ -98,3 +100,86 @@ def test_store_authorize_runs_on_locked_case_before_validate_and_audit(store, ca
     with pytest.raises(NotPermitted):
         store.add_note(case_ids["a1"], "auditor-1", "n", audit=audit_hook, authorize=authorize)
     assert store.get(case_ids["a1"]).notes == []
+
+
+# --- A8: the audit_head lock is taken last, and waits are bounded ---
+
+
+def test_audit_write_failing_after_apply_rolls_back_everything(store, audit, case_ids):
+    from db.tx import current_connection
+
+    seen = {}
+
+    def hook(case):
+        conn = current_connection.get()
+        seen["history_rows"] = conn.execute(
+            "SELECT count(*) AS n FROM case_history WHERE case_id = %s", (case.case_id,)
+        ).fetchone()["n"]
+        audit.append("auditor-1", "disposition", case.case_id, {"outcome": 200})
+        raise RuntimeError("audit failed after the change was applied")
+
+    with pytest.raises(RuntimeError):
+        store.disposition(case_ids["a1"], CaseState.confirmed, "auditor-1", "x", audit=hook)
+    assert seen["history_rows"] == 1  # the change was already applied when the hook ran
+    case = store.get(case_ids["a1"])
+    assert case.state is CaseState.open and case.history == []
+    assert audit.read(kind="all") == []
+    assert audit.verify(force=True) == (True, None)
+
+
+def test_mutation_of_another_case_does_not_wait_for_a_slow_one(store, audit, case_ids):
+    import threading
+
+    in_apply, release = threading.Event(), threading.Event()
+    done_y = threading.Event()
+
+    def slow_apply(conn, case):
+        in_apply.set()
+        release.wait(20)
+
+    def hook(c):
+        audit.append("u", "add_note", c.case_id, {"outcome": 200})
+
+    def run_x():
+        store._mutate(case_ids["a1"], hook, lambda c: None, slow_apply)
+
+    def run_y():
+        store.add_note(case_ids["a2"], "auditor-2", "hi", audit=hook)
+        done_y.set()
+
+    a = threading.Thread(target=run_x)
+    a.start()
+    assert in_apply.wait(5)
+    b = threading.Thread(target=run_y)
+    b.start()
+    finished_while_a_held = done_y.wait(3)
+    release.set()
+    a.join()
+    b.join()
+    assert finished_while_a_held, "case Y waited on the slow mutation of case X"
+
+
+def test_timeout_constants():
+    from api import cases
+
+    assert cases.LOCK_TIMEOUT == "5s" and cases.STATEMENT_TIMEOUT == "15s"
+
+
+def test_lock_wait_timeout_is_500_and_changes_nothing(
+    client, auth, store, audit, case_ids, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from api import cases
+
+    monkeypatch.setattr(cases, "LOCK_TIMEOUT", "300ms")  # the production value is 5s
+    with store._pool.connection() as conn:
+        conn.execute("SELECT 1 FROM cases WHERE case_id = %s FOR UPDATE", (case_ids["a1"],))
+        r = TestClient(client.app, raise_server_exceptions=False).post(
+            f"/cases/{case_ids['a1']}/disposition", headers=auth("auditor-1", "auditor"),
+            json={"state": "confirmed", "reason": "ok"})
+    assert r.status_code == 500
+    assert r.json() == {"detail": "Internal error; no change was made"}
+    case = store.get(case_ids["a1"])
+    assert case.state is CaseState.open and case.history == []
+    assert audit.read(kind="changes") == []

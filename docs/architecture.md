@@ -7,6 +7,11 @@ The State Auditor's Office reviews government spending mostly by statistical sam
 
 **Decisions made:** Azure Government as the host; Claude through Microsoft Foundry for the LLM (fallback: AWS Bedrock GovCloud over private link, behind a model gateway); all four data domains.
 
+**Status note (Phase 3A, Plan A, 2026-12-29).** The design below is the target. What is built and tested today is narrower:
+- Hosting: development and the planned pilot use Azure commercial with synthetic data only, because Claude is not offered in Azure Government Foundry. Production still targets Azure Government. Nothing in `infra/` has been deployed; the hosted hub-and-spoke network is Plan B.
+- Boundary: the authorisation boundary, data-flow diagram with trust boundaries, data classification and the control table (each control with its file, its test and an honest status) are in `docs/system-boundary.md`. The threats met in this plan and the residual risks are in `docs/threat-model.md`.
+- Not yet built: contract analysis, its tool server and its documents (Plan C); live Entra sign-in, Key Vault signing and the hosted network (waiting on tenant registrations and Plan B).
+
 ---
 
 ## 1. Architecture
