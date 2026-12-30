@@ -35,6 +35,7 @@ from agents.grounding import (
 )
 from agents.tools import ToolClient, untrusted
 from api.audit import AuditLog, canonical_json
+from db.pool import pool_kwargs
 from mcp_servers.scope import load_scope
 
 GRAPH_VERSION = "3a.1"
@@ -126,7 +127,7 @@ def checkpoint_pool(url: str, *, max_size: int = 5) -> ConnectionPool:
     langgraph-checkpoint-postgres requires."""
     return ConnectionPool(
         url, min_size=1, max_size=max_size,
-        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        kwargs=pool_kwargs(autocommit=True, prepare_threshold=0, row_factory=dict_row),
         check=ConnectionPool.check_connection, open=True,
     )
 

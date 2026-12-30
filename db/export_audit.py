@@ -9,10 +9,10 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import psycopg
 from psycopg.rows import dict_row
 
 from api.audit import canonical_json
+from db.pool import connect
 
 _COLUMNS = "seq, ts, actor, action, target, detail, prev_hash, hash"
 
@@ -21,7 +21,7 @@ def export_audit(url: str, out: Path) -> int:
     """Write every record to ``out``; return the number of records written."""
     count = 0
     with (
-        psycopg.connect(url, row_factory=dict_row) as conn,
+        connect(url, row_factory=dict_row) as conn,
         open(out, "w", encoding="utf-8", newline="") as fh,
         conn.cursor(name="audit_export") as cur,
     ):

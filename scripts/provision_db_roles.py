@@ -11,8 +11,9 @@ from __future__ import annotations
 import argparse
 import os
 
-import psycopg
 from psycopg import sql
+
+from db.pool import connect
 
 GROUPS = ("mcp_reader", "app_runtime")
 
@@ -30,7 +31,7 @@ def provision(
     if (password is None) == (entra_principal is None):
         raise ValueError("give exactly one of password or entra_principal")
     ident, group = sql.Identifier(login), sql.Identifier(member_of)
-    with psycopg.connect(url, autocommit=True) as conn:
+    with connect(url, autocommit=True) as conn:
         exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (login,)).fetchone()
         if entra_principal is not None:
             # Entra-managed principals are created by the Azure AD extension, not here.
