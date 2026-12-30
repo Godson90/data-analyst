@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 import zlib
 from datetime import date
 
@@ -17,6 +18,7 @@ from db.documents import (
     pdf_refusal,
     redact_page,
 )
+from db.pdf_intake import REFUSED_PDF_NAMES as REFUSED_NAMES
 from db.source import load_inputs_to_db
 from detection.run import load_inputs, run_detection
 from scripts.synth import attest_outputs, generate
@@ -464,3 +466,161 @@ def test_load_refuses_missing_document(docs):
     (out / f"{truth.doc_id.iloc[0]}.pdf").unlink()
     with pytest.raises(AttestationError, match="missing"):
         load_documents(pool, out)
+
+
+# --- R12: offset attacks and raw-byte scan (re-review of C1) --------------------------------
+
+ACTION = b"<< /Type /Action /S /JavaScript /JS (app.alert\\(1\\)) >>"
+_CATALOG = b"1 0 obj\n<< /Type /Catalog /Pages 4 0 R >>\nendobj\n"
+_PAGES = b"4 0 obj\n<< /Type /Pages /Kids [6 0 R] /Count 1 >>\nendobj\n"
+_PAGE = (b"6 0 obj\n<< /Type /Page /Parent 4 0 R /MediaBox [0 0 612 792]"
+         b" /AA << /O 3 0 R >> >>\nendobj\n")  # object 3 is the page's additional action
+
+
+def _offset_pdf(container: bytes, marker: bytes) -> bytes:
+    """A classic-xref PDF whose entry for object 3 points at ``marker`` inside object 2's
+    bytes (a string or a stream body that a linear parse does not read as an object)."""
+    out = b"%PDF-1.4\n"
+    off1 = len(out)
+    out += _CATALOG
+    off4 = len(out)
+    out += _PAGES
+    off6 = len(out)
+    out += _PAGE
+    off2 = len(out)
+    out += container
+    off3 = out.index(marker, off2)
+    xref = len(out)
+    out += b"xref\n0 7\n0000000000 65535 f \n"
+    for o in (off1, off2, off3, off4, 0, off6):
+        out += b"%010d 00000 n \n" % o
+    return out + b"trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
+
+
+def _objstm_offset_pdf() -> bytes:
+    """An ObjStm whose header offset points one byte into a string member, with a cross-
+    reference stream mapping object 3 to it."""
+    hdr = b"3 1 "
+    body = zlib.compress(hdr + b"(" + ACTION + b")")
+    out = b"%PDF-1.5\n"
+    off1 = len(out)
+    out += _CATALOG
+    off4 = len(out)
+    out += _PAGES
+    off6 = len(out)
+    out += _PAGE
+    off2 = len(out)
+    out += (b"2 0 obj\n<< /Type /ObjStm /N 1 /First %d /Filter /FlateDecode /Length %d >>\n"
+            b"stream\n" % (len(hdr), len(body)) + body + b"\nendstream\nendobj\n")
+    off5 = len(out)
+    rows = [(0, 0, 65535), (1, off1, 0), (1, off2, 0), (2, 2, 0), (1, off4, 0), (1, off5, 0),
+            (1, off6, 0)]
+    xs = zlib.compress(b"".join(struct.pack(">BIH", *r) for r in rows))
+    out += (b"5 0 obj\n<< /Type /XRef /Size 7 /W [1 4 2] /Root 1 0 R /Filter /FlateDecode"
+            b" /Length %d >>\nstream\n" % len(xs) + xs + b"\nendstream\nendobj\n")
+    return out + b"startxref\n%d\n%%%%EOF\n" % off5
+
+
+HIDDEN = b"3 0 obj " + ACTION + b" endobj"
+OFFSET_ATTACKS = {
+    "literal string": _offset_pdf(b"2 0 obj\n(" + HIDDEN + b")\nendobj\n", b"3 0 obj"),
+    "xref-typed stream body": _offset_pdf(
+        b"2 0 obj\n<< /Type /XRef /Length %d >>\nstream\n" % len(HIDDEN) + HIDDEN
+        + b"\nendstream\nendobj\n", b"3 0 obj"),
+    "objstm header offset": _objstm_offset_pdf(),
+}
+
+
+@pytest.mark.parametrize("name", sorted(OFFSET_ATTACKS))
+def test_offset_attacks_are_refused(name):
+    assert pdf_refusal(OFFSET_ATTACKS[name])
+
+
+def test_offset_attacks_are_refused_by_the_offset_check_alone(monkeypatch):
+    """The raw-byte name scan and the offset checks each stop these on their own."""
+    import db.pdf_intake as d
+
+    monkeypatch.setattr(d._Scan, "note_names", lambda self, data: None)  # no name scan at all
+    for name, pdf in OFFSET_ATTACKS.items():
+        assert pdf_refusal(pdf), name
+    monkeypatch.undo()
+    monkeypatch.setattr(d, "_check_offsets", lambda scan: None)  # no offset checks at all
+    for name, pdf in OFFSET_ATTACKS.items():
+        # the ObjStm header offset is also checked while parsing, so it is refused either way
+        assert pdf_refusal(pdf), name
+        if name != "objstm header offset":
+            assert "refused PDF name" in pdf_refusal(pdf), name
+
+
+def test_name_in_a_string_or_decoded_xref_body_is_refused():
+    assert "refused PDF name" in pdf_refusal(_mini(b"7 0 obj\n(/JavaScript)\nendobj\n"))
+    body = zlib.compress(b"\x01\x00\x00\x00\x00 /URI ")
+    assert pdf_refusal(_mini(_stream(body, b"/Type /XRef /Filter /FlateDecode")))
+    assert "refused PDF name" in pdf_refusal(_mini(b"7 0 obj\n<< /S /J#61vaScript >>\nendobj\n"))
+
+
+def test_bad_offsets_are_refused():
+    good = _offset_pdf(b"2 0 obj\n<< /A /B >>\nendobj\n", b"2 0 obj")
+    assert pdf_refusal(good) is not None  # entry 3 does not land on an object 3
+    base = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+
+    def table(off: int, startxref: int | None = None, prev: str = "") -> bytes:
+        x = len(base)
+        return (base + b"xref\n0 2\n0000000000 65535 f \n%010d 00000 n \n" % off
+                + b"trailer\n<< /Size 2 /Root 1 0 R %b>>\nstartxref\n%d\n%%%%EOF\n"
+                % (prev.encode(), x if startxref is None else startxref))
+
+    assert pdf_refusal(table(9)) is None  # exact entry, exact startxref
+    assert pdf_refusal(table(10))  # entry off by one
+    assert pdf_refusal(table(9, startxref=5))  # startxref not on the xref section
+    assert pdf_refusal(table(9, prev="/Prev 5 "))  # /Prev not on a section
+    assert pdf_refusal(table(9, prev="/Prev 3 0 R "))  # /Prev not a direct integer
+
+
+def test_valid_xref_stream_and_object_stream_pass():
+    members = b"3 0 << /Type /Action /S /Named >>"
+    inner = b"3 0 "
+    os_body = zlib.compress(inner + b"<< /Type /Action /S /Named >>")
+    out = b"%PDF-1.5\n"
+    off1 = len(out)
+    out += _CATALOG
+    off2 = len(out)
+    out += (b"2 0 obj\n<< /Type /ObjStm /N 1 /First %d /Filter /FlateDecode /Length %d >>\n"
+            b"stream\n" % (len(inner), len(os_body)) + os_body + b"\nendstream\nendobj\n")
+    off5 = len(out)
+    rows = [(0, 0, 65535), (1, off1, 0), (1, off2, 0), (2, 2, 0), (0, 0, 0), (1, off5, 0)]
+    xs = zlib.compress(b"".join(struct.pack(">BIH", *r) for r in rows))
+    out += (b"5 0 obj\n<< /Type /XRef /Size 6 /W [1 4 2] /Root 1 0 R /Filter /FlateDecode"
+            b" /Length %d >>\nstream\n" % len(xs) + xs + b"\nendstream\nendobj\n")
+    out += b"startxref\n%d\n%%%%EOF\n" % off5
+    assert members and pdf_refusal(out) is None
+    # the same file with entry 3 claiming the wrong member number is refused
+    bad_rows = rows[:3] + [(2, 2, 1)] + rows[4:]
+    xs2 = zlib.compress(b"".join(struct.pack(">BIH", *r) for r in bad_rows))
+    bad = out.replace(xs, xs2).replace(b"/Length %d >>\nstream\n" % len(xs),
+                                       b"/Length %d >>\nstream\n" % len(xs2))
+    assert pdf_refusal(bad)
+
+
+NEW_REFUSED = {
+    "AA": b"/AA << /O << /S /Named >> >>",  # additional actions
+    "SubmitForm": b"/A << /S /SubmitForm /F (x) >>",
+    "ImportData": b"/A << /S /ImportData >>",
+    "GoToR": b"/A << /S /GoToR /D [0 /Fit] >>",
+    "GoToE": b"/A << /S /GoToE /D [0 /Fit] >>",
+    "RichMedia": b"/Subtype /RichMedia",
+    "XFA": b"/AcroForm << /XFA [] >>",
+}
+
+
+@pytest.mark.parametrize("name", sorted(NEW_REFUSED))
+def test_each_added_refused_name_is_refused(name):
+    pdf = _mini(b"7 0 obj\n<< " + NEW_REFUSED[name] + b" >>\nendobj\n")
+    assert f"/{name}" in pdf_refusal(pdf)
+    assert name in REFUSED_NAMES
+
+
+def test_generator_and_writer_output_use_no_refused_name(docs):
+    _, out, _, _ = docs
+    for p in out.glob("*.pdf"):
+        assert pdf_refusal(p.read_bytes()) is None, p.name

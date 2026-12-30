@@ -16,6 +16,13 @@ Streams are inspected only when that is exact:
 
 Names are compared case-sensitively after ``#xx`` escapes are decoded. A refused name anywhere in
 a dictionary, array, comment or decoded stream refuses the file.
+
+Defence in depth (R12): the name scan also runs over the whole raw file and over every decoded
+stream body (``/XRef`` and ``/ObjStm`` bodies and string contents included), independent of the
+parser, so a parser blind spot cannot hide a name. Every classic xref entry, every ``/XRef``
+stream entry, every ``/ObjStm`` header offset, every ``startxref`` and every ``/Prev`` must land
+exactly on an object or section the parser parsed, so a reader cannot be sent into bytes the
+parser read as a string or stream body.
 """
 
 from __future__ import annotations
@@ -23,9 +30,21 @@ from __future__ import annotations
 import re
 import zlib
 
-REFUSED_PDF_NAMES = frozenset(
-    {"JavaScript", "JS", "Launch", "EmbeddedFile", "EmbeddedFiles", "URI", "OpenAction",
-     "Encrypt", "XRefStm"})
+REFUSED_PDF_NAMES = frozenset({
+    "JavaScript", "JS",  # script actions and their code
+    "Launch",  # runs an external program
+    "EmbeddedFile", "EmbeddedFiles",  # carries a file payload
+    "URI",  # opens a link
+    "OpenAction",  # runs on open
+    "AA",  # additional actions: page, field and document triggers
+    "SubmitForm",  # sends form data to a URL
+    "ImportData",  # pulls data in from a file
+    "GoToR", "GoToE",  # jump into another file or an embedded one
+    "RichMedia",  # embedded players with their own scripting
+    "XFA",  # XML forms, which carry scripts without a /JS name
+    "Encrypt",  # content that cannot be inspected
+    "XRefStm",  # hybrid references that hide objects from this scan
+})
 MAX_INFLATED_BYTES = 64 * 1024 * 1024  # total across all streams of one file
 MAX_DEPTH = 64
 
@@ -62,6 +81,13 @@ class _Scan:
     def __init__(self) -> None:
         self.names: set[str] = set()
         self.budget = MAX_INFLATED_BYTES
+        self.objects: dict[tuple[int, int], set[int]] = {}  # (num, gen) -> start offsets
+        self.objstms: dict[int, list[int]] = {}  # container number -> member numbers, in order
+        self.xref_offsets: set[int] = set()  # starts of xref tables and xref streams
+        self.xref_entries: list[tuple[int, int, int]] = []  # classic (num, offset, gen)
+        self.xref_streams: list[tuple[dict, bytes]] = []
+        self.startxrefs: list[int] = []
+        self.prevs: list[object] = []
 
     def note_names(self, data: bytes) -> None:
         for m in _ANY_NAME.finditer(data):
@@ -193,34 +219,55 @@ class _Parser:
                 return
             m = _OBJ_HEAD.match(d, self.pos)
             if m:
+                start = self.pos
                 self.pos = m.end()
-                self.indirect_object()
+                self.scan.objects.setdefault((int(m.group(1)), int(m.group(2))), set()).add(start)
+                self.indirect_object(int(m.group(1)), start)
             elif d.startswith(b"xref", self.pos):
+                self.scan.xref_offsets.add(self.pos)
                 self.pos += 4
                 self.xref_table()
             elif d.startswith(b"trailer", self.pos):
                 self.pos += 7
-                if not isinstance(self.value(), dict):
+                trailer = self.value()
+                if not isinstance(trailer, dict):
                     raise _Refuse("trailer that is not a dictionary")
+                if "Prev" in trailer:
+                    self.scan.prevs.append(trailer["Prev"])
             elif d.startswith(b"startxref", self.pos):
                 self.pos += 9
                 self.skip_ws()
-                if not _INT.match(self.word()):
+                w = self.word()
+                if not _INT.match(w):
                     raise _Refuse("malformed startxref")
+                self.scan.startxrefs.append(int(w))
             else:
                 raise _Refuse("unparsed data between objects")
+
+    def _xref_token(self) -> bytes:
+        self.skip_ws()
+        m = _XREF_TOKEN.match(self.data, self.pos)
+        if not m:
+            raise _Refuse("malformed xref table")
+        self.pos = m.end()
+        return m.group()
 
     def xref_table(self) -> None:
         while True:
             self.skip_ws()
             if self.data.startswith(b"trailer", self.pos):
                 return
-            m = _XREF_TOKEN.match(self.data, self.pos)
-            if not m:
-                raise _Refuse("malformed xref table")
-            self.pos = m.end()
+            first, count = self._xref_token(), self._xref_token()
+            if not (first.isdigit() and count.isdigit()) or int(count) > len(self.data):
+                raise _Refuse("malformed xref subsection")
+            for i in range(int(count)):
+                off, gen, kind = self._xref_token(), self._xref_token(), self._xref_token()
+                if not (off.isdigit() and gen.isdigit()) or kind not in (b"n", b"f"):
+                    raise _Refuse("malformed xref entry")
+                if kind == b"n":
+                    self.scan.xref_entries.append((int(first) + i, int(off), int(gen)))
 
-    def indirect_object(self) -> None:
+    def indirect_object(self, num: int, start: int) -> None:
         d = self.data
         val = self.value()
         self.skip_ws()
@@ -247,13 +294,13 @@ class _Parser:
                     break
             else:
                 raise _Refuse("stream not followed by endstream at its /Length")
-            self.inspect_stream(val, body)
+            self.inspect_stream(val, body, num, start)
             self.skip_ws()
         if not d.startswith(b"endobj", self.pos):
             raise _Refuse("object not closed by endobj")
         self.pos += 6
 
-    def inspect_stream(self, dic: dict, body: bytes) -> None:
+    def inspect_stream(self, dic: dict, body: bytes, num: int, start: int) -> None:
         if any(k in dic for k in ("DecodeParms", "DP", "F", "FFilter", "FDecodeParms")):
             raise _Refuse("stream with decode parameters or an external file")
         flt = dic.get("Filter")
@@ -264,14 +311,16 @@ class _Parser:
         else:
             raise _Refuse("stream with a filter that cannot be inspected")
         kind = dic.get("Type")
+        self.scan.note_names(data)  # every decoded body, whatever its type
         if kind == "XRef":
-            return  # binary offsets; nothing to read as names
-        if kind == "ObjStm":
-            self.object_stream(dic, data)
-        else:
-            self.scan.note_names(data)
+            self.scan.xref_offsets.add(start)
+            self.scan.xref_streams.append((dic, data))
+            if "Prev" in dic:
+                self.scan.prevs.append(dic["Prev"])
+        elif kind == "ObjStm":
+            self.scan.objstms[num] = self.object_stream(dic, data)
 
-    def object_stream(self, dic: dict, data: bytes) -> None:
+    def object_stream(self, dic: dict, data: bytes) -> list[int]:
         count, first = dic.get("N"), dic.get("First")
         if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0
                    for x in (count, first)) or first > len(data):
@@ -280,11 +329,72 @@ class _Parser:
         if len(header) != 2 * count or not all(_INT.match(h) for h in header):
             raise _Refuse("malformed object stream header")
         inner = _Parser(data[first:], self.scan)
-        for _ in range(count):
+        nums = [int(h) for h in header[0::2]]
+        offsets = [int(h) for h in header[1::2]]
+        if len(set(nums)) != len(nums) or 0 in nums:
+            raise _Refuse("malformed object stream header")
+        prev_end = 0
+        for off in offsets:
+            inner.skip_ws()
+            # the header offset must reach this member (only whitespace may lie between)
+            if off < prev_end or off > inner.pos or inner.data[off:inner.pos].strip(_WS):
+                raise _Refuse("object stream offset does not land on a member")
             inner.value()
+            prev_end = inner.pos
         inner.skip_ws()
         if inner.pos != len(inner.data):
             raise _Refuse("unparsed data in object stream")
+        return nums
+
+
+def _check_xref_stream(scan: _Scan, dic: dict, data: bytes) -> None:
+    w, size, index = dic.get("W"), dic.get("Size"), dic.get("Index", None)
+    ints = lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    if not (isinstance(w, list) and len(w) == 3 and all(ints(x) and x <= 8 for x in w)
+            and ints(size)):
+        raise _Refuse("malformed xref stream")
+    if index is None:
+        index = [0, size]
+    if not (isinstance(index, list) and len(index) % 2 == 0 and all(ints(x) for x in index)):
+        raise _Refuse("malformed xref stream")
+    width = sum(w)
+    total = sum(index[1::2])
+    if width == 0 or total * width != len(data):
+        raise _Refuse("xref stream entries do not match its data")
+    pos = 0
+    for first, count in zip(index[0::2], index[1::2], strict=True):
+        for i in range(count):
+            row = data[pos:pos + width]
+            pos += width
+            f = [int.from_bytes(row[a:b], "big") for a, b in
+                 ((0, w[0]), (w[0], w[0] + w[1]), (w[0] + w[1], width))]
+            kind = f[0] if w[0] else 1
+            num = first + i
+            if kind == 0:
+                continue
+            if kind == 1:
+                if f[1] not in scan.objects.get((num, f[2]), ()):
+                    raise _Refuse("xref stream entry does not land on its object")
+            elif kind == 2:
+                members = scan.objstms.get(f[1])
+                if members is None or f[2] >= len(members) or members[f[2]] != num:
+                    raise _Refuse("xref stream entry does not match its object stream member")
+            else:
+                raise _Refuse("xref stream entry of unknown type")
+
+
+def _check_offsets(scan: _Scan) -> None:
+    for num, off, gen in scan.xref_entries:
+        if off not in scan.objects.get((num, gen), ()):
+            raise _Refuse("xref entry does not land on its object")
+    for dic, data in scan.xref_streams:
+        _check_xref_stream(scan, dic, data)
+    for off in scan.startxrefs:
+        if off not in scan.xref_offsets:
+            raise _Refuse("startxref does not land on a cross-reference section")
+    for prev in scan.prevs:
+        if not isinstance(prev, int) or isinstance(prev, bool) or prev not in scan.xref_offsets:
+            raise _Refuse("/Prev does not land on a cross-reference section")
 
 
 def pdf_refusal(data: bytes) -> str | None:
@@ -292,8 +402,10 @@ def pdf_refusal(data: bytes) -> str | None:
     if not data.startswith(b"%PDF-"):
         return "not a PDF file"
     scan = _Scan()
+    scan.note_names(data)  # whole raw file, independent of the parser below
     try:
         _Parser(data, scan).document()
+        _check_offsets(scan)
     except _Refuse as exc:
         return str(exc)
     except (ValueError, IndexError, RecursionError, UnicodeError, zlib.error):
