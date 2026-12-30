@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report suspected vulnerabilities privately to **[SECURITY CONTACT]**.
+Please report suspected vulnerabilities privately to **defenstack@gmail.com**.
 Do not open public issues for security problems. Do not include real state
 financial data in reports.
 
