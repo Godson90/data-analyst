@@ -262,12 +262,15 @@ export const postIndependence = async (id: string, statement: string, partiesChe
   });
 
 /** The raw export zip response (the caller streams it on); throws ApiError for any non-2xx answer. */
-export async function fetchExport(id: string): Promise<Response> {
-  const path = casePath(id, "/export");
+export type ExportFormat = "pdf" | "zip";
+
+/** The case export: the workpaper PDF, or the evidence bundle zip (manifest, hashes, audit excerpt). */
+export async function fetchExport(id: string, format: ExportFormat = "zip"): Promise<Response> {
+  const path = casePath(id, "/export") + (format === "pdf" ? "?format=pdf" : "");
   const session = await getSession();
   if (!session) throw new ApiError(401);
   const res = await fetch(`${session.apiBase.replace(/\/+$/, "")}${path}`, {
-    headers: { Authorization: `Bearer ${session.token}`, Accept: "application/zip" },
+    headers: { Authorization: `Bearer ${session.token}`, Accept: format === "pdf" ? "application/pdf" : "application/zip" },
     cache: "no-store",
   });
   if (!res.ok) throw await apiError(res);

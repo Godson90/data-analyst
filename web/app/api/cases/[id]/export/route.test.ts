@@ -10,7 +10,8 @@ import { ApiError } from "@/lib/api";
 import { GET } from "./route";
 
 const ID = "a".repeat(64);
-const call = () => GET(new Request(`http://x/api/cases/${ID}/export`), { params: Promise.resolve({ id: ID }) });
+const call = (query = "") =>
+  GET(new Request(`http://x/api/cases/${ID}/export${query}`), { params: Promise.resolve({ id: ID }) });
 
 beforeEach(() => vi.clearAllMocks());
 
@@ -25,7 +26,28 @@ describe("GET /api/cases/[id]/export", () => {
     expect(res.headers.get("Content-Disposition")).toBe('attachment; filename="case-aaaaaaaaaaaa-20261229T101500Z.zip"');
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
     expect(await res.text()).toBe("PK");
-    expect(api.fetchExport).toHaveBeenCalledWith(ID);
+    expect(api.fetchExport).toHaveBeenCalledWith(ID, "zip");
+  });
+
+  it("streams the workpaper PDF with ?format=pdf", async () => {
+    api.fetchExport.mockResolvedValue(
+      new Response("%PDF", { headers: { "Content-Disposition": 'attachment; filename="case-aaaaaaaaaaaa-20261229T101500Z.pdf"' } }),
+    );
+    const res = await call("?format=pdf");
+    expect(res.headers.get("Content-Type")).toBe("application/pdf");
+    expect(res.headers.get("Content-Disposition")).toBe('attachment; filename="case-aaaaaaaaaaaa-20261229T101500Z.pdf"');
+    expect(api.fetchExport).toHaveBeenCalledWith(ID, "pdf");
+  });
+
+  it("does not pass a zip filename off as the PDF, and refuses other formats without calling the API", async () => {
+    api.fetchExport.mockResolvedValue(
+      new Response("%PDF", { headers: { "Content-Disposition": 'attachment; filename="case-aaaaaaaaaaaa-20261229T101500Z.zip"' } }),
+    );
+    expect((await call("?format=pdf")).headers.get("Content-Disposition")).toBe('attachment; filename="case-export.pdf"');
+    api.fetchExport.mockClear();
+    const res = await call("?format=docx");
+    expect(res.status).toBe(422);
+    expect(api.fetchExport).not.toHaveBeenCalled();
   });
 
   it("falls back to a fixed filename when the API's is not the expected shape", async () => {

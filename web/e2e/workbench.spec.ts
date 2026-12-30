@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 
 import {
+  actWithReason,
   answerIndependence,
   expect,
   openFirstOpenCase,
@@ -22,8 +24,7 @@ test("auditor sees greeting, KPIs and only own cases", async ({ page }) => {
 
 test("auditor confirms a case with undo window", async ({ page }) => {
   await openFirstOpenCase(page);
-  const toast = page.locator("[data-sonner-toast]").first();
-  await pressUntil(page, "c", toast);
+  const toast = await actWithReason(page, "c");
   await expect(toast).toContainText("Confirmed");
   await expect(toast.getByRole("button", { name: "Undo" })).toBeVisible();
   await answerIndependence(page); // the first change to a case asks for the statement, then resends
@@ -33,8 +34,7 @@ test("auditor confirms a case with undo window", async ({ page }) => {
 
 test("undo cancels the action", async ({ page }) => {
   await openFirstOpenCase(page);
-  const toast = page.locator("[data-sonner-toast]").first();
-  await pressUntil(page, "f", toast);
+  const toast = await actWithReason(page, "f");
   await expect(toast).toContainText("Marked for follow-up");
   await toast.getByRole("button", { name: "Undo" }).click();
   await page.waitForTimeout(6_000); // past what would have been the send
@@ -73,7 +73,7 @@ async function approveReferral(page: import("@playwright/test").Page, reason: st
 test("two-person rule visible", async ({ page }) => {
   await switchUser(page, "supervisor-1");
   const path = await openFirstOpenCase(page, { path: "/cases" });
-  await pressUntil(page, "c", page.locator("[data-sonner-toast]").first());
+  await actWithReason(page, "c");
   await answerIndependence(page);
   await reloadAfterUndoWindow(page);
   await expect(statePill(page, "Confirmed")).toBeVisible();
@@ -96,7 +96,7 @@ test("two-person rule visible", async ({ page }) => {
 
 test("referral needs two distinct supervisors", async ({ page }) => {
   const path = await openFirstOpenCase(page);
-  await pressUntil(page, "c", page.locator("[data-sonner-toast]").first());
+  await actWithReason(page, "c");
   await answerIndependence(page);
   await reloadAfterUndoWindow(page);
   await expect(statePill(page, "Confirmed")).toBeVisible();
@@ -161,8 +161,7 @@ test("navigating away sends a pending action at once", async ({ page }) => {
     void d.dismiss();
   });
   const path = await openFirstOpenCase(page);
-  const toast = page.locator("[data-sonner-toast]").first();
-  await pressUntil(page, "c", toast);
+  const toast = await actWithReason(page, "c");
   await expect(toast).toContainText("Confirmed");
   await page.getByRole("link", { name: "Dashboard" }).locator("visible=true").first().click();
   await page.waitForURL((u) => u.pathname === "/");
@@ -183,8 +182,7 @@ test("audit log shows chain verified for supervisor", async ({ page }) => {
 test("audit log defaults to Changes and All reveals reads", async ({ page }) => {
   await switchUser(page, "supervisor-1");
   await openFirstOpenCase(page, { path: "/cases" });
-  const toast = page.locator("[data-sonner-toast]").first();
-  await pressUntil(page, "c", toast);
+  await actWithReason(page, "c");
   await answerIndependence(page);
   await reloadAfterUndoWindow(page);
   await page.goto("/audit");
@@ -238,14 +236,22 @@ test("reviewer verifies a claim, edits the workpaper and exports the case", asyn
   await expect(page.getByText(/^Version 1 · /)).toBeVisible();
   await expect(page.getByText("+Reviewer: tied payment to remittance.")).toBeVisible();
 
-  // Export downloads a zip through the same-origin route.
-  const download = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Export workpaper" }).click();
+  // Export downloads the workpaper PDF, and the evidence bundle zip, through the same-origin route.
+  let download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export workpaper (PDF)" }).click();
+  const pdf = await download;
+  expect(pdf.suggestedFilename()).toMatch(/^case-[0-9a-f]{12}-\d{8}T\d{6}Z\.pdf$/);
+  expect(readFileSync((await pdf.path())!).subarray(0, 5).toString()).toBe("%PDF-");
+  download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Evidence bundle (.zip)" }).click();
   expect((await download).suggestedFilename()).toMatch(/^case-[0-9a-f]{12}-\d{8}T\d{6}Z\.zip$/);
 
   // Leave the case out of "Open": its statement is recorded now, so later tests that take the
   // first open case and expect the independence dialog would not see one.
   await page.getByRole("button", { name: /^Follow-up/ }).click();
+  const followUp = page.getByRole("dialog", { name: "Mark for follow-up" });
+  await followUp.getByLabel("Reason").fill("Awaiting the vendor's remittance copy");
+  await followUp.getByRole("button", { name: "Mark for follow-up" }).click();
   await reloadAfterUndoWindow(page);
   await expect(statePill(page, "Needs follow up")).toBeVisible();
 });

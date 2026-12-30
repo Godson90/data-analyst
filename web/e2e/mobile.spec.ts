@@ -54,6 +54,9 @@ test("mobile: auditor confirms a case from the pinned action bar", async ({ page
   const confirm = page.getByRole("button", { name: /^Confirm/ });
   await expect(confirm).toBeInViewport();
   await confirm.click();
+  const dialog = page.getByRole("dialog", { name: "Confirm potential exception" });
+  await dialog.getByLabel("Reason").fill("Evidence reviewed; the duplicate payment is supported by the records");
+  await dialog.getByRole("button", { name: "Confirm potential exception" }).click();
   await expect(page.locator("[data-sonner-toast]").first()).toContainText("Confirmed");
   await answerIndependence(page); // the first change to a case asks for the statement, then resends
   await page.waitForTimeout(UNDO_WINDOW_MS);

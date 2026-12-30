@@ -300,3 +300,82 @@ def test_export_audited_once_with_manifest_hash(eclient, auth, audit, case_ids, 
     assert recs[0]["detail"] == {
         "outcome": 200, "manifest_sha256": hashlib.sha256(z.read("manifest.json")).hexdigest()}
     assert audit.verify()[0]
+
+
+# --- Standalone PDF (``?format=pdf``) ---------------------------------------------------------
+
+def _pdf(client, case, headers):
+    return client.get(f"/cases/{case}/export", params={"format": "pdf"}, headers=headers)
+
+
+def _pdf_text(data: bytes) -> str:
+    assert b"/Filter" not in data, "scan assumes uncompressed content streams"
+    streams = re.findall(rb"stream\n(.*?)\nendstream", data, re.DOTALL)
+    assert streams
+    runs = re.findall(rb"\((.*?)\) Tj", b"\n".join(streams), re.DOTALL)
+    return "\n".join(r.replace(b"\\(", b"(").replace(b"\\)", b")").decode("cp1252") for r in runs)
+
+
+def _set_tie_out(pool, case_id, tie_out):
+    with pool.connection() as conn:
+        eid = conn.execute("SELECT extract_id FROM cases WHERE case_id = %s",
+                           (case_id,)).fetchone()["extract_id"]
+        conn.execute("UPDATE data_extracts SET tie_out = %s WHERE extract_id = %s",
+                     (Jsonb(tie_out), eid))
+
+
+def test_pdf_export_is_a_standalone_pdf_with_cover_and_labels(eclient, auth, case_ids, run_id,
+                                                               clean_db):
+    _set_tie_out(clean_db, case_ids["a1"], {"src_payments": {"ok": True}, "src_vendors": {"ok": True}})
+    r = _pdf(eclient, case_ids["a1"], auth("auditor-1", "auditor"))
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"] == "application/pdf"
+    assert re.fullmatch(
+        rf'attachment; filename="case-{case_ids["a1"][:12]}-\d{{8}}T\d{{6}}Z\.pdf"',
+        r.headers["content-disposition"])
+    assert r.content.startswith(b"%PDF-1.4")
+    text = _pdf_text(r.content)
+    assert "potential exception, requires verification" in text
+    assert f"Case: {case_ids['a1']}" in text
+    assert "Control totals: tied out (2 tables)" in text
+    assert "not findings of" in text  # the "anomalies, not findings of wrongdoing" banner
+    assert "AI-drafted, verify before relying" in text
+    assert "fraud" not in text.lower()
+
+
+def test_pdf_cover_says_when_totals_did_not_tie_out(eclient, auth, case_ids, run_id, clean_db):
+    _set_tie_out(clean_db, case_ids["a1"], {"src_payments": {"ok": True}, "src_vendors": {"ok": False}})
+    text = _pdf_text(_pdf(eclient, case_ids["a1"], auth("auditor-1", "auditor")).content)
+    assert "Control totals: did not tie out" in text
+
+
+def test_pdf_export_scrubs_bank_numbers(eclient, auth, case_ids, run_id):
+    from common.masking import _LONG_DIGITS
+
+    h = auth("auditor-1", "auditor")
+    _edit(eclient, case_ids["a1"], h, f"## Summary\n\n- Vendor account {BANK2} noted.\n")
+    text = _pdf_text(_pdf(eclient, case_ids["a1"], h).content)
+    assert BANK2 not in text
+    assert not _LONG_DIGITS.findall(text)
+
+
+def test_pdf_export_audited_with_its_hash(eclient, auth, audit, case_ids, run_id):
+    r = _pdf(eclient, case_ids["a1"], auth("s-1", "supervisor"))
+    recs = [x for x in audit.read(limit=200) if x["action"] == "case_exported"]
+    assert len(recs) == 1
+    assert recs[0]["detail"] == {
+        "outcome": 200, "format": "pdf", "pdf_sha256": hashlib.sha256(r.content).hexdigest()}
+    assert audit.verify()[0]
+
+
+def test_pdf_export_same_role_rules_as_the_bundle(eclient, auth, case_ids, run_id):
+    a1 = case_ids["a1"]
+    assert _pdf(eclient, a1, auth("auditor-2", "auditor")).status_code == 404
+    assert _pdf(eclient, a1, auth("o-1", "oversight")).status_code == 403
+    assert eclient.get(f"/cases/{a1}/export", params={"format": "pdf"}).status_code == 401
+
+
+def test_unknown_export_format_refused(eclient, auth, case_ids, run_id):
+    r = eclient.get(f"/cases/{case_ids['a1']}/export", params={"format": "docx"},
+                    headers=auth("auditor-1", "auditor"))
+    assert r.status_code == 422

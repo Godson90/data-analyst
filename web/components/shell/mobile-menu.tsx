@@ -2,7 +2,6 @@
 
 import { useTransition } from "react";
 import { CheckIcon, MoonIcon, MoreHorizontalIcon, SunIcon } from "lucide-react";
-import { useTheme } from "next-themes";
 import { switchDevUser } from "@/app/actions";
 import { Button } from "@/components/ui/button";
 import {
@@ -15,15 +14,15 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { DevUserOption } from "./dev-user-switcher";
+import { useThemeSwitch } from "./use-theme-switch";
 
 /**
  * Below sm the header keeps only the sidebar trigger, search and this menu: the theme
  * toggle and (in dev) the user switcher live behind "⋯" so the bar can never overflow.
  */
 export function MobileMenu({ devUsers, current }: { devUsers: DevUserOption[] | null; current: string | null }) {
-  const { resolvedTheme, setTheme } = useTheme();
+  const { next, toggle } = useThemeSwitch();
   const [pending, start] = useTransition();
-  const next = resolvedTheme === "light" ? "dark" : "light";
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -33,7 +32,7 @@ export function MobileMenu({ devUsers, current }: { devUsers: DevUserOption[] | 
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-64">
         <DropdownMenuGroup>
-          <DropdownMenuItem className="min-h-11" onClick={() => setTheme(next)}>
+          <DropdownMenuItem className="min-h-11" onClick={toggle}>
             {next === "dark" ? <MoonIcon aria-hidden /> : <SunIcon aria-hidden />}
             Switch to {next} theme
           </DropdownMenuItem>

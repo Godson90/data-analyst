@@ -31,7 +31,13 @@ def test_dev_tokens_never_writes_private_key(tmp_path, capsys):
 def test_make_users_default_is_dev_users():
     from scripts.dev_tokens import make_users
 
-    assert make_users(4) == DEV_USERS
+    assert make_users() == DEV_USERS
+
+
+def test_dev_users_allow_two_signoffs_besides_a_confirming_supervisor():
+    supervisors = [u for u, info in DEV_USERS.items() if info["roles"] == ["supervisor"]]
+    assert len(supervisors) >= 3
+    assert any(info["roles"] == ["qa"] for info in DEV_USERS.values())
 
 
 def test_make_users_300_split():
