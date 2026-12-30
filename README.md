@@ -65,7 +65,15 @@ APP_ENV=dev DEV_INPUT_DIR=out/synth DEV_JWT_PUBLIC_KEY="$(cat out/dev/dev_public
   DEV_USERS="$(cat out/dev/users.json)" .venv/bin/uvicorn api.main:dev_app --factory --port 8000 --workers 2
 # 5. the web app
 APP_ENV=dev API_BASE_URL=http://127.0.0.1:8000 DEV_TOKENS="$(cat out/dev/tokens.json)" npm run dev
+# 6. the dossier worker: drafts dossiers and scans the audit chain. The scripted model is free and
+#    needs no model endpoint; use MODEL_PROVIDER=foundry for the real model (billed).
+APP_ENV=dev MODEL_PROVIDER=scripted AGENT_TOOLS=inprocess AUDIT_FULL_VERIFY_SECONDS=300 \
+  .venv/bin/python -m agents.worker --url "$DATABASE_URL"
 ```
+
+The dev users are two auditors, three supervisors and one QA reviewer. A referral needs two
+sign-offs from supervisors other than the one who confirmed the case, so a supervisor-confirmed
+case needs the third supervisor.
 
 Tokens last 8 hours; rerun step 3 and restart both servers to refresh them. To start over with empty data:
 `APP_ENV=dev .venv/bin/python -m db.reset --url "$DATABASE_URL"`. Cases are

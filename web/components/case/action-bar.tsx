@@ -23,13 +23,22 @@ const TRANSITIONS: Partial<Record<CaseState, CaseState[]>> = {
   needs_follow_up: ["confirmed", "not_an_exception"],
 };
 
-const CONFIRM: PendingAction = { kind: "disposition", state: "confirmed", reason: "Confirmed", label: "Confirmed" };
-const FOLLOW_UP: PendingAction = {
+export const CONFIRM_REQUIRED = "A reason is required to confirm a potential exception";
+export const FOLLOW_UP_REQUIRED = "A reason is required to mark a case for follow-up";
+
+/** The auditor types the reason; it goes on the audit record. */
+const confirmAction = (reason: string): PendingAction => ({
+  kind: "disposition",
+  state: "confirmed",
+  reason,
+  label: "Confirmed",
+});
+const followUpAction = (reason: string): PendingAction => ({
   kind: "disposition",
   state: "needs_follow_up",
-  reason: "Marked for follow-up",
+  reason,
   label: "Marked for follow-up",
-};
+});
 
 /** Touch targets: at least 44px tall below sm. */
 const TOUCH = "max-sm:min-h-11 max-sm:flex-1";
@@ -53,13 +62,17 @@ function referralBlock(c: CaseDetail, me: Me, verifiers: string[]): string | nul
   return null;
 }
 
-const FILENAME_RE = /filename="([A-Za-z0-9._-]+\.zip)"/;
+const FILENAME_RE = /filename="([A-Za-z0-9._-]+\.(?:zip|pdf))"/;
 
-/** Download the case's export zip through the same-origin route (the API token stays server-side). */
-async function downloadExport(caseId: string) {
+/**
+ * Download the case export through the same-origin route (the API token stays server-side): the
+ * workpaper PDF, or the evidence bundle zip with the manifest, hashes and audit excerpt.
+ */
+async function downloadExport(caseId: string, format: "pdf" | "zip") {
   let res: Response;
   try {
-    res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/export`, { cache: "no-store" });
+    const query = format === "pdf" ? "?format=pdf" : "";
+    res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/export${query}`, { cache: "no-store" });
   } catch {
     toast.error(EXPORT_FAILED);
     return;
@@ -70,7 +83,7 @@ async function downloadExport(caseId: string) {
     toast.error(typeof detail === "string" ? detail : EXPORT_FAILED);
     return;
   }
-  const name = FILENAME_RE.exec(res.headers.get("Content-Disposition") ?? "")?.[1] ?? "case-export.zip";
+  const name = FILENAME_RE.exec(res.headers.get("Content-Disposition") ?? "")?.[1] ?? `case-export.${format}`;
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement("a");
   a.href = url;
@@ -101,6 +114,8 @@ export function ActionBar({
   onAction: (action: PendingAction) => void;
 }) {
   const [dismissing, setDismissing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [followingUp, setFollowingUp] = useState(false);
   const [referring, setReferring] = useState(false);
   const [exporting, setExporting] = useState(false);
   const blockedId = useId();
@@ -122,23 +137,29 @@ export function ActionBar({
   const canExport =
     hasDossier && (supervisor || me.roles.includes("qa") || (me.roles.includes("auditor") && c.assignees.includes(me.user_id)));
 
-  const keys = useRef({ canConfirm, canDismiss, canFollowUp, dismissing, referring, onAction, parties });
+  const dialogOpen = dismissing || referring || confirming || followingUp;
+  const keys = useRef({ canConfirm, canDismiss, canFollowUp, dialogOpen });
   useEffect(() => {
-    keys.current = { canConfirm, canDismiss, canFollowUp, dismissing, referring, onAction, parties };
+    keys.current = { canConfirm, canDismiss, canFollowUp, dialogOpen };
   });
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const k = keys.current;
-      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || k.dismissing || k.referring || isTyping(e.target)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || k.dialogOpen || isTyping(e.target)) return;
       // Not while a menu (e.g. Reassign) or a dialog (e.g. the "?" help) has the keys. The dismiss
       // dialog is covered by `dismissing` above and keeps its own typing.
       if (e.target instanceof Element && e.target.closest('[role="menu"], [role="dialog"], [role="alertdialog"]')) return;
       const pressed = e.key.toLowerCase();
-      if (pressed === "c" && k.canConfirm) k.onAction({ ...CONFIRM, partiesRequired: k.parties });
-      else if (pressed === "f" && k.canFollowUp) k.onAction({ ...FOLLOW_UP, partiesRequired: k.parties });
-      else if (pressed === "d" && k.canDismiss) {
-        e.preventDefault(); // keep the "d" out of the reason box that opens
+      // Each opens its reason box; preventDefault keeps the letter out of the box that opens.
+      if (pressed === "c" && k.canConfirm) {
+        e.preventDefault();
+        setConfirming(true);
+      } else if (pressed === "f" && k.canFollowUp) {
+        e.preventDefault();
+        setFollowingUp(true);
+      } else if (pressed === "d" && k.canDismiss) {
+        e.preventDefault();
         setDismissing(true);
       }
     }
@@ -160,7 +181,7 @@ export function ActionBar({
         />
       )}
       {canFollowUp && (
-        <Button variant="outline" className={TOUCH} onClick={() => act(FOLLOW_UP)} aria-keyshortcuts="F">
+        <Button variant="outline" className={TOUCH} onClick={() => setFollowingUp(true)} aria-keyshortcuts="F">
           Follow-up <Kbd>F</Kbd>
         </Button>
       )}
@@ -170,26 +191,43 @@ export function ActionBar({
         </Button>
       )}
       {canConfirm && (
-        <Button className={TOUCH} onClick={() => act(CONFIRM)} aria-keyshortcuts="C">
+        <Button className={TOUCH} onClick={() => setConfirming(true)} aria-keyshortcuts="C">
           Confirm <Kbd>C</Kbd>
         </Button>
       )}
       {canExport && (
-        <Button
-          variant="outline"
-          className={TOUCH}
-          disabled={exporting}
-          onClick={async () => {
-            setExporting(true);
-            try {
-              await downloadExport(c.case_id);
-            } finally {
-              setExporting(false);
-            }
-          }}
-        >
-          Export workpaper
-        </Button>
+        <>
+          <Button
+            variant="outline"
+            className={TOUCH}
+            disabled={exporting}
+            onClick={async () => {
+              setExporting(true);
+              try {
+                await downloadExport(c.case_id, "pdf");
+              } finally {
+                setExporting(false);
+              }
+            }}
+          >
+            Export workpaper (PDF)
+          </Button>
+          <Button
+            variant="ghost"
+            className={TOUCH}
+            disabled={exporting}
+            onClick={async () => {
+              setExporting(true);
+              try {
+                await downloadExport(c.case_id, "zip");
+              } finally {
+                setExporting(false);
+              }
+            }}
+          >
+            Evidence bundle (.zip)
+          </Button>
+        </>
       )}
       {canRefer && (
         <span className="inline-flex flex-wrap items-center gap-2 max-sm:flex-1">
@@ -241,6 +279,26 @@ export function ActionBar({
               label: awaitingSecond ? "Referral approved" : "Referral approved (first sign-off)",
             })
           }
+        />
+      )}
+      {canConfirm && (
+        <DismissDialog
+          open={confirming}
+          onOpenChange={setConfirming}
+          title="Confirm potential exception"
+          description="Record the basis for confirming this flag. The reason goes on the audit record."
+          required={CONFIRM_REQUIRED}
+          onSubmit={(reason) => act(confirmAction(reason))}
+        />
+      )}
+      {canFollowUp && (
+        <DismissDialog
+          open={followingUp}
+          onOpenChange={setFollowingUp}
+          title="Mark for follow-up"
+          description="Record what still needs to be checked. The reason goes on the audit record."
+          required={FOLLOW_UP_REQUIRED}
+          onSubmit={(reason) => act(followUpAction(reason))}
         />
       )}
       {canDismiss && (

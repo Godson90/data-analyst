@@ -131,4 +131,12 @@ describe("api client", () => {
     expect(f.mock.calls[0][1].headers).toMatchObject({ Authorization: "Bearer tok", Accept: "application/zip" });
     await expect(fetchExport("bad")).rejects.toMatchObject({ status: 404 });
   });
+
+  it("fetchExport asks for the PDF with ?format=pdf", async () => {
+    const f = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    vi.stubGlobal("fetch", f);
+    await fetchExport(id, "pdf");
+    expect(f.mock.calls[0][0]).toBe(`http://api/cases/${id}/export?format=pdf`);
+    expect(f.mock.calls[0][1].headers).toMatchObject({ Accept: "application/pdf" });
+  });
 });

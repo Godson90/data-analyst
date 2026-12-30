@@ -25,6 +25,10 @@ DEV_USERS = {
     "auditor-2": {"display_name": "Sam Okafor", "roles": ["auditor"]},
     "supervisor-1": {"display_name": "Priya Nair", "roles": ["supervisor"]},
     "supervisor-2": {"display_name": "Lee Chen", "roles": ["supervisor"]},
+    # A third supervisor, so a referral confirmed by a supervisor can still get two sign-offs
+    # from supervisors other than the one who confirmed it.
+    "supervisor-3": {"display_name": "Morgan Ellis", "roles": ["supervisor"]},
+    "qa-1": {"display_name": "Jordan Blake", "roles": ["qa"]},
 }
 
 
@@ -32,13 +36,13 @@ _FIRST = ("Alex", "Blake", "Casey", "Drew", "Emery", "Finley", "Gray", "Harper",
 _LAST = ("Adler", "Brooks", "Cole", "Dunn", "Ellis", "Frost", "Grant", "Hayes", "Ivers", "Joyce")
 
 
-def make_users(n: int = 4) -> dict[str, dict]:
-    """The dev users: ``DEV_USERS`` for ``n == 4``, else ``n`` generated users.
+def make_users(n: int | None = None) -> dict[str, dict]:
+    """The dev users: ``DEV_USERS`` when ``n`` is None, else ``n`` generated users.
 
     ``round(0.8n)`` auditors, ``round(0.13n)`` supervisors, the rest oversight; ids are
     ``auditor-001``, ``supervisor-001``, ``oversight-001`` ...; names are deterministic.
     """
-    if n == 4:
+    if n is None:
         return DEV_USERS
     if n < 1:
         raise ValueError("n must be at least 1")
@@ -58,7 +62,8 @@ def make_users(n: int = 4) -> dict[str, dict]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Write dev tokens, public key and users.")
     ap.add_argument("--out", default="out/dev")
-    ap.add_argument("--users", type=int, default=4, help="number of dev users (default 4)")
+    ap.add_argument("--users", type=int, default=None,
+                    help="number of generated dev users (default: the named DEV_USERS)")
     args = ap.parse_args(argv)
     users = make_users(args.users)
     out = Path(args.out)

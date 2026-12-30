@@ -132,6 +132,26 @@ export async function pressUntil(page: Page, key: string, expected: Locator) {
   }).toPass({ timeout: 15_000 });
 }
 
+const REASON_DIALOGS = {
+  c: { title: "Confirm potential exception", reason: "Evidence reviewed; the duplicate payment is supported by the records" },
+  f: { title: "Mark for follow-up", reason: "Awaiting the vendor's remittance copy" },
+} as const;
+
+/**
+ * Confirm (C) or mark for follow-up (F) with a typed reason: press the shortcut until its reason box
+ * opens, type the reason and submit. Returns the undo toast that then shows.
+ */
+export async function actWithReason(page: Page, key: "c" | "f", reason?: string) {
+  const { title, reason: fallback } = REASON_DIALOGS[key];
+  const dialog = page.getByRole("dialog", { name: title });
+  await pressUntil(page, key, dialog);
+  await dialog.getByLabel("Reason").fill(reason ?? fallback);
+  await dialog.getByRole("button", { name: title }).click();
+  const toast = page.locator("[data-sonner-toast]").first();
+  await expect(toast).toBeVisible();
+  return toast;
+}
+
 /**
  * Answer the independence dialog that opens on the first change a user makes to a case (the API
  * answers 409 until a statement is recorded; the action is then sent again). Parties are always

@@ -1,5 +1,6 @@
-"""Case workpaper export bundle: one zip with the workpaper (markdown and PDF), the case,
-review and evidence files, an audit excerpt and a manifest of SHA-256 hashes.
+"""Case workpaper export: the workpaper as a standalone PDF (``?format=pdf``), or the evidence
+bundle, one zip with the workpaper (markdown and PDF), the case, review and evidence files, an
+audit excerpt and a manifest of SHA-256 hashes. Both are audited as ``case_exported``.
 
 The workpaper is labelled by the exporter, by comparing the current text with the immutable AI
 draft section by section, so the label cannot be removed by editing. Account, routing and phone
@@ -15,7 +16,7 @@ import textwrap
 import zipfile
 from datetime import UTC, datetime
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
 
@@ -188,14 +189,71 @@ def _masked_record(record: dict) -> dict:
     return {**masked, "masked": True} if masked != plain else masked
 
 
+def workpaper_markdown(pool, dossier: dict, view: dict | None = None) -> str:
+    """The labelled, scrubbed workpaper: each section marked AI-drafted or Auditor-edited by
+    comparison with the immutable draft, then the claims not relied on."""
+    if view is None:
+        view = review.workpaper_view(pool, dossier["run_id"], dossier["workpaper_md"])
+    md = label_sections(view["ai_draft"], view["current"]).rstrip("\n") + "\n\n"
+    md += not_relied_section(dossier["sections"])
+    return scrub_text(md)
+
+
+def _money(value) -> str:
+    try:
+        return f"${float(value):,.2f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def pdf_cover(case_body: dict, *, verified: bool, now: datetime) -> str:
+    """A header for the standalone PDF: what the case is, where its data came from, and how to
+    read the document. Values are scrubbed by the caller with the rest of the text."""
+    extract = case_body.get("extract") or {}
+    tie = extract.get("tie_out")
+    # tie_out is per table: {"src_payments": {"expected": ..., "loaded": ..., "ok": bool}, ...}
+    if not isinstance(tie, dict) or not tie:
+        tie_text = "not recorded"
+    elif all(isinstance(t, dict) and t.get("ok") is True for t in tie.values()):
+        tie_text = f"tied out ({len(tie)} tables)"
+    else:
+        tie_text = "did not tie out"
+    state = str(case_body.get("state", "")).replace("_", " ")
+    lines = [
+        "# Case workpaper — potential exception, requires verification",
+        "",
+        f"Case: {case_body.get('case_id', '')}",
+        f"Rule: {case_body.get('rule_id', '')} (version {case_body.get('rule_version', '')})",
+        f"Entity: {case_body.get('vendor_name') or case_body.get('entity_key', '')}",
+        f"Amount at risk: {_money(case_body.get('amount_at_risk'))}",
+        f"State: {state}",
+        f"Source extract: {extract.get('id', 'not recorded')}",
+        f"Control totals: {tie_text}",
+        f"Audit log chain: {'verified' if verified else 'NOT verified'} at {now.isoformat()}",
+        f"Generated: {now.isoformat()}",
+        "",
+        ("Flags are anomalies that require auditor verification. They are not findings of "
+          "wrongdoing. Sections marked AI-drafted have not been edited by an auditor; verify "
+         "them before relying on them. The full evidence bundle (zip) carries the audit excerpt, "
+         "the evidence index and SHA-256 hashes of every file."),
+        "",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def build_pdf(*, pool, audit, case_body: dict, dossier: dict, now: datetime) -> bytes:
+    """The standalone workpaper PDF: the cover, then the labelled workpaper."""
+    verified, _ = audit.status()
+    md = scrub_text(pdf_cover(case_body, verified=verified, now=now)) + workpaper_markdown(pool, dossier)
+    return render_pdf(md)
+
+
 def build_bundle(*, pool, audit, case, case_body: dict, evidence, dossier: dict,
                  now: datetime) -> tuple[bytes, str]:
     """The zip bytes and the SHA-256 of its manifest."""
     case_id, run_id = case.case_id, dossier["run_id"]
     view = review.workpaper_view(pool, run_id, dossier["workpaper_md"])
-    md = label_sections(view["ai_draft"], view["current"]).rstrip("\n") + "\n\n"
-    md += not_relied_section(dossier["sections"])
-    md = scrub_text(md)
+    md = workpaper_markdown(pool, dossier, view)
 
     state = review.review_state(pool, case_id)
     case_file = {k: v for k, v in case_body.items() if k not in ("review_notes", "independence")}
@@ -250,7 +308,10 @@ def register(app: FastAPI, *, store, pool, audit, evidence, caller, respond, for
     """Add the route. The other arguments are create_app's helpers and constants."""
 
     @app.get("/cases/{case_id}/export")
-    def export_case(case_id: str, p: caller):
+    def export_case(case_id: str, p: caller, fmt: str = Query("zip", alias="format")):
+        if fmt not in ("zip", "pdf"):
+            return respond(p, "export_case", case_id, 422,
+                           {"detail": "format must be zip or pdf"})
         if not p.roles & roles:
             return forbidden(p, "export_case", case_id)
         case = store.get(case_id)
@@ -262,6 +323,19 @@ def register(app: FastAPI, *, store, pool, audit, evidence, caller, respond, for
         if dossier is None:
             return respond(p, "export_case", case_id, 404, {"detail": "No dossier for this case"})
         now = datetime.now(UTC).replace(microsecond=0)
+        stamp = now.strftime('%Y%m%dT%H%M%SZ')
+        if fmt == "pdf":
+            try:
+                pdf = build_pdf(pool=pool, audit=audit, case_body=case_body(case),
+                                dossier=dossier, now=now)
+                audit.append(p.user_id, "case_exported", audit_target(case_id),
+                             {"outcome": 200, "format": "pdf",
+                              "pdf_sha256": hashlib.sha256(pdf).hexdigest()})
+            except Exception:  # noqa: BLE001 - no PDF is released without its audit record
+                return internal_error()
+            name = f"case-{case_id[:12]}-{stamp}.pdf"
+            return Response(content=pdf, media_type="application/pdf",
+                            headers={"Content-Disposition": f'attachment; filename="{name}"'})
         try:
             data, manifest_sha = build_bundle(
                 pool=pool, audit=audit, case=case, case_body=case_body(case),
@@ -270,6 +344,6 @@ def register(app: FastAPI, *, store, pool, audit, evidence, caller, respond, for
                          {"outcome": 200, "manifest_sha256": manifest_sha})
         except Exception:  # noqa: BLE001 - no bundle is released without its audit record
             return internal_error()
-        name = f"case-{case_id[:12]}-{now.strftime('%Y%m%dT%H%M%SZ')}.zip"
+        name = f"case-{case_id[:12]}-{stamp}.zip"
         return Response(content=data, media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="{name}"'})

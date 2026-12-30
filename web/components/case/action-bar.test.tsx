@@ -8,6 +8,8 @@ import { toast } from "sonner";
 import {
   ActionBar,
   AWAITING_SECOND,
+  CONFIRM_REQUIRED,
+  FOLLOW_UP_REQUIRED,
   REFERRAL_BLOCKED,
   REFERRAL_FIRST_SIGNED,
   REFERRAL_NOTES_OPEN,
@@ -58,6 +60,49 @@ const users: UserInfo[] = [
 const button = (name: RegExp) => screen.queryByRole("button", { name });
 
 describe("<ActionBar>", () => {
+  it("Confirm asks for the auditor's own reason before acting", async () => {
+    const onAction = vi.fn();
+    render(<ActionBar case={makeCase()} me={auditor1} users={users} onAction={onAction} />);
+    await userEvent.click(button(/^Confirm/)!);
+    expect(onAction).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "Confirm potential exception" });
+    expect(within(dialog).getByText(CONFIRM_REQUIRED)).toBeTruthy();
+    const submit = within(dialog).getByRole("button", { name: "Confirm potential exception" });
+    expect((submit as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.type(within(dialog).getByRole("textbox"), "  Two payments share invoice 4471; vendor confirmed one copy  ");
+    await userEvent.click(submit);
+    expect(onAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "disposition",
+        state: "confirmed",
+        reason: "Two payments share invoice 4471; vendor confirmed one copy",
+        label: "Confirmed",
+      }),
+    );
+  });
+
+  it("Follow-up asks for the auditor's own reason before acting", async () => {
+    const onAction = vi.fn();
+    render(<ActionBar case={makeCase()} me={auditor1} users={users} onAction={onAction} />);
+    await userEvent.click(button(/^Follow-up/)!);
+    const dialog = screen.getByRole("dialog", { name: "Mark for follow-up" });
+    expect(within(dialog).getByText(FOLLOW_UP_REQUIRED)).toBeTruthy();
+    await userEvent.type(within(dialog).getByRole("textbox"), "Awaiting remittance copy from vendor");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Mark for follow-up" }));
+    expect(onAction).toHaveBeenCalledWith(
+      expect.objectContaining({ state: "needs_follow_up", reason: "Awaiting remittance copy from vendor" }),
+    );
+  });
+
+  it("the C and F shortcuts open the reason box and send nothing yet", async () => {
+    const onAction = vi.fn();
+    render(<ActionBar case={makeCase()} me={auditor1} users={users} onAction={onAction} />);
+    fireEvent.keyDown(window, { key: "c" });
+    expect(await screen.findByRole("dialog", { name: "Confirm potential exception" })).toBeTruthy();
+    expect(onAction).not.toHaveBeenCalled();
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+  });
+
   it("shows Confirm, Not an exception and Follow-up on an open case", () => {
     render(<ActionBar case={makeCase()} me={auditor1} users={users} onAction={vi.fn()} />);
     expect(button(/^Confirm/)).toBeTruthy();
@@ -160,19 +205,38 @@ describe("<ActionBar>", () => {
     expect(blockedText(/^Approve referral/)).toBe(REFERRAL_NOTES_OPEN);
   });
 
-  it("offers Export workpaper when there is a dossier and downloads through the same-origin route", async () => {
+  it("offers the workpaper PDF and the evidence bundle when there is a dossier, through the same-origin route", async () => {
     const f = vi.fn(async () => new Response(JSON.stringify({ detail: "No dossier for this case" }), { status: 404 }));
     vi.stubGlobal("fetch", f);
     render(<ActionBar case={makeCase()} me={auditor1} users={users} hasDossier onAction={vi.fn()} />);
-    await userEvent.click(button(/^Export workpaper/)!);
-    expect(f).toHaveBeenCalledWith(`/api/cases/${ID}/export`, expect.anything());
+    await userEvent.click(button(/^Export workpaper \(PDF\)/)!);
+    expect(f).toHaveBeenCalledWith(`/api/cases/${ID}/export?format=pdf`, expect.anything());
     expect(toast.error).toHaveBeenCalledWith("No dossier for this case");
+    await userEvent.click(button(/^Evidence bundle/)!);
+    expect(f).toHaveBeenLastCalledWith(`/api/cases/${ID}/export`, expect.anything());
     cleanup();
     render(<ActionBar case={makeCase()} me={auditor1} users={users} onAction={vi.fn()} />);
     expect(button(/^Export workpaper/)).toBeNull();
+    expect(button(/^Evidence bundle/)).toBeNull();
   });
 
-  it("saves the zip under the route's filename", async () => {
+  it("saves the PDF under the route's filename", async () => {
+    const res = new Response(new Blob(["%PDF-1.4"], { type: "application/pdf" }), {
+      headers: { "Content-Disposition": 'attachment; filename="case-aaaaaaaaaaaa-20261229T101500Z.pdf"' },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => res));
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:x"), revokeObjectURL: vi.fn() }));
+    const clicked: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      clicked.push(this.download);
+    });
+    render(<ActionBar case={makeCase()} me={auditor1} users={users} hasDossier onAction={vi.fn()} />);
+    await userEvent.click(button(/^Export workpaper \(PDF\)/)!);
+    await vi.waitFor(() => expect(clicked).toEqual(["case-aaaaaaaaaaaa-20261229T101500Z.pdf"]));
+    click.mockRestore();
+  });
+
+  it("saves the evidence bundle zip under the route's filename", async () => {
     const blob = new Blob(["PK"], { type: "application/zip" });
     const res = new Response(blob, { headers: { "Content-Disposition": 'attachment; filename="case-aaaaaaaaaaaa-20261229T101500Z.zip"' } });
     vi.stubGlobal("fetch", vi.fn(async () => res));
@@ -183,7 +247,7 @@ describe("<ActionBar>", () => {
       clicked.push(this.download);
     });
     render(<ActionBar case={makeCase()} me={auditor1} users={users} hasDossier onAction={vi.fn()} />);
-    await userEvent.click(button(/^Export workpaper/)!);
+    await userEvent.click(button(/^Evidence bundle/)!);
     await vi.waitFor(() => expect(clicked).toEqual(["case-aaaaaaaaaaaa-20261229T101500Z.zip"]));
     click.mockRestore();
   });
@@ -206,13 +270,14 @@ describe("<ActionBar>", () => {
     expect(button(/^Reassign/)).toBeNull();
   });
 
-  it("C confirms, F marks for follow-up, and keys do nothing when the button is hidden", () => {
+  it("C opens the confirm reason box, and F does nothing when Follow-up is hidden", async () => {
     const onAction = vi.fn();
     render(<ActionBar case={makeCase({ state: "needs_follow_up" })} me={auditor1} users={users} onAction={onAction} />);
     fireEvent.keyDown(document.body, { key: "f" });
     expect(onAction).not.toHaveBeenCalled();
     fireEvent.keyDown(document.body, { key: "c" });
-    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ kind: "disposition", state: "confirmed" }));
+    expect(await screen.findByRole("dialog", { name: "Confirm potential exception" })).toBeTruthy();
+    expect(onAction).not.toHaveBeenCalled(); // the reason comes first
   });
 
   it("keeps the dismiss submit disabled while the reason is only spaces", async () => {
@@ -244,7 +309,7 @@ describe("<ActionBar>", () => {
     expect(onAction).not.toHaveBeenCalled();
   });
 
-  it("ignores C, D and F while another dialog (such as the ? help) has focus", () => {
+  it("ignores C, D and F while another dialog (such as the ? help) has focus", async () => {
     const onAction = vi.fn();
     render(<ActionBar case={makeCase()} me={auditor1} users={users} onAction={onAction} />);
     const help = document.createElement("div");
@@ -255,8 +320,9 @@ describe("<ActionBar>", () => {
     for (const key of ["c", "f", "d"]) fireEvent.keyDown(inner, { key });
     expect(onAction).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog", { name: /not an exception/i })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: /confirm potential exception/i })).toBeNull();
     help.remove();
     fireEvent.keyDown(document.body, { key: "c" });
-    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole("dialog", { name: "Confirm potential exception" })).toBeTruthy();
   });
 });

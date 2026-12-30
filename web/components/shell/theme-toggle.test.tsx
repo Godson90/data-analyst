@@ -5,7 +5,7 @@ import { afterEach, expect, it } from "vitest";
 import { ThemeToggle } from "./theme-toggle";
 
 const withProvider = (
-  <ThemeProvider attribute="class" defaultTheme="dark" enableSystem={false}>
+  <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
     <ThemeToggle />
   </ThemeProvider>
 );
