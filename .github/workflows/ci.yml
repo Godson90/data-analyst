@@ -117,7 +117,10 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          npx --yes @cyclonedx/cyclonedx-npm@7.0.1 --output-format JSON --output-file ../sbom-web.cdx.json
+          # --ignore-npm-errors: `npm ls` reports eslint@10 as invalid against
+          # eslint-plugin-react's peer range (^9.7). The installed tree is complete,
+          # so the SBOM is still accurate; the peer mismatch is tracked separately.
+          npx --yes @cyclonedx/cyclonedx-npm@7.0.1 --ignore-npm-errors --output-format JSON --output-file ../sbom-web.cdx.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
