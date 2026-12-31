@@ -35,6 +35,19 @@ param postgresStorageGB int = 128
 @description('Postgres customer-managed key (all four fields required); null uses the service-managed key.')
 param postgresCustomerManagedKey cmkConfig?
 
+@description('Public query access to Log Analytics. Leave Disabled; open temporarily only under a change record.')
+@allowed(['Disabled', 'Enabled'])
+param monitorQueryAccess string = 'Disabled'
+
+@description('Operator mailbox for alert and budget notifications.')
+param alertEmail string
+
+@description('Budget start date, the first day of a month (yyyy-MM-01). Explicit so a redeploy never changes it.')
+param budgetStartDate string
+
+@description('Worker audit scan interval in seconds; must equal the worker AUDIT_FULL_VERIFY_SECONDS.')
+param verifyIntervalSeconds int = 300
+
 var tags = {
   app: 'state-audit-analytics'
   env: env
@@ -45,21 +58,41 @@ var base = '${prefix}-${env}'
 // Shared by the spoke VNet and the firewall's source filter (avoids a network <-> firewall cycle).
 var spokeAddressPrefix = '10.20.0.0/16'
 
-module monitor 'modules/monitor.bicep' = {
-  name: 'monitor'
-  params: {
-    location: location
-    tags: tags
-    name: 'log-${base}'
-  }
-}
-
 module hub 'modules/hub.bicep' = {
   name: 'hub'
   params: {
     location: location
     tags: tags
     name: 'vnet-${base}-hub'
+  }
+}
+
+module monitor 'modules/monitor.bicep' = {
+  name: 'monitor'
+  params: {
+    location: location
+    tags: tags
+    name: 'log-${base}'
+    queryAccess: monitorQueryAccess
+    amplsSubnetId: hub.outputs.amplsSubnetId
+    monitorZoneId: hub.outputs.monitorZoneId
+    omsZoneId: hub.outputs.omsZoneId
+    odsZoneId: hub.outputs.odsZoneId
+    agentSvcZoneId: hub.outputs.agentSvcZoneId
+    blobZoneId: hub.outputs.blobZoneId
+  }
+}
+
+module alerts 'modules/alerts.bicep' = {
+  name: 'alerts'
+  params: {
+    location: location
+    tags: tags
+    workspaceId: monitor.outputs.workspaceId
+    base: base
+    alertEmail: alertEmail
+    budgetStartDate: budgetStartDate
+    verifyIntervalSeconds: verifyIntervalSeconds
   }
 }
 

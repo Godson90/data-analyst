@@ -11,6 +11,8 @@
     "postgresAdminObjectId": { "value": "00000000-0000-0000-0000-000000000000" },
     "postgresAdminName": { "value": "psrule-placeholder-admin-group" },
     "postgresAdminType": { "value": "Group" },
+    "alertEmail": { "value": "alerts@example.invalid" },
+    "budgetStartDate": { "value": "2027-01-01" },
     "foundryHost": { "value": "psrule-placeholder.services.ai.azure.com" }
   }
 }

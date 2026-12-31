@@ -9,6 +9,8 @@
     "postgresAdminObjectId": { "value": "00000000-0000-0000-0000-000000000000" },
     "postgresAdminName": { "value": "REPLACE-with-entra-admin-group" },
     "postgresAdminType": { "value": "Group" },
+    "alertEmail": { "value": "alerts@example.invalid" },
+    "budgetStartDate": { "value": "2027-01-01" },
     "foundryHost": { "value": "REPLACE-with-foundry-host.services.ai.azure.com" }
   }
 }

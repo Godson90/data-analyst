@@ -356,3 +356,55 @@ def test_spoke_route_next_hop_is_the_firewall_private_ip(arm):
         fw_d["properties"]["parameters"]["spokeAddressPrefix"]["value"]
         == "[variables('spokeAddressPrefix')]"
     )
+
+
+def test_workspace_is_private_and_query_access_is_a_parameter(arm):
+    _, mon = _module(arm, "monitor")
+    (ws,) = resources(mon, "Microsoft.OperationalInsights/workspaces")
+    assert ws["properties"]["publicNetworkAccessForIngestion"] == "Disabled"
+    assert ws["properties"]["publicNetworkAccessForQuery"] == "[parameters('queryAccess')]"
+    qa = mon["parameters"]["queryAccess"]
+    assert qa["defaultValue"] == "Disabled"
+    assert set(qa["allowedValues"]) == {"Disabled", "Enabled"}
+    d, _ = _module(arm, "monitor")
+    assert d["properties"]["parameters"]["queryAccess"]["value"] == "[parameters('monitorQueryAccess')]"
+    assert arm["parameters"]["monitorQueryAccess"]["defaultValue"] == "Disabled"
+
+
+def test_ampls_is_private_only_with_an_endpoint_in_the_ampls_subnet(arm):
+    _, mon = _module(arm, "monitor")
+    (scope,) = resources(mon, "Microsoft.Insights/privateLinkScopes")
+    modes = scope["properties"]["accessModeSettings"]
+    assert modes["ingestionAccessMode"] == "PrivateOnly"
+    assert modes["queryAccessMode"] == "PrivateOnly"
+    assert resources(mon, "Microsoft.Insights/privateLinkScopes/scopedResources")
+    (pe,) = resources(mon, "Microsoft.Network/privateEndpoints")
+    conn = pe["properties"]["privateLinkServiceConnections"][0]["properties"]
+    assert conn["groupIds"] == ["azuremonitor"]
+    assert pe["properties"]["subnet"]["id"] == "[parameters('amplsSubnetId')]"
+    (grp,) = resources(mon, "Microsoft.Network/privateEndpoints/privateDnsZoneGroups")
+    assert len(grp["properties"]["privateDnsZoneConfigs"]) == 5
+    d, _ = _module(arm, "monitor")
+    p = d["properties"]["parameters"]
+    assert p["amplsSubnetId"]["value"] == "[reference('hub').outputs.amplsSubnetId.value]"
+
+
+def test_alerts_cover_audit_verification_and_budget(arm):
+    _, al = _module(arm, "alerts")
+    rules = resources(al, "Microsoft.Insights/scheduledQueryRules")
+    assert len(rules) == 2
+    queries = [r["properties"]["criteria"]["allOf"][0]["query"] for r in rules]
+    assert all("audit_verify" in q and "ContainerAppConsoleLogs" in q for q in queries)
+    assert sorted(r["properties"]["severity"] for r in rules) == [1, 2]
+    assert all(r["properties"]["actions"]["actionGroups"] for r in rules)
+    (ag,) = resources(al, "Microsoft.Insights/actionGroups")
+    assert ag["properties"]["emailReceivers"][0]["emailAddress"] == "[parameters('alertEmail')]"
+    (budget,) = resources(al, "Microsoft.Consumption/budgets")
+    notes = budget["properties"]["notifications"]
+    assert len(notes) == 3
+    got = {(n["threshold"], n["thresholdType"]) for n in notes.values()}
+    assert got == {(80, "Actual"), (100, "Actual"), (100, "Forecasted")}
+    assert all(n["enabled"] and n["contactEmails"] for n in notes.values())
+    # An explicit start date keeps a redeploy in a later month from changing the budget.
+    assert "defaultValue" not in al["parameters"]["budgetStartDate"]
+    assert "utcNow" not in str(al)
