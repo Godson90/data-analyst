@@ -10,7 +10,7 @@
     "postgresAdminType": { "value": "Group" },
     "alertEmail": { "value": "REPLACE-alert-mailbox" },
     "budgetStartDate": { "value": "REPLACE-first-day-of-month-yyyy-MM-01" },
-    "runTokenKeyExpiry": { "value": "REPLACE-run-token-key-expiry-yyyy-MM-dd" },
+    "signerExpiry": { "value": "REPLACE-run-token-key-expiry-yyyy-MM-dd" },
     "runTokenReaderRoleId": { "value": "REPLACE-run-token-reader-role-guid" },
     "entraTenantId": { "value": "REPLACE-entra-tenant-id" },
     "entraApiAudience": { "value": "REPLACE-api-application-id-uri" },

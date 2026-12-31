@@ -23,7 +23,7 @@ Bicep for the audit analytics platform: a hub-and-spoke Azure commercial pilot, 
 | `modules/apps.bicep` | Internal Container Apps environment (Consumption profile only, peer-to-peer encryption, logs to Azure Monitor), the `web` app (the only app Application Gateway reaches), `api`, `worker` and three `mcp-*` apps with internal-only ingress, and the manual `bootstrap` and `pilot-load` jobs. One identity per app or job; images by `sha256` digest from the `images` parameter. `apps-dns.bicep` holds the private DNS zone for the environment domain. |
 | `modules/appgw.bicep` | Application Gateway WAF_v2 (OWASP rule set, Prevention mode), the only public ingress: static public IP with `dnsLabel`, TLS termination with the `tls-cert` secret read by its own identity, a `/healthz` probe against the web app, diagnostics. |
 
-Outputs include `appGwFqdn`, `appGwPublicIp`, `webFqdn`, `identities`, `runTokenKeyIdWithVersion`, `runTokenKeyUrl` and `tlsCertSecretId`.
+Outputs include `appGwFqdn`, `appGwPublicIp`, `webFqdn`, `identities`, `signerIdWithVersion`, `runTokenKeyUrl` and `tlsCertSecretId`.
 
 The immutability policy is intentionally not locked in IaC (locking is irreversible); lock it manually after approval.
 

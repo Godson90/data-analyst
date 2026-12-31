@@ -21,15 +21,47 @@ configuration:
   AZURE_BICEP_FILE_EXPANSION_TIMEOUT: 30
 
 # The job fails on any rule failure (execution.break defaults to OnError; explicit here).
-# No exclusions yet. Each one added later must carry a dated reason, like .checkov.yaml: the date,
-# the rule name, why it does not apply, when to revisit.
+# Each exclusion carries a dated reason, like .checkov.yaml: the date, the rule name, why it does
+# not apply, when to revisit. Reviewed 2026-12-31 (Plan B final review) by running PSRule.Rules.Azure
+# 1.47.0 with baseline Azure.GA_2025_12 over infra/main.psrule.parameters.json.
 execution:
   break: OnError
   # Error is the default for both; explicit so a no-input or no-rule run can never be green.
   noValidInput: Error
   noMatchingRules: Error
 
-# rule:
-#   exclude:
-#     # 2026-MM-DD: Azure.<Service>.<Rule>: <reason this does not apply>. Revisit: <when>.
-#     - Azure.Example.Rule
+rule:
+  exclude:
+    # 2026-12-31: single-zone pilot, by design (one replica of everything, cost guide in spec 5.5).
+    # Zone redundancy and a second replica double several line items for a synthetic-data pilot.
+    # Revisit before any production decision.
+    - Azure.ContainerApp.AvailabilityZone
+    - Azure.ContainerApp.MinReplicas
+    - Azure.PostgreSQL.ZoneRedundantHA
+    - Azure.PublicIP.AvailabilityZone
+    - Azure.Firewall.AvailabilityZone
+    # 2026-12-31: Azure.Firewall.PolicyMode. Firewall Basic only supports threat-intelligence mode
+    # Alert. Revisit if the pilot moves to the Standard SKU.
+    - Azure.Firewall.PolicyMode
+    # 2026-12-31: Azure.KeyVault.AutoRotationPolicy. The run-token key has a notify-only rotation
+    # policy on purpose: the worker signs with an explicit key version and rotation is a reviewed
+    # runbook step (docs/runbooks/run-token-rotation.md). Revisit if rotation is automated.
+    - Azure.KeyVault.AutoRotationPolicy
+    # 2026-12-31: Azure.VNET.PrivateSubnet (default outbound access disabled). All spoke egress goes
+    # to the firewall by user-defined route and the hub subnets hold Application Gateway and the
+    # monitor private link scope; whether Container Apps and Application Gateway v2 subnets support
+    # defaultOutboundAccess false could not be confirmed without a deployment. Revisit after the
+    # first successful deploy.
+    - Azure.VNET.PrivateSubnet
+    # 2026-12-31: Azure.Log.Replication (workspace replication to a second region). Preview feature;
+    # the pilot is single-region with synthetic data. Revisit before production.
+    - Azure.Log.Replication
+    # 2026-12-31: Azure.ContainerApp.RestrictIngress on the web app. It is reachable only from
+    # Application Gateway: the environment is internal, the spoke NSG denies internet inbound and
+    # the hub has no other route in. An IP restriction needs the gateway subnet as the ingress
+    # sees it, which cannot be confirmed before a deployment. Revisit after the first deploy
+    # (the api and tool servers already allow only the Container Apps subnet).
+    - Azure.ContainerApp.RestrictIngress
+    # 2026-12-31: Azure.ContainerApp.Storage. The web app mounts an EmptyDir only for the Next.js
+    # build cache; it holds no data worth persisting.
+    - Azure.ContainerApp.Storage

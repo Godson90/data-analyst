@@ -7,7 +7,7 @@ param vaultName string
 param identities object
 
 @description('Expiry of the run-token key (yyyy-MM-dd). Explicit so a redeploy never changes it.')
-param runTokenKeyExpiry string
+param signerExpiry string
 
 @secure()
 param authSecret string
@@ -39,7 +39,7 @@ resource runToken 'Microsoft.KeyVault/vaults/keys@2024-11-01' = {
     attributes: {
       enabled: true
       // First version's expiry; the policy below applies to rotated versions.
-      exp: dateTimeToEpoch('${runTokenKeyExpiry}T00:00:00Z')
+      exp: dateTimeToEpoch('${signerExpiry}T00:00:00Z')
     }
     // Notify 30 days before expiry.
     rotationPolicy: {
@@ -133,7 +133,7 @@ resource appgwTls 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-output runTokenKeyIdWithVersion string = runToken.properties.keyUriWithVersion
+output signerIdWithVersion string = runToken.properties.keyUriWithVersion
 output runTokenKeyUrl string = '${kv.properties.vaultUri}keys/run-token'
 output tlsCertSecretId string = tlsCertRes.properties.secretUri
 output authSecretUri string = authSecretRes.properties.secretUri

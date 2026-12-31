@@ -29,7 +29,7 @@ param postgresAdminName string
 param postgresAdminType string = 'Group'
 
 @description('Run-token key expiry date (yyyy-MM-dd). Explicit so a redeploy never changes it; rotate before it.')
-param runTokenKeyExpiry string
+param signerExpiry string
 
 @secure()
 @description('Web session secret (AUTH_SECRET). Supplied at deploy time; never committed.')
@@ -213,7 +213,7 @@ module secrets 'modules/secrets.bicep' = {
   params: {
     vaultName: keyvault.outputs.keyVaultName
     identities: identities.outputs.identities
-    runTokenKeyExpiry: runTokenKeyExpiry
+    signerExpiry: signerExpiry
     runTokenReaderRoleId: runTokenReaderRoleId
     authSecret: authSecret
     entraWebClientSecret: entraWebClientSecret
@@ -264,7 +264,7 @@ module apps 'modules/apps.bicep' = {
     postgresHost: postgres.outputs.fqdn
     keyVaultUri: keyvault.outputs.vaultUri
     runTokenKeyUrl: secrets.outputs.runTokenKeyUrl
-    runTokenKeyIdWithVersion: secrets.outputs.runTokenKeyIdWithVersion
+    signerIdWithVersion: secrets.outputs.signerIdWithVersion
     entraTenantId: entraTenantId
     entraApiAudience: entraApiAudience
     entraApiScope: entraApiScope
@@ -300,7 +300,7 @@ output storageAccountId string = storage.outputs.storageAccountId
 output workspaceId string = monitor.outputs.workspaceId
 output postgresServerId string = postgres.outputs.serverId
 output identities object = identities.outputs.identities
-output runTokenKeyIdWithVersion string = secrets.outputs.runTokenKeyIdWithVersion
+output signerIdWithVersion string = secrets.outputs.signerIdWithVersion
 output runTokenKeyUrl string = secrets.outputs.runTokenKeyUrl
 output tlsCertSecretId string = secrets.outputs.tlsCertSecretId
 output environmentStaticIp string = apps.outputs.environmentStaticIp

@@ -264,7 +264,7 @@ def test_pilot_parameters_are_placeholders_and_hold_no_secure_values():
         "entraWebClientId",
         "userDirectoryJson",
         "budgetStartDate",
-        "runTokenKeyExpiry",
+        "signerExpiry",
         "runTokenReaderRoleId",
     ]
     for name in user_values:

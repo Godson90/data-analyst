@@ -281,7 +281,7 @@ group, user directory, mailbox, host name and Entra and Foundry ids are staff id
 | `postgresAdminObjectId`, `postgresAdminName` | Object id and display name of the Entra group that administers Postgres (`postgresAdminType` is `Group`). The bootstrap identity is added automatically. |
 | `alertEmail` | The operator mailbox for alerts and budget notices. It is the only way you learn of problems (step 11, monitor blind spot). |
 | `budgetStartDate` | First day of a month, `yyyy-MM-dd` (for example the first of the current or next month). Fixed so a redeploy never changes it. |
-| `runTokenKeyExpiry` | `yyyy-MM-dd`, at most one year ahead. Key Vault notifies 30 days before; rotate before it (`docs/runbooks/run-token-rotation.md`). |
+| `signerExpiry` | `yyyy-MM-dd`, at most one year ahead. Key Vault notifies 30 days before; rotate before it (`docs/runbooks/run-token-rotation.md`). |
 | `runTokenReaderRoleId` | `$READER_ROLE_ID` from step 2c (a GUID). |
 | `entraTenantId` | `<tenant-id>`. |
 | `entraApiAudience` | `api://<api client id>` (the API app registration). |

@@ -30,7 +30,7 @@ param keyVaultUri string
 param runTokenKeyUrl string
 
 @description('Run-token key id with version; the worker signs with it.')
-param runTokenKeyIdWithVersion string
+param signerIdWithVersion string
 param entraTenantId string
 param entraApiAudience string
 param entraApiScope string
@@ -302,7 +302,7 @@ resource worker 'Microsoft.App/containerApps@2025-01-01' = {
             { name: 'MCP_LEDGER_URL', value: 'https://ca-${base}-mcp-ledger.internal.${domain}/mcp' }
             { name: 'MCP_VENDOR_URL', value: 'https://ca-${base}-mcp-vendor.internal.${domain}/mcp' }
             { name: 'MCP_DOCS_URL', value: 'https://ca-${base}-mcp-docs.internal.${domain}/mcp' }
-            { name: 'MCP_RUN_TOKEN_KEY_VAULT_KEY_ID', value: runTokenKeyIdWithVersion }
+            { name: 'MCP_RUN_TOKEN_KEY_VAULT_KEY_ID', value: signerIdWithVersion }
             { name: 'MODEL_PROVIDER', value: 'foundry' }
             { name: 'FOUNDRY_AUTH', value: 'entra' }
             { name: 'ANTHROPIC_FOUNDRY_BASE_URL', value: foundryResourceEndpoint }

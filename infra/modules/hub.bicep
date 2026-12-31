@@ -103,6 +103,20 @@ resource appGwNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           destinationPortRange: '*'
         }
       }
+      {
+        // No remote-administration ports between machines in the virtual network.
+        name: 'deny-lateral-traversal-outbound'
+        properties: {
+          priority: 4010
+          direction: 'Outbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'VirtualNetwork'
+          destinationPortRanges: ['22', '3389', '5985', '5986']
+        }
+      }
     ]
   }
 }
@@ -125,6 +139,20 @@ resource amplsNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           sourcePortRange: '*'
           destinationAddressPrefix: '*'
           destinationPortRange: '*'
+        }
+      }
+      {
+        // No remote-administration ports between machines in the virtual network.
+        name: 'deny-lateral-traversal-outbound'
+        properties: {
+          priority: 4010
+          direction: 'Outbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'VirtualNetwork'
+          destinationPortRanges: ['22', '3389', '5985', '5986']
         }
       }
     ]

@@ -30,7 +30,7 @@ a token or an `Authorization` header into the change log, a ticket or a chat.
 ### 1. Create the new key
 
 Pilot and prod (Azure Key Vault, private key never leaves the vault). The key is `run-token` in the vault created by
-`infra/modules/secrets.bicep`; its rotation policy emails a notice 30 days before expiry (`runTokenKeyExpiry`). You rotate by creating
+`infra/modules/secrets.bicep`; its rotation policy emails a notice 30 days before expiry (`signerExpiry`). You rotate by creating
 a **new version** of that key:
 
 ```
@@ -126,7 +126,7 @@ Record: servers updated, both kids listed, runs still succeed.
 ### 3. Switch the worker to the new key
 
 Pilot and prod: the worker signs with the key version named by `MCP_RUN_TOKEN_KEY_VAULT_KEY_ID` (a versioned id, the deployment
-output `runTokenKeyIdWithVersion`). It does not follow the latest version by itself: a redeploy of the pilot workflow updates it
+output `signerIdWithVersion`). It does not follow the latest version by itself: a redeploy of the pilot workflow updates it
 (check the new value after the run, and that the `ca-saa-pilot-worker` revision is the new one). If you cannot redeploy, the manual
 fallback is `az containerapp update --resource-group "$RG" --name ca-saa-pilot-worker --set-env-vars MCP_RUN_TOKEN_KEY_VAULT_KEY_ID=<new versioned id>`;
 the next deploy must then agree with it (it takes the key's current version, which is the new one). Dev and CI:

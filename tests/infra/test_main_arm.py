@@ -602,19 +602,19 @@ def test_run_token_key_is_ec_p256_with_an_expiry_and_rotation_notice(arm):
     assert key["name"].endswith("'run-token')]")
     assert (p["kty"], p["curveName"], p["keyOps"]) == ("EC", "P-256", ["sign", "verify"])
     assert p["attributes"]["exp"] == (
-        "[dateTimeToEpoch(format('{0}T00:00:00Z', parameters('runTokenKeyExpiry')))]"
+        "[dateTimeToEpoch(format('{0}T00:00:00Z', parameters('signerExpiry')))]"
     )
     assert p["rotationPolicy"]["attributes"]["expiryTime"] == "P1Y"
     (action,) = p["rotationPolicy"]["lifetimeActions"]
     assert action["trigger"]["timeBeforeExpiry"] == "P30D"
     assert action["action"]["type"] == "notify"
     # stable across deploys: required, no default, no utcNow
-    assert "defaultValue" not in arm["parameters"]["runTokenKeyExpiry"]
-    assert "defaultValue" not in sec["parameters"]["runTokenKeyExpiry"]
+    assert "defaultValue" not in arm["parameters"]["signerExpiry"]
+    assert "defaultValue" not in sec["parameters"]["signerExpiry"]
     assert "utcNow" not in json.dumps(sec)
     d, _ = _module(arm, "secrets")
-    assert d["properties"]["parameters"]["runTokenKeyExpiry"]["value"] == (
-        "[parameters('runTokenKeyExpiry')]"
+    assert d["properties"]["parameters"]["signerExpiry"]["value"] == (
+        "[parameters('signerExpiry')]"
     )
 
 
@@ -651,7 +651,7 @@ def _walk_outputs(template: dict):
 def test_outputs_never_expose_a_secret(arm):
     _, sec = _module(arm, "secrets")
     assert set(sec["outputs"]) == {
-        "runTokenKeyIdWithVersion",
+        "signerIdWithVersion",
         "runTokenKeyUrl",
         "tlsCertSecretId",
         "authSecretUri",
@@ -660,7 +660,7 @@ def test_outputs_never_expose_a_secret(arm):
     main_outputs = set(arm["outputs"])
     assert {
         "identities",
-        "runTokenKeyIdWithVersion",
+        "signerIdWithVersion",
         "runTokenKeyUrl",
         "tlsCertSecretId",
     } <= main_outputs
@@ -679,7 +679,7 @@ def test_outputs_never_expose_a_secret(arm):
             else:
                 pytest.fail(f"output {name} must be a string expression, got {value!r}")
     # main re-exports only secrets-module outputs and identity/resource ids
-    for name in ("runTokenKeyIdWithVersion", "runTokenKeyUrl", "tlsCertSecretId"):
+    for name in ("signerIdWithVersion", "runTokenKeyUrl", "tlsCertSecretId"):
         assert arm["outputs"][name]["value"].startswith("[reference('secrets')")
     for t in (arm, sec):
         for secure in SECURE_PARAMS:
@@ -705,7 +705,7 @@ def test_secrets_come_from_secure_parameters_and_psrule_values_are_fake(arm):
         assert value == f"psrule-fake-{name}-placeholder", name
         # not valid-looking base64 (hyphens are outside the base64 alphabet), so never a real PFX
         assert not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", value), name
-    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", pf["runTokenKeyExpiry"]["value"])
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", pf["signerExpiry"]["value"])
 
 
 def test_postgres_has_two_entra_admins_and_stays_entra_only(arm):
@@ -908,7 +908,7 @@ def test_worker_environment_uses_http_tools_key_vault_signing_and_foundry_entra(
     assert "MCP_RUN_TOKEN_KEY_VAULT_KEY" not in names
     assert (
         _env_value(w, "MCP_RUN_TOKEN_KEY_VAULT_KEY_ID")
-        == "[parameters('runTokenKeyIdWithVersion')]"
+        == "[parameters('signerIdWithVersion')]"
     )
     for tool, short in (("LEDGER", "mcp-ledger"), ("VENDOR", "mcp-vendor"), ("DOCS", "mcp-docs")):
         url = _env_value(w, f"MCP_{tool}_URL")
@@ -1048,7 +1048,7 @@ def test_apps_module_outputs_and_main_wiring(arm):
     assert {"environmentStaticIp", "defaultDomain", "webFqdn"} <= set(arm["outputs"])
     top = {r["name"]: r for r in resources(arm, "Microsoft.Resources/deployments")}
     p = top["apps"]["properties"]["parameters"]
-    assert p["runTokenKeyIdWithVersion"]["value"].startswith("[reference('secrets')")
+    assert p["signerIdWithVersion"]["value"].startswith("[reference('secrets')")
     assert p["runTokenKeyUrl"]["value"].startswith("[reference('secrets')")
     assert p["postgresHost"]["value"].startswith("[reference('postgres')")
     assert p["acaSubnetId"]["value"].startswith("[reference('network')")

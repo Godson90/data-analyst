@@ -66,6 +66,12 @@ resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2025-08-01' = {
     storage: {
       storageSizeGB: storageSizeGB
     }
+    maintenanceWindow: {
+      customWindow: 'Enabled'
+      dayOfWeek: 0
+      startHour: 3
+      startMinute: 0
+    }
     backup: {
       backupRetentionDays: backupRetentionDays
       geoRedundantBackup: 'Enabled'
