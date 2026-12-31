@@ -444,6 +444,71 @@ def test_known_kid_refreshes_only_after_interval_and_failure_keeps_keys():
     assert keys.get(v1) is not None  # refresh failed; old keys still trusted
 
 
+def test_failed_periodic_refresh_is_not_retried_within_interval():
+    c, clock = _FakeKeyClient(), _Clock()
+    v1, _ = c.add("v1")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), 600, client=c, clock=clock)
+
+    def down(name):
+        c.lists += 1
+        raise OSError("down")
+
+    c.list_properties_of_key_versions = down
+    clock.now = 601
+    assert keys.get(v1) is not None and c.lists == 2  # one failed attempt
+    clock.now = 700
+    assert keys.get(v1) is not None and c.lists == 2  # within the interval: no retry
+    clock.now = 1202
+    assert keys.get(v1) is not None and c.lists == 3  # interval passed: tries again
+
+
+def test_failed_reload_on_unknown_kid_is_rate_limited():
+    c, clock = _FakeKeyClient(), _Clock()
+    c.add("v1")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), 600, client=c, clock=clock)
+
+    def down(name):
+        c.lists += 1
+        raise OSError("down")
+
+    c.list_properties_of_key_versions = down
+    clock.now = 5
+    assert keys.get(c.BASE + "x") is None and c.lists == 2
+    clock.now = 20
+    assert keys.get(c.BASE + "y") is None and c.lists == 2
+    clock.now = 40
+    assert keys.get(c.BASE + "y") is None and c.lists == 3
+
+
+def test_concurrent_get_does_not_wait_on_in_progress_reload():
+    import threading
+
+    c, clock = _FakeKeyClient(), _Clock()
+    v1, _ = c.add("v1")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), 600, client=c, clock=clock)
+    entered, release = threading.Event(), threading.Event()
+    orig = c.list_properties_of_key_versions
+
+    def slow(name):
+        entered.set()
+        assert release.wait(10)
+        return orig(name)
+
+    c.list_properties_of_key_versions = slow
+    t = threading.Thread(target=keys.get, args=(c.BASE + "unknown",))
+    t.start()
+    try:
+        assert entered.wait(10)
+        results = []
+        t2 = threading.Thread(target=lambda: results.append(keys.get(v1)))
+        t2.start()
+        t2.join(2)  # must finish while the first reload is still blocked
+        assert not t2.is_alive() and results[0] is not None
+    finally:
+        release.set()
+        t.join(10)
+
+
 def test_keyvault_disabled_version_dropped_on_refresh():
     c, clock = _FakeKeyClient(), _Clock()
     v1, _ = c.add("v1")

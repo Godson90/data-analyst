@@ -171,14 +171,14 @@ class KeyVaultPublicKeys:
         self._refresh_seconds = refresh_seconds
         self._clock = clock
         self._lock = threading.Lock()
-        self._keys: dict[str, ec.EllipticCurvePublicKey] = {}
-        self._loaded_at = 0.0
         self._unknown_refresh_at: float | None = None
-        self._reload()  # fail at start, not on the first request
+        self._reloading = False
+        self._keys = self._fetch()  # fail at start, not on the first request
+        self._attempt_at = self._clock()
         if not self._keys:
             raise RuntimeError(f"Key Vault key {self._name!r} has no enabled P-256 version")
 
-    def _reload(self) -> None:
+    def _fetch(self) -> dict[str, ec.EllipticCurvePublicKey]:
         keys: dict[str, ec.EllipticCurvePublicKey] = {}
         for props in self._client.list_properties_of_key_versions(self._name):
             if not props.enabled or not props.version:
@@ -190,24 +190,33 @@ class KeyVaultPublicKeys:
             numbers = ec.EllipticCurvePublicNumbers(
                 int.from_bytes(jwk.x, "big"), int.from_bytes(jwk.y, "big"), ec.SECP256R1())
             keys[fetched.id] = numbers.public_key()
-        self._keys = keys
-        self._loaded_at = self._clock()
+        return keys
 
     def get(self, kid: str, default: Any = None) -> Any:
         with self._lock:
             now = self._clock()
-            periodic = now - self._loaded_at >= self._refresh_seconds
+            periodic = now - self._attempt_at >= self._refresh_seconds
             if kid in self._keys and not periodic:
                 return self._keys[kid]
+            if self._reloading:  # another caller is refreshing; use the cached keys meanwhile
+                return self._keys.get(kid, default)
             if not periodic and self._unknown_refresh_at is not None \
                     and now - self._unknown_refresh_at < self.UNKNOWN_KID_REFRESH_SECONDS:
                 return default  # an unknown kid reloaded recently; do not hammer Key Vault
+            # Claim the reload; the attempt counts whether or not it succeeds.
+            self._reloading = True
+            self._attempt_at = now
             if kid not in self._keys:
                 self._unknown_refresh_at = now
-            try:
-                self._reload()
-            except Exception:  # keep trusting the keys already loaded
-                LOG.exception("run-token public key refresh failed")
+        fresh = None
+        try:
+            fresh = self._fetch()  # Key Vault I/O happens outside the lock
+        except Exception:  # keep trusting the keys already loaded
+            LOG.exception("run-token public key refresh failed")
+        with self._lock:
+            if fresh is not None:
+                self._keys = fresh
+            self._reloading = False
             return self._keys.get(kid, default)
 
     def __bool__(self) -> bool:
