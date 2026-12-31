@@ -72,20 +72,50 @@ def test_every_action_is_pinned_to_a_commit_sha():
             assert re.search(r"#\s*v\d", line), f"missing version comment: {line}"
 
 
-def test_secrets_appear_only_in_the_what_if_and_create_steps():
+def test_only_the_deploy_job_reads_secrets_and_only_in_the_create_step():
     wf = _wf()
-    allowed = {"plan": {"What-if"}, "deploy": {"Create deployment"}}
-    for jname, job in wf["jobs"].items():
-        for step in _steps(job):
-            blob = json.dumps(step)
-            if "secrets." in blob:
-                assert step["name"] in allowed[jname], (jname, step["name"])
-                assert "secrets." not in step.get("run", ""), "secrets only via env:"
+    assert "secrets." not in json.dumps(wf["jobs"]["plan"])
     assert "secrets." not in json.dumps({k: v for k, v in wf.items() if k != "jobs"})
-    names = {
-        s["name"] for j in wf["jobs"].values() for s in _steps(j) if "secrets." in json.dumps(s)
-    }
-    assert names == {"What-if", "Create deployment"}
+    holders = [s["name"] for s in _steps(wf["jobs"]["deploy"]) if "secrets." in json.dumps(s)]
+    assert holders == ["Create deployment"]
+    for step in _steps(wf["jobs"]["deploy"]):
+        assert "secrets." not in step.get("run", ""), "secrets only via env:"
+
+
+def test_header_documents_separate_plan_identity_and_main_only_environments():
+    header = "\n".join(ln for ln in WORKFLOW.read_text().splitlines() if ln.startswith("#"))
+    assert "separate" in header and "identity" in header
+    assert "Reader" in header and "Microsoft.Resources/deployments/whatIf/action" in header
+    assert "deployment branch" in header and "main" in header
+    assert "required reviewers" in header.lower()
+
+
+def test_what_if_runs_read_only_with_dummy_secure_values():
+    plan = "\n".join(s.get("run", "") for s in _steps(_wf()["jobs"]["plan"]))
+    assert "--validation-level ProviderNoRbac" in plan
+    assert "dummy" in plan.lower()
+
+
+def test_attestation_is_bound_to_this_repos_ci_build_of_this_commit():
+    plan = "\n".join(s.get("run", "") for s in _steps(_wf()["jobs"]["plan"]))
+    assert "--signer-workflow Godson90/data-analyst/.github/workflows/ci.yml" in plan
+    assert '--source-digest "$commit"' in plan
+
+
+def test_secure_values_are_not_passed_as_argv_and_no_run_uses_inputs():
+    text = WORKFLOW.read_text()
+    assert not re.search(r"\b(authSecret|entraWebClientSecret|tlsCert)=", text)
+    for job in _wf()["jobs"].values():
+        for step in _steps(job):
+            assert "inputs." not in step.get("run", ""), step.get("name")
+
+
+def test_wait_phases_have_separate_deadlines_and_fail_fast():
+    run = "\n".join(s.get("run", "") for s in _steps(_wf()["jobs"]["deploy"]))
+    for d in ("bootstrap_deadline", "revision_deadline", "health_deadline"):
+        assert d in run
+    assert "Failed" in run.split("revision_deadline", 1)[1]
+    assert "CNAME" in run
 
 
 def test_secure_values_are_never_echoed():
