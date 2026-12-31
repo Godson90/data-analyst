@@ -8,11 +8,13 @@ skip-check:
   # The account has publicNetworkAccess Disabled and is reached only through the blob and dfs
   # private endpoints; no Trusted Microsoft Service needs access. CKV_AZURE_36 wants
   # bypass 'AzureServices', which would weaken the posture and change deployed behaviour.
-  # Revisit in Plan B when the hosted environment adds services (for example Azure Monitor export
-  # or backup) that may need the trusted-services bypass.
+  # 2026-12-30 (Plan B Task 9): kept. Plan B's hub-and-spoke design reaches storage only through
+  # private endpoints. Re-evaluate in Task 13 only if a service there (for example Azure Monitor
+  # export or backup) needs the trusted-services bypass.
   - CKV_AZURE_36
   # 2026-12-29: ARM scan only. The storage account name is a Bicep parameter (a unique name built
   # in main.bicep), so after compilation the ARM check sees "[parameters('name')]" and cannot
   # verify the 3-24 lowercase alphanumeric rule. False positive from an unresolved parameter, not
-  # a real naming violation. Revisit in Plan B when real names are fixed per environment.
+  # a real naming violation. 2026-12-30 (Plan B Task 9): kept; remove this skip in Task 16, when
+  # names are fixed per environment.
   - CKV_AZURE_43

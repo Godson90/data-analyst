@@ -1,0 +1,25 @@
+# PSRule for Azure options for the CI infra job (ci.yml: infra). Module PSRule.Rules.Azure.
+# Input is infra/main.bicep, set in ci.yml. Baseline Azure.GA_2025_12 is the newest GA baseline in
+# the latest stable module release (v1.47.0, 2026-01-08); Azure.GA_2026_03 exists only in
+# pre-releases. Move the baseline forward on purpose, one dated change at a time.
+# The job fails on any rule failure. No exclusions yet. Each one added later must carry a dated
+# reason, like .checkov.yaml: the date, the rule name, why it does not apply, when to revisit.
+configuration:
+  AZURE_BICEP_FILE_EXPANSION: true
+  AZURE_PARAMETER_FILE_EXPANSION: true
+  # The default 5 s can be too short for main.bicep with its modules on a cold CI runner.
+  AZURE_BICEP_FILE_EXPANSION_TIMEOUT: 30
+
+# rule:
+#   exclude:
+#     # 2026-MM-DD: Azure.<Service>.<Rule>: <reason this does not apply>. Revisit: <when>.
+#     - Azure.Example.Rule
+
+execution:
+  # Fail the job when rules fail (the default for Error-level rules, made explicit).
+  breakOnFailure: Error
+  # Unprocessed objects are not a failure: the other Bicep modules are expanded through main.bicep.
+  notProcessedWarning: false
+
+output:
+  outcome: Fail
