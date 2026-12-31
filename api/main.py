@@ -56,6 +56,7 @@ from api.cases import (
     NotPermitted,
     ReviewNoteNotFound,
     ReviewNotesOpen,
+    _assign_round_robin,
 )
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
@@ -844,12 +845,6 @@ def create_app(
     settings_api.register(app, pool=pool, audit=audit, caller=Caller, respond=respond,
                           forbidden=forbidden, no_pool=no_pool, internal_error=internal_error)
     return app
-
-
-def _assign_round_robin(case_ids: list[str], auditors: list[str]) -> dict[str, set[str]]:
-    if not auditors:
-        raise RuntimeError("DEV_USERS must include at least one user with the auditor role")
-    return {cid: {auditors[i % len(auditors)]} for i, cid in enumerate(case_ids)}
 
 
 def _newest_run(runs_dir: Path) -> Path:
