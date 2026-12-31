@@ -11,10 +11,34 @@ skip-check:
   # 2026-12-30 (Plan B Task 9): kept. Plan B's hub-and-spoke design reaches storage only through
   # private endpoints. Re-evaluate in Task 13 only if a service there (for example Azure Monitor
   # export or backup) needs the trusted-services bypass.
+  # 2026-12-31 (Plan B final review): re-run with checkov 3.4.20 (bridgecrew/checkov image): still
+  # fails on both the ARM and the Bicep scan without this skip, so it stays.
   - CKV_AZURE_36
   # 2026-12-29: ARM scan only. The storage account name is a Bicep parameter (a unique name built
   # in main.bicep), so after compilation the ARM check sees "[parameters('name')]" and cannot
   # verify the 3-24 lowercase alphanumeric rule. False positive from an unresolved parameter, not
-  # a real naming violation. 2026-12-30 (Plan B Task 9): kept in Task 16: checkov is not installed locally, so
-  # resolution of the name could not be confirmed; remove it once the CI iac-scan passes without it.
+  # a real naming violation. 2026-12-31 (Plan B final review): checkov 3.4.20 was run locally.
+  # Without this skip it fails on the compiled ARM scan only (the Bicep source scan resolves the
+  # name and passes), so it is still needed here. Revisit when Checkov resolves ARM parameters.
   - CKV_AZURE_43
+  # The four skips below were added 2026-12-31 (Plan B final review) for deliberate pilot choices.
+  # 2026-12-31: CKV_AZURE_112 (Key Vault key backed by an HSM). The run-token signing key is an
+  # EC P-256 software key in a Standard vault: the key never leaves Key Vault (the worker signs
+  # through it) and a Premium HSM vault is a cost the synthetic-data pilot does not need.
+  # Revisit before any real data (production decision).
+  - CKV_AZURE_112
+  # 2026-12-31: CKV_AZURE_41 (secret expiration date) on auth-secret, entra-web-client-secret and
+  # tls-cert (infra/modules/secrets.bicep). Container Apps resolves a Key Vault reference when a
+  # revision starts, so an expired secret would take the web app down on its next restart, and the
+  # certificate has its own expiry date. Rotation is a runbook step, not an automatic expiry.
+  # Revisit when secret rotation is automated.
+  - CKV_AZURE_41
+  # 2026-12-31: CKV_AZURE_216 (firewall threat intelligence mode Deny). Azure Firewall Basic only
+  # offers Alert (infra/modules/firewall.bicep); Deny needs the Standard SKU. Revisit if the pilot
+  # moves to Standard.
+  - CKV_AZURE_216
+  # 2026-12-31: CKV_AZURE_135 (WAF prevents Log4j2 message lookup). The check recognises only the
+  # OWASP 3.1/3.2 rule set. The gateway policy uses Microsoft_DefaultRuleSet 2.1, the successor of
+  # OWASP 3.2 (it includes the Java attack group with the Log4j rules), in Prevention mode, which
+  # is the better choice; the check cannot see it. Revisit if Checkov learns DRS 2.1.
+  - CKV_AZURE_135

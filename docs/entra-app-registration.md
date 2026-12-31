@@ -30,7 +30,7 @@ Throughout, `<tenant>` is the Directory (tenant) ID.
 
 1. New registration. Name `state-audit-web`, single tenant. Platform: **Web**. Redirect URIs:
    - `http://localhost:3000/api/auth/callback/microsoft-entra-id`
-   - `https://<publicHostName>/api/auth/callback/microsoft-entra-id` (the pilot's public host name, the `publicHostName` value in `infra/main.parameters.pilot.json`; add it before the first pilot sign-in, see `docs/runbooks/pilot-deploy.md` step 6).
+   - `https://<publicHostName>/api/auth/callback/microsoft-entra-id` (the pilot's public host name, the `publicHostName` value in your filled pilot parameters, kept in the `PILOT_PARAMETERS_JSON` variable; add it before the first pilot sign-in, see `docs/runbooks/pilot-deploy.md` step 6).
 2. Note the client ID: this is `AUTH_MICROSOFT_ENTRA_ID_ID`.
 3. Certificates & secrets > New client secret. Copy the **value** straight into your secret store (it is shown once): `AUTH_MICROSOFT_ENTRA_ID_SECRET`. Never paste it into chat, a ticket or a file in the repo.
 4. API permissions > Add a permission > My APIs > `state-audit-api` > Delegated > `Cases.ReadWrite`. Then "Grant admin consent". Keep the default `User.Read`. `openid`, `profile`, `email` and `offline_access` are requested at sign-in.

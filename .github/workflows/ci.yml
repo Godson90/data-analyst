@@ -190,14 +190,17 @@ jobs:
           checkov -d arm --framework arm --config-file .checkov.yaml -o json > checkov-arm.json || true
           python .github/scripts/checkov_gate.py checkov-arm.json
       - name: Checkov on Bicep source
-        # checkov's bicep parser cannot read these three files; the ARM scan above covers them.
+        # checkov's bicep parser cannot read these five files (checked with checkov 3.4.20); the
+        # ARM scan above covers each of them.
         # Any other parse error, or any finding, fails the job.
         run: |
           checkov -d infra --framework bicep --config-file .checkov.yaml -o json > checkov-bicep.json || true
           python .github/scripts/checkov_gate.py checkov-bicep.json \
             --allow-parse-error infra/main.bicep \
             --allow-parse-error infra/modules/network.bicep \
-            --allow-parse-error infra/modules/postgres.bicep
+            --allow-parse-error infra/modules/postgres.bicep \
+            --allow-parse-error infra/modules/hub.bicep \
+            --allow-parse-error infra/modules/apps.bicep
 
   # Images on pull requests: every target is built, checked (UID 10001, nothing writable under /app),
   # scanned by Trivy (HIGH/CRITICAL with a fix available fails) and gets a CycloneDX SBOM. This job

@@ -341,3 +341,15 @@ def test_images_publish_waits_for_every_gating_job():
     gates = {"python", "secrets", "codeql", "web", "infra", "sbom", "iac-scan"}
     assert gates <= set(jobs)
     assert gates <= set(jobs["images-publish"]["needs"])
+
+
+def test_runbook_covers_package_visibility_parameters_and_role_rights():
+    text = (ROOT / "docs" / "runbooks" / "pilot-deploy.md").read_text()
+    assert text.count("gh variable set PILOT_PARAMETERS_JSON") == 2
+    assert "--env pilot-plan" in text and "--env pilot " in text
+    assert "Never commit the filled values" in text
+    assert "docker manifest inspect" in text and "Change visibility" in text
+    assert "User Access Administrator" in text
+    assert "urllib.request.urlopen('https://example.com', timeout=10)" in text
+    assert "curl -" not in text.split("Optional egress test", 1)[1].split("\n- [ ]", 1)[0]
+    assert "commit it to `main`" not in text

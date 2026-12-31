@@ -57,13 +57,19 @@ resource runToken 'Microsoft.KeyVault/vaults/keys@2024-11-01' = {
 resource authSecretRes 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
   parent: kv
   name: 'auth-secret'
-  properties: { value: authSecret }
+  properties: {
+    value: authSecret
+    contentType: 'text/plain'
+  }
 }
 
 resource webClientSecretRes 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
   parent: kv
   name: 'entra-web-client-secret'
-  properties: { value: entraWebClientSecret }
+  properties: {
+    value: entraWebClientSecret
+    contentType: 'text/plain'
+  }
 }
 
 resource tlsCertRes 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {

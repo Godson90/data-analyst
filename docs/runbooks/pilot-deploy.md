@@ -13,13 +13,14 @@ PFX into a chat, a ticket or a file in the repo.
 
 ## 0. Before you start
 
-- You are the owner of the subscription (or have rights to create app registrations, role definitions and role assignments).
+- You can create app registrations, and on the resource group you can create a custom role definition and role assignments: that is
+  **Owner** or **User Access Administrator** on the resource group (step 2c creates the custom role; Contributor is not enough).
 - You have: Azure CLI (`az`), GitHub CLI (`gh`, signed in), `openssl`, and for the daily stop and start PowerShell 7 (`pwsh`) with the
   `Az.Network` module (`Install-Module Az.Network -Scope CurrentUser`).
 - The branch with this work is merged to `main` and CI's `images-publish` job has run on `main`. The deploy workflow looks for
   `ghcr.io/godson90/data-analyst-<target>:sha-<commit>` for `api`, `worker`, `mcp-ledger`, `mcp-vendor`, `mcp-docs`, `jobs` and `web`,
   and verifies each image's build attestation from `ci.yml` for that commit. That job has never run yet, so the first deploy
-  comes after the merge. Without those images the plan job fails with "no valid digest".
+  comes after the merge. Without those images the plan job fails with "no valid digest". Step 1b makes the packages public.
 - You have an existing Foundry resource with Claude deployments (one per agent role), a certificate for your own subdomain, and a
   Microsoft Entra tenant with the two app registrations from `docs/entra-app-registration.md`.
 - The pilot shows **no original invoice files**: document viewing is dev-only. Agents still read the extracted text from Postgres.
@@ -51,8 +52,8 @@ The deployment also creates a monthly budget on the resource group (`budget-saa-
 `infra/modules/alerts.bicep`) with notifications at 80 percent actual, 100 percent actual and 100 percent forecast, sent to `alertEmail`.
 The budget warns; it does not stop spending.
 
-Create an **empty** resource group in `eastus` (Firewall Basic must be offered there; if it is not, use `eastus2` and change `location`
-in `infra/main.parameters.pilot.json`):
+Create an **empty** resource group in `eastus` (Firewall Basic must be offered there; if it is not, use `eastus2` and set `location`
+in `PILOT_PARAMETERS_JSON` (step 4)):
 
 ```
 az login --tenant "$TENANT"
@@ -69,6 +70,24 @@ for ns in Microsoft.App Microsoft.Authorization Microsoft.Consumption Microsoft.
   az provider register --namespace "$ns"
 done
 ```
+
+## 1b. After the first `images-publish` run: make the seven GHCR packages public
+
+GitHub Container Registry packages are **private by default**, even in a public repository, and the Container Apps environment pulls
+them without a registry credential (the images hold only code that is already public; ruling RB1). After the first successful
+`images-publish` run on `main`, open each package once (your profile or the organisation > Packages > `data-analyst-<target>` >
+Package settings > Change visibility > Public) for all seven targets: `api`, `worker`, `mcp-ledger`, `mcp-vendor`, `mcp-docs`, `jobs`
+and `web`. Then prove it **anonymously** (no `docker login`; log out first with `docker logout ghcr.io` if you were signed in):
+
+```
+export COMMIT=<the commit images-publish ran for>
+for t in api worker mcp-ledger mcp-vendor mcp-docs jobs web; do
+  docker manifest inspect "ghcr.io/godson90/data-analyst-$t:sha-$COMMIT" > /dev/null && echo "$t public" || echo "$t NOT readable"
+done
+```
+
+All seven must print `public`. A package that is still private makes the plan job's digest lookup fail and, later, the app revision
+fail to pull its image.
 
 ## 2. Two Entra app registrations for GitHub OIDC (plan and deploy)
 
@@ -139,7 +158,7 @@ az role assignment create --assignee-object-id "$PLAN_SP" --assignee-principal-t
 The deployment never creates or edits a role definition (a deploy identity that could write role definitions could rewrite the
 reader role and escalate). You create the one custom role it needs, once, from the committed file
 `infra/roles/run-token-public-key-reader.json` (data action `Microsoft.KeyVault/vaults/keys/read` only: no sign, no private key).
-Substitute your subscription and resource group, create the role, and read back its GUID:
+Creating a role definition needs **Owner** or **User Access Administrator** on the resource group (the permission to create role definitions). Substitute your subscription and resource group, create the role, and read back its GUID:
 
 ```
 sed -e "s|<subscription-id>|$SUB|g" -e "s|<resource-group>|$RG|g" infra/roles/run-token-public-key-reader.json > /tmp/reader-role.json
@@ -149,7 +168,7 @@ export READER_ROLE_ID="$(az role definition list --custom-role-only true --name 
 echo "$READER_ROLE_ID"
 ```
 
-Put that GUID in `runTokenReaderRoleId` in `infra/main.parameters.pilot.json` (step 4). Do not change the role afterwards without a
+Put that GUID in `runTokenReaderRoleId` in your filled parameters (step 4). Do not change the role afterwards without a
 change record: the three tool servers hold it.
 
 Now the deploy identity: **Contributor** on the resource group, plus **Role Based Access Control Administrator** with an ABAC
@@ -207,6 +226,8 @@ gh variable set AZURE_SUBSCRIPTION_ID --env pilot --repo "$REPO" --body "$SUB"
 gh variable set AZURE_RESOURCE_GROUP  --env pilot --repo "$REPO" --body "$RG"
 ```
 
+`PILOT_PARAMETERS_JSON` (the filled parameters, step 4) is a variable on **both** environments. It is set in step 4.
+
 Secrets on **`pilot` only** (the plan job never sees a real secret):
 
 ```
@@ -227,9 +248,33 @@ rm -f cert-all.pem
 
 The certificate must match `publicHostName` (step 4).
 
-## 4. Fill `infra/main.parameters.pilot.json`
+## 4. Fill the pilot parameters (kept out of the repository)
 
-Replace every `REPLACE-...` value, commit it to `main` through your normal review. The plan job refuses to run while any remains.
+`infra/main.parameters.pilot.json` stays in the repository as `REPLACE-...` placeholders. **Never commit the filled values**: the admin
+group, user directory, mailbox, host name and Entra and Foundry ids are staff identity data and this repository is public.
+
+1. Copy the committed file to a local file the repository ignores (`infra/*.local.json` is in `.gitignore`):
+
+   ```
+   cp infra/main.parameters.pilot.json infra/main.parameters.pilot.local.json
+   ```
+
+   Edit the copy and replace every `REPLACE-...` value (table below). Leave `images`, `location`, `env` and `prefix` as they are
+   (unless you changed region: then set `location`). You may delete every parameter you did not change; the workflow lays the
+   variable over the committed file, so a full filled copy and a partial one both work. The variable may not set `images` or a secure value
+   (`authSecret`, `entraWebClientSecret`, `tlsCert`); the render step refuses them.
+2. Store the **same** file in the variable `PILOT_PARAMETERS_JSON` on **both** environments:
+
+   ```
+   gh variable set PILOT_PARAMETERS_JSON --env pilot-plan --repo "$REPO" < infra/main.parameters.pilot.local.json
+   gh variable set PILOT_PARAMETERS_JSON --env pilot      --repo "$REPO" < infra/main.parameters.pilot.local.json
+   ```
+
+   Both jobs render the effective parameters from their own copy. The plan job refuses while any `REPLACE-` remains in the rendered
+   file and publishes its sha256; the deploy job renders again and stops if the hash differs, so what-if and create always use
+   identical parameters. Change the variable on both environments together, before you re-run.
+3. Keep the local copy outside git (it is ignored; do not rename it to a name the pattern misses) and do not paste it anywhere.
+   Workflow logs show only placeholder names, never your values.
 
 | Parameter | What to put |
 |---|---|
@@ -248,8 +293,7 @@ Replace every `REPLACE-...` value, commit it to `main` through your normal revie
 | `foundryResourceEndpoint` | `https://<resource>.services.ai.azure.com/anthropic`. The firewall's allowed Foundry host is derived from it, so they cannot disagree. |
 | `foundryDeployments` | Your deployment name for each of `triage`, `invoice_document`, `vendor`, `critic`, `workpaper`, `judge`. |
 
-Leave the `images` block as is: the workflow replaces it with the verified digests for the commit it deploys. Leave `location`,
-`env` and `prefix` unless you changed region.
+The workflow replaces the `images` block with the verified digests for the commit it deploys.
 
 ## 5. DNS
 
@@ -287,8 +331,11 @@ az role assignment create --assignee-object-id "$WORKER_PRINCIPAL" --assignee-pr
 3. Nothing role-related to prepare here: the reader role and the constrained assignment exist from step 2. If the deploy fails with an
    authorization error on a role assignment, read it against the condition in step 2c.
 4. The **deploy** job (environment `pilot`) now waits for you. Approve it (Review deployments). It creates the resources
-   (expect 30 to 60 minutes the first time), runs the `caj-saa-pilot-bootstrap` job (migrations and database roles) and waits for each
-   app (`ca-saa-pilot-web`, `-api`, `-worker`, `-mcp-ledger`, `-mcp-vendor`, `-mcp-docs`) to be `Running`, then for `/healthz`.
+   (expect 30 to 60 minutes the first time), runs the `caj-saa-pilot-bootstrap` job (migrations, the checkpoint tables and database
+   roles), then the `caj-saa-pilot-pilot-load` job (synthetic data, step 9), and only then waits for each app (`ca-saa-pilot-web`,
+   `-api`, `-worker`, `-mcp-ledger`, `-mcp-vendor`, `-mcp-docs`) to be `Running`, then for `/healthz`. The API refuses to start without a
+   data extract and the worker refuses to start without the checkpoint tables, which is why both jobs run first. Each app has its own
+   10 minute deadline, and the wait stops at once when a revision reports `Failed`, `Degraded` or `ActivationFailed`.
 5. If the first create fails while Application Gateway fetches `tls-cert` from Key Vault (role propagation), **re-run the workflow**.
 6. After deploy, check that Application Gateway's backend health is **Healthy**:
    `az network application-gateway show-backend-health --resource-group "$RG" --name agw-saa-pilot`.
@@ -297,15 +344,17 @@ az role assignment create --assignee-object-id "$WORKER_PRINCIPAL" --assignee-pr
 
 ## 9. Load synthetic data and run the smoke checklist
 
-Start the `pilot-load` job once. It generates synthetic data, attests it, runs detection, loads it and seeds cases round-robin to
-the auditors in `userDirectoryJson`:
+The deploy workflow has already run the `pilot-load` job (step 8). It generates synthetic data, attests it, runs detection, loads it
+and seeds cases round-robin to the auditors in `userDirectoryJson`. The job's arguments include `--if-empty` (set in
+`infra/modules/apps.bicep`), so starting it again is harmless: it exits 0 with "already loaded" when data exists. Check the result:
 
 ```
-az containerapp job start --resource-group "$RG" --name caj-saa-pilot-pilot-load
 az containerapp job execution list --resource-group "$RG" --name caj-saa-pilot-pilot-load --output table
 ```
 
-Wait for the execution to show `Succeeded`. Then sign in at `https://<publicHostName>` as each pilot role (with MFA) and check:
+The latest execution shows `Succeeded`. (To start it by hand, for example after you changed the user directory before any case was
+worked, use `az containerapp job start --resource-group "$RG" --name caj-saa-pilot-pilot-load`; it still never reloads over existing
+data, and a full reload needs a fresh database.) Then sign in at `https://<publicHostName>` as each pilot role (with MFA) and check:
 
 - [ ] The case list loads (an auditor sees only assigned cases; supervisor, qa and oversight see the roles' views).
 - [ ] A dossier generates for a case. This also proves the worker reaches the tool servers over the internal environment's TLS and
@@ -315,7 +364,8 @@ Wait for the execution to show `Succeeded`. Then sign in at `https://<publicHost
 - [ ] The audit log screen shows "chain verified".
 - [ ] A tool call appears in the audit log for that dossier run.
 - [ ] Optional egress test: open a shell in the worker with `az containerapp exec --resource-group "$RG" --name ca-saa-pilot-worker --command sh`
-      and request `https://example.com`; it must fail. Seeing the firewall's denied-call log is a monitor query, which is
+      and request `https://example.com`; it must fail. The images have no `curl`, so use Python inside the shell:
+      `python -c "import urllib.request; urllib.request.urlopen('https://example.com', timeout=10)"` (an error or timeout is the pass). Seeing the firewall's denied-call log is a monitor query, which is
       private-only (step 11); you can rely on the failed request alone.
 - [ ] No page offers an original invoice file (expected: document viewing is dev-only in the pilot).
 

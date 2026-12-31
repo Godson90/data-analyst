@@ -12,7 +12,7 @@ The State Auditor's Office reviews government spending mostly by statistical sam
 - Boundary: the authorisation boundary, data-flow diagram with trust boundaries, data classification and the control table (each control with its file, its test and an honest status) are in `docs/system-boundary.md`. The threats met in this plan and the residual risks are in `docs/threat-model.md`.
 - Not yet built: contract analysis, its tool server and its documents (Plan C). Built but never run live: Entra sign-in, Key Vault signing and the hosted network (Plan B; waiting on the user's tenant registrations and first deployment).
 
-**Hosted pilot (Plan B: built, not deployed).** Bicep in `infra/` (entry `main.bicep`, parameters `main.parameters.pilot.json`):
+**Hosted pilot (Plan B: built, not deployed).** Bicep in `infra/` (entry `main.bicep`, placeholder parameters `main.parameters.pilot.json`, filled values in the `PILOT_PARAMETERS_JSON` environment variable, never committed):
 - `hub.bicep`: hub VNet with the firewall, firewall-management, Application Gateway and link-scope subnets, their NSGs, and the eight shared private DNS zones. No Bastion, no jump box.
 - `firewall.bicep`: Azure Firewall Basic; the only way out of the spoke is an application-rule allow-list (the Foundry host derived from `foundryResourceEndpoint`, Entra ID, image registries, Container Apps platform hosts).
 - `appgw.bicep`: Application Gateway WAF_v2 (OWASP rules, Prevention mode), the only public ingress, TLS with the operator's certificate read from Key Vault by its own identity, forwarding to the web app only.
