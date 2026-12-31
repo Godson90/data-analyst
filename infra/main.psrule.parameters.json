@@ -35,6 +35,9 @@
     "entraWebClientSecret": {
       "value": "psrule-fake-entraWebClientSecret-placeholder"
     },
+    "runTokenReaderRoleId": {
+      "value": "00000000-0000-0000-0000-000000000000"
+    },
     "runTokenKeyExpiry": {
       "value": "2027-12-31"
     },

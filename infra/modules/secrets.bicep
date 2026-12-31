@@ -17,6 +17,10 @@ param entraWebClientSecret string
 @secure()
 param tlsCert string
 
+@description('GUID of the custom role "Run-token public key reader", created by the user from infra/roles/run-token-public-key-reader.json before deploying. The deployment never creates or edits a role definition.')
+param runTokenReaderRoleId string
+
+var readerRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', runTokenReaderRoleId)
 var cryptoUser = '12338af0-0e69-4776-bea7-57ae8d297424' // Key Vault Crypto User
 var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
 var mcpServices = ['mcp-ledger', 'mcp-vendor', 'mcp-docs']
@@ -71,25 +75,6 @@ resource tlsCertRes 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
   }
 }
 
-// Custom role: read the public part of a key only (RB2). Data-plane permission, no actions.
-resource publicKeyReader 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
-  name: guid(resourceGroup().id, 'run-token-public-key-reader')
-  properties: {
-    roleName: 'Run-token public key reader (${resourceGroup().name})'
-    description: 'Read properties and public material of a Key Vault key. No sign, no private key.'
-    type: 'CustomRole'
-    permissions: [
-      {
-        actions: []
-        notActions: []
-        dataActions: ['Microsoft.KeyVault/vaults/keys/read']
-        notDataActions: []
-      }
-    ]
-    assignableScopes: [resourceGroup().id]
-  }
-}
-
 resource workerSign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: runToken
   name: guid(runToken.id, identities.worker.principalId, cryptoUser)
@@ -103,11 +88,11 @@ resource workerSign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 resource mcpRead 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
   for s in mcpServices: {
     scope: runToken
-    name: guid(runToken.id, identities[s].principalId, publicKeyReader.id)
+    name: guid(runToken.id, identities[s].principalId, readerRole)
     properties: {
       principalId: identities[s].principalId
       principalType: 'ServicePrincipal'
-      roleDefinitionId: publicKeyReader.id
+      roleDefinitionId: readerRole
     }
   }
 ]

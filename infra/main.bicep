@@ -42,6 +42,8 @@ param entraWebClientSecret string
 @secure()
 @description('Base64 PFX of the public web address certificate. Supplied at deploy time; never committed.')
 param tlsCert string
+@description('GUID of the custom role "Run-token public key reader" (create it from infra/roles/run-token-public-key-reader.json first; see docs/runbooks/pilot-deploy.md).')
+param runTokenReaderRoleId string
 param postgresSkuName string = 'Standard_D2ds_v5'
 param postgresStorageGB int = 128
 
@@ -212,6 +214,7 @@ module secrets 'modules/secrets.bicep' = {
     vaultName: keyvault.outputs.keyVaultName
     identities: identities.outputs.identities
     runTokenKeyExpiry: runTokenKeyExpiry
+    runTokenReaderRoleId: runTokenReaderRoleId
     authSecret: authSecret
     entraWebClientSecret: entraWebClientSecret
     tlsCert: tlsCert

@@ -1,0 +1,10 @@
+{
+  "Name": "Run-token public key reader (<resource-group>)",
+  "IsCustom": true,
+  "Description": "Read properties and public material of a Key Vault key. No sign, no private key.",
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": ["Microsoft.KeyVault/vaults/keys/read"],
+  "NotDataActions": [],
+  "AssignableScopes": ["/subscriptions/<subscription-id>/resourceGroups/<resource-group>"]
+}

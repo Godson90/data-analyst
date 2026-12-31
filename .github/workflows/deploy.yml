@@ -24,8 +24,11 @@
 #                    "Microsoft.Resources/deployments/read",
 #                    "Microsoft.Resources/deployments/operationStatuses/read"],
 #        "NotActions": [], "AssignableScopes": ["/subscriptions/<id>/resourceGroups/<group>"]}
-#   * Deploy identity roles: Contributor plus User Access Administrator (or the narrower role-assignment
-#     rights the template needs) on the resource group.
+#   * Deploy identity roles on the resource group: Contributor plus Role Based Access Control
+#     Administrator constrained by an ABAC condition to the three roles this template assigns (Key Vault
+#     Crypto User, Key Vault Secrets User, the custom run-token public key reader), to service principals.
+#     The deployment creates no role definition: the user creates the custom role from
+#     infra/roles/run-token-public-key-reader.json and passes its GUID as runTokenReaderRoleId.
 #   * Fill every REPLACE- value in infra/main.parameters.pilot.json (the plan job refuses otherwise).
 name: deploy-pilot
 

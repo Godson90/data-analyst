@@ -554,11 +554,16 @@ def _triple(r: dict, variables: dict) -> tuple[str, str, str]:
         ), principal
         who = "mcp"
     role = r["properties"]["roleDefinitionId"]
-    if role.startswith("[subscriptionResourceId("):
+    if role.startswith("[subscriptionResourceId(") :
         var = re.search(r"variables\('(\w+)'\)", role)[1]
         role = variables[var]  # the compiled GUID, checked against the expected built-in roles
     else:
-        assert role.startswith("[resourceId('Microsoft.Authorization/roleDefinitions', guid("), role
+        # the custom reader role is created by the user from infra/roles/*.json; only its id is a parameter
+        assert role == "[variables('readerRole')]", role
+        assert variables["readerRole"] == (
+            "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', "
+            "parameters('runTokenReaderRoleId'))]"
+        )
         role = "custom"
     scope = re.fullmatch(
         r"\[resourceId\('Microsoft.KeyVault/vaults/(keys|secrets)', parameters\('vaultName'\), "
@@ -613,16 +618,29 @@ def test_run_token_key_is_ec_p256_with_an_expiry_and_rotation_notice(arm):
     )
 
 
-def test_public_key_reader_role_is_one_data_action(arm):
+def test_deployment_creates_no_role_definition_and_takes_the_reader_role_id(arm):
     sec, _ = _assignments(arm)
-    (role,) = resources(sec, "Microsoft.Authorization/roleDefinitions")
-    (perm,) = role["properties"]["permissions"]
-    assert perm["actions"] == []
-    assert perm["dataActions"] == ["Microsoft.KeyVault/vaults/keys/read"]
-    assert not perm.get("notActions") and not perm.get("notDataActions")
-    assert role["properties"]["assignableScopes"] == ["[resourceGroup().id]"]
-    assert role["name"].startswith("[guid(")
+    assert not resources(sec, "Microsoft.Authorization/roleDefinitions")
+    assert not resources(arm, "Microsoft.Authorization/roleDefinitions")
+    assert "defaultValue" not in arm["parameters"]["runTokenReaderRoleId"]
+    assert "defaultValue" not in sec["parameters"]["runTokenReaderRoleId"]
+    d, _ = _module(arm, "secrets")
+    assert d["properties"]["parameters"]["runTokenReaderRoleId"]["value"] == (
+        "[parameters('runTokenReaderRoleId')]"
+    )
     assert sec["variables"]["mcpServices"] == ["mcp-ledger", "mcp-vendor", "mcp-docs"]
+    pf = json.loads((ROOT / "infra" / "main.psrule.parameters.json").read_text())["parameters"]
+    assert pf["runTokenReaderRoleId"]["value"] == "00000000-0000-0000-0000-000000000000"
+
+
+def test_committed_public_key_reader_role_is_one_data_action():
+    role = json.loads((ROOT / "infra" / "roles" / "run-token-public-key-reader.json").read_text())
+    assert role["Actions"] == [] and role["NotActions"] == []
+    assert role["DataActions"] == ["Microsoft.KeyVault/vaults/keys/read"]
+    assert role["NotDataActions"] == []
+    (scope,) = role["AssignableScopes"]
+    assert scope == "/subscriptions/<subscription-id>/resourceGroups/<resource-group>"
+    assert role["Name"].startswith("Run-token public key reader")
 
 
 def _walk_outputs(template: dict):
@@ -1048,6 +1066,7 @@ def test_new_parameters_are_required_and_covered_by_the_psrule_file(arm):
         "userDirectoryJson",
         "foundryResourceEndpoint",
         "foundryDeployments",
+        "runTokenReaderRoleId",
     }
     for name in required:
         assert "defaultValue" not in arm["parameters"][name], name

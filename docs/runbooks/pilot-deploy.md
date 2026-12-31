@@ -77,7 +77,7 @@ The workflow uses two identities so the approval gate cannot be bypassed (see th
 | Identity | GitHub environment | Federated subject | Roles on the resource group |
 |---|---|---|---|
 | `pilot-plan` app registration | `pilot-plan` (no reviewers, no secrets) | `repo:Godson90/data-analyst:environment:pilot-plan` | Reader, plus the custom role `Pilot what-if` |
-| `pilot-deploy` app registration | `pilot` (required reviewers, the secrets) | `repo:Godson90/data-analyst:environment:pilot` | Contributor, plus the custom role `Pilot role-definition writer`, plus Role Based Access Control Administrator with a condition |
+| `pilot-deploy` app registration | `pilot` (required reviewers, the secrets) | `repo:Godson90/data-analyst:environment:pilot` | Contributor, plus Role Based Access Control Administrator with a condition (three fixed roles, service principals only) |
 
 Each federated credential binds one environment. A role belongs to the identity, so never give the plan identity a write role.
 
@@ -134,48 +134,43 @@ az role assignment create --assignee-object-id "$PLAN_SP" --assignee-principal-t
 az role assignment create --assignee-object-id "$PLAN_SP" --assignee-principal-type ServicePrincipal --role "Pilot what-if" --scope "$RG_ID"
 ```
 
-### 2c. Deploy identity: Contributor, a role-definition writer, and a constrained role-assignment writer
+### 2c. The custom reader role, then the deploy identity
 
-The deployment creates one custom role definition (`Run-token public key reader`, in `infra/modules/secrets.bicep`) and assigns three
-roles. **Contributor and Role Based Access Control Administrator do not include `Microsoft.Authorization/roleDefinitions/write`**
-(Contributor's NotActions remove `Microsoft.Authorization/*/Write`), so the deploy identity needs a narrow custom role for it. Save as
-`roledef-writer.json`:
-
-```
-{"Name": "Pilot role-definition writer", "IsCustom": true,
- "Description": "Create and update the custom role definition that the pilot deployment owns (resource-group scope only).",
- "Actions": ["Microsoft.Authorization/roleDefinitions/read",
-             "Microsoft.Authorization/roleDefinitions/write"],
- "NotActions": [], "AssignableScopes": ["/subscriptions/<subscription-id>/resourceGroups/<resource-group-name>"]}
-```
+The deployment never creates or edits a role definition (a deploy identity that could write role definitions could rewrite the
+reader role and escalate). You create the one custom role it needs, once, from the committed file
+`infra/roles/run-token-public-key-reader.json` (data action `Microsoft.KeyVault/vaults/keys/read` only: no sign, no private key).
+Substitute your subscription and resource group, create the role, and read back its GUID:
 
 ```
-az role definition create --role-definition @roledef-writer.json
-az role assignment create --assignee-object-id "$DEPLOY_SP" --assignee-principal-type ServicePrincipal --role Contributor --scope "$RG_ID"
-az role assignment create --assignee-object-id "$DEPLOY_SP" --assignee-principal-type ServicePrincipal --role "Pilot role-definition writer" --scope "$RG_ID"
+sed -e "s|<subscription-id>|$SUB|g" -e "s|<resource-group>|$RG|g" infra/roles/run-token-public-key-reader.json > /tmp/reader-role.json
+az role definition create --role-definition @/tmp/reader-role.json
+rm -f /tmp/reader-role.json
+export READER_ROLE_ID="$(az role definition list --custom-role-only true --name "Run-token public key reader ($RG)" --query "[0].name" --output tsv)"
+echo "$READER_ROLE_ID"
 ```
 
-This role can write any custom role whose assignable scope is within the resource group. It cannot assign anything by itself; the
-assignment right below is constrained.
+Put that GUID in `runTokenReaderRoleId` in `infra/main.parameters.pilot.json` (step 4). Do not change the role afterwards without a
+change record: the three tool servers hold it.
 
-Now Role Based Access Control Administrator with an ABAC condition limited to the roles this deployment assigns. Every role
-assignment in the Bicep is in `infra/modules/secrets.bicep` (no other module assigns a role):
+Now the deploy identity: **Contributor** on the resource group, plus **Role Based Access Control Administrator** with an ABAC
+condition limited to the roles this deployment assigns. Nothing else (no right to write role definitions). Every role assignment in
+the Bicep is in `infra/modules/secrets.bicep` (no other module assigns a role):
 
 | Role | Id | Assigned to |
 |---|---|---|
 | Key Vault Crypto User | `12338af0-0e69-4776-bea7-57ae8d297424` | worker identity, on the `run-token` key |
 | Key Vault Secrets User | `4633458b-17de-408a-b874-0445c86b69e6` | web identity (`auth-secret`, `entra-web-client-secret`), Application Gateway identity (`tls-cert`) |
-| `Run-token public key reader (<resource-group-name>)` (custom) | its id is `guid(resourceGroup().id, 'run-token-public-key-reader')` | the three tool-server identities, on the `run-token` key |
+| `Run-token public key reader (<resource-group-name>)` (custom, from the JSON above) | `$READER_ROLE_ID` | the three tool-server identities, on the `run-token` key |
 
-The custom role's id depends on your resource group id, so it is not known yet. **First create the assignment with the two built-in
-roles only**, then add the third id in step 8 before you approve the first deploy (the plan job's what-if lists it). Without the custom
-role in the condition, the first deploy fails at the tool-server role assignments.
+```
+az role assignment create --assignee-object-id "$DEPLOY_SP" --assignee-principal-type ServicePrincipal --role Contributor --scope "$RG_ID"
+```
 
 Condition (syntax checked against Microsoft's "delegate role assignment management with conditions" examples; condition version 2.0).
 `GUIDS` holds the allowed role ids:
 
 ```
-GUIDS="12338af0-0e69-4776-bea7-57ae8d297424, 4633458b-17de-408a-b874-0445c86b69e6"
+GUIDS="12338af0-0e69-4776-bea7-57ae8d297424, 4633458b-17de-408a-b874-0445c86b69e6, ${READER_ROLE_ID}"
 CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${GUIDS}} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${GUIDS}} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}))"
 az role assignment create --assignee-object-id "$DEPLOY_SP" --assignee-principal-type ServicePrincipal \
   --role "Role Based Access Control Administrator" --scope "$RG_ID" \
@@ -185,6 +180,11 @@ az role assignment create --assignee-object-id "$DEPLOY_SP" --assignee-principal
 The condition limits both creating and deleting role assignments to those roles and to service-principal (managed identity)
 principals. Managed identities appear as `ServicePrincipal`. If a deploy later fails with an authorization error on a role
 assignment, read the error before widening the condition.
+
+What this leaves the deploy identity able to do (a risk you accept, gated by `main`-only branches plus your approval): with
+Contributor it can change any resource in the resource group, and it can assign exactly these three roles to managed identities in
+the group (for example, give another identity signing rights on the run-token key). It cannot create or edit a role definition, assign
+any other role, or assign to a user or group.
 
 ## 3. GitHub environments, variables and secrets
 
@@ -212,7 +212,8 @@ Secrets on **`pilot` only** (the plan job never sees a real secret):
 ```
 openssl rand -base64 32 | gh secret set AUTH_SECRET --env pilot --repo "$REPO"
 gh secret set ENTRA_WEB_CLIENT_SECRET --env pilot --repo "$REPO"      # paste the web app client secret value when prompted
-base64 -i cert.pfx | tr -d '\n' | gh secret set TLS_CERT_PFX_BASE64 --env pilot --repo "$REPO"
+base64 -i cert.pfx | tr -d '\n' | gh secret set TLS_CERT_PFX_BASE64 --env pilot --repo "$REPO"   # macOS
+base64 -w0 cert.pfx | gh secret set TLS_CERT_PFX_BASE64 --env pilot --repo "$REPO"                # GNU/Linux
 ```
 
 Certificate: Application Gateway reads the certificate from Key Vault as a secret, so the PFX must have **no password** and include the
@@ -236,6 +237,7 @@ Replace every `REPLACE-...` value, commit it to `main` through your normal revie
 | `alertEmail` | The operator mailbox for alerts and budget notices. It is the only way you learn of problems (step 11, monitor blind spot). |
 | `budgetStartDate` | First day of a month, `yyyy-MM-dd` (for example the first of the current or next month). Fixed so a redeploy never changes it. |
 | `runTokenKeyExpiry` | `yyyy-MM-dd`, at most one year ahead. Key Vault notifies 30 days before; rotate before it (`docs/runbooks/run-token-rotation.md`). |
+| `runTokenReaderRoleId` | `$READER_ROLE_ID` from step 2c (a GUID). |
 | `entraTenantId` | `<tenant-id>`. |
 | `entraApiAudience` | `api://<api client id>` (the API app registration). |
 | `entraApiScope` | `api://<api client id>/Cases.ReadWrite`. |
@@ -282,11 +284,8 @@ az role assignment create --assignee-object-id "$WORKER_PRINCIPAL" --assignee-pr
 2. The **plan** job (environment `pilot-plan`, no secrets) verifies every image digest and its attestation, then runs what-if.
    Open the run summary. It lists each change as `Create`, `Modify` and so on with the resource id. On a first deploy everything is
    `Create`. Read it. Nothing unexpected should be `Delete`.
-3. Find the line for `Microsoft.Authorization/roleDefinitions/<guid>` in the what-if summary. Add that guid to `GUIDS` in step 2c and
-   re-create the constrained assignment: find the old one with
-   `az role assignment list --assignee "$DEPLOY_SP" --scope "$RG_ID" --role "Role Based Access Control Administrator" --query "[].id" --output tsv`,
-   delete it with `az role assignment delete --ids <id>`, then repeat the `az role assignment create` from step 2c with the three ids
-   in `GUIDS`. Do this **before** approving. (After the first deploy you may leave all three ids in place.)
+3. Nothing role-related to prepare here: the reader role and the constrained assignment exist from step 2. If the deploy fails with an
+   authorization error on a role assignment, read it against the condition in step 2c.
 4. The **deploy** job (environment `pilot`) now waits for you. Approve it (Review deployments). It creates the resources
    (expect 30 to 60 minutes the first time), runs the `caj-saa-pilot-bootstrap` job (migrations and database roles) and waits for each
    app (`ca-saa-pilot-web`, `-api`, `-worker`, `-mcp-ledger`, `-mcp-vendor`, `-mcp-docs`) to be `Running`, then for `/healthz`.
@@ -349,14 +348,15 @@ month when always on; stopping them 14 hours a day and all weekend would remove 
 (no password, full chain), replace the GitHub secret, and re-run the workflow:
 
 ```
-base64 -i new-cert.pfx | tr -d '\n' | gh secret set TLS_CERT_PFX_BASE64 --env pilot --repo "$REPO"
+base64 -i new-cert.pfx | tr -d '\n' | gh secret set TLS_CERT_PFX_BASE64 --env pilot --repo "$REPO"   # macOS
+base64 -w0 new-cert.pfx | gh secret set TLS_CERT_PFX_BASE64 --env pilot --repo "$REPO"                # GNU/Linux
 ```
 
 The deployment writes a new `tls-cert` secret version. Application Gateway picks up the new version within 4 hours (it polls Key
 Vault for the secret). Check the served certificate afterwards: `openssl s_client -connect <publicHostName>:443 -servername <publicHostName> </dev/null | openssl x509 -noout -dates`.
 
 **Run-token key**: rotation is in `docs/runbooks/run-token-rotation.md`. Key Vault has public access disabled, so key operations
-need a change record there.
+need a change record there (a time-boxed, verified vault opening is described in that runbook).
 
 **Monitor query access (change record).** The Log Analytics workspace disables public ingestion and, by default, public query
 (`monitorQueryAccess` = `Disabled`), and the private link scope allows private access only. Operators therefore cannot read logs
@@ -364,8 +364,9 @@ from a laptop. This is a deliberate blind spot: what you see is the alert email 
 stale, budget). Diagnostic settings and alert rules run on the Azure backbone and are unaffected. The pilot has no jump box or
 Bastion, so there is no machine inside the network to query from either. To read logs (for example a firewall denial), open a change
 record, set `monitorQueryAccess` to `Enabled` (add `"monitorQueryAccess": { "value": "Enabled" }` to the parameters file on a
-reviewed branch merged to `main`), run the workflow, query, then set it back to `Disabled` and run the workflow again. Record who,
-when and why. Azure Monitor's private DNS zones in `hub.bicep` are commercial-cloud names; Azure Government needs the `.us` variants.
+reviewed branch merged to `main`), run the workflow, query, then set it back to `Disabled` and run the workflow again. Keep it open
+for at most 24 hours. Verify it is closed again: `az monitor log-analytics workspace show --resource-group "$RG" --workspace-name log-saa-pilot --query publicNetworkAccessForQuery --output tsv`
+must print `Disabled`. Record who, when, why and that check. Azure Monitor's private DNS zones in `hub.bicep` are commercial-cloud names; Azure Government needs the `.us` variants.
 
 ## 12. Tear-down
 
@@ -378,5 +379,5 @@ az group delete --name "$RG"
 Key Vault has purge protection and 90-day soft delete, so the vault name stays reserved for 90 days after deletion and the vault
 cannot be purged earlier. The vault name is derived from the resource group id, so recreating a group with the same name in the same
 subscription collides with the soft-deleted vault; use a different group name for a redeploy. Remove the two app registrations, the custom roles
-(`Pilot what-if`, `Pilot role-definition writer`) and the GitHub environments if you will not redeploy. The storage immutability
+(`Pilot what-if`, `Run-token public key reader`) and the GitHub environments if you will not redeploy. The storage immutability
 policy is never locked by this deployment; if someone locked it, the account cannot be deleted until the retention period ends.

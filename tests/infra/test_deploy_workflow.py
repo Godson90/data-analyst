@@ -184,6 +184,7 @@ def test_pilot_parameters_are_placeholders_and_hold_no_secure_values():
         "userDirectoryJson",
         "budgetStartDate",
         "runTokenKeyExpiry",
+        "runTokenReaderRoleId",
     ]
     for name in user_values:
         assert str(params[name]["value"]).startswith("REPLACE-"), name
@@ -239,3 +240,15 @@ def test_scripts_require_a_resource_group_and_state_who_runs_them(tmp_path):
         assert "set -euo pipefail" in text
         assert "Claude never runs" in text
         assert _run(script, tmp_path=tmp_path).returncode != 0
+
+
+def test_deploy_identity_has_no_role_definition_writer():
+    for path in (
+        WORKFLOW,
+        ROOT / "docs" / "runbooks" / "pilot-deploy.md",
+        ROOT / "docs" / "threat-model.md",
+        ROOT / "docs" / "system-boundary.md",
+    ):
+        text = path.read_text()
+        assert "roleDefinitions/write" not in text, path
+        assert "role-definition writer" not in text, path
