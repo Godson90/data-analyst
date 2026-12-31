@@ -160,3 +160,156 @@ jobs:
             --allow-parse-error infra/main.bicep \
             --allow-parse-error infra/modules/network.bicep \
             --allow-parse-error infra/modules/postgres.bicep
+
+  # Images: every target is built, checked (UID 10001, nothing writable under /app), scanned by Trivy
+  # (HIGH/CRITICAL with a fix available fails) and gets a CycloneDX SBOM. This job has read-only
+  # permissions so pull requests (including forks) never see a registry or attestation token.
+  images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: api, context: ., file: Dockerfile }
+          - { target: worker, context: ., file: Dockerfile }
+          - { target: mcp-ledger, context: ., file: Dockerfile }
+          - { target: mcp-vendor, context: ., file: Dockerfile }
+          - { target: mcp-docs, context: ., file: Dockerfile }
+          - { target: jobs, context: ., file: Dockerfile }
+          - { target: web, context: web, file: web/Dockerfile }
+    env:
+      TRIVY_VERSION: "0.77.0"
+      # sha256 of trivy_0.77.0_Linux-64bit.tar.gz, from the release's trivy_0.77.0_checksums.txt
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build ${{ matrix.target }} (not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target == 'web' && 'runtime' || matrix.target }}
+          build-args: GIT_SHA=${{ github.sha }}
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: local/${{ matrix.target }}:ci
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+      - name: Image runs as UID 10001 and nothing under /app is writable
+        run: tests/images/test_images.sh local/${{ matrix.target }}:ci
+      - name: Install Trivy (pinned version, checksum verified)
+        run: |
+          curl -sSfL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o trivy.tgz
+          echo "${TRIVY_SHA256}  trivy.tgz" | sha256sum -c -
+          mkdir trivy-bin && tar -xzf trivy.tgz -C trivy-bin trivy
+          echo "$PWD/trivy-bin" >> "$GITHUB_PATH"
+      - name: Trivy gate (HIGH/CRITICAL with a fix available fails)
+        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress local/${{ matrix.target }}:ci
+      - name: CycloneDX SBOM
+        run: trivy image --format cyclonedx --output sbom-${{ matrix.target }}.cdx.json --no-progress local/${{ matrix.target }}:ci
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-sbom-${{ matrix.target }}
+          path: sbom-${{ matrix.target }}.cdx.json
+          if-no-files-found: error
+
+  # main only: push to GHCR (digest + sha-<commit> tag, never latest), then attest provenance and
+  # the SBOM on the pushed digest. Runs only after every image passed the gate above.
+  images-publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: api, context: ., file: Dockerfile }
+          - { target: worker, context: ., file: Dockerfile }
+          - { target: mcp-ledger, context: ., file: Dockerfile }
+          - { target: mcp-vendor, context: ., file: Dockerfile }
+          - { target: mcp-docs, context: ., file: Dockerfile }
+          - { target: jobs, context: ., file: Dockerfile }
+          - { target: web, context: web, file: web/Dockerfile }
+    env:
+      IMAGE: ghcr.io/godson90/data-analyst-${{ matrix.target }}
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ${{ matrix.target }}
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target == 'web' && 'runtime' || matrix.target }}
+          build-args: GIT_SHA=${{ github.sha }}
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+      - name: Install Trivy (pinned version, checksum verified)
+        run: |
+          curl -sSfL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o trivy.tgz
+          echo "${TRIVY_SHA256}  trivy.tgz" | sha256sum -c -
+          mkdir trivy-bin && tar -xzf trivy.tgz -C trivy-bin trivy
+          echo "$PWD/trivy-bin" >> "$GITHUB_PATH"
+      - name: CycloneDX SBOM of the pushed digest
+        run: trivy image --format cyclonedx --output sbom.cdx.json --no-progress "${IMAGE}@${{ steps.push.outputs.digest }}"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom.cdx.json
+          push-to-registry: true
+      - name: Record digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir digests
+          echo "${IMAGE}@${DIGEST}" > "digests/${{ matrix.target }}.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-digest-${{ matrix.target }}
+          path: digests/${{ matrix.target }}.txt
+          if-no-files-found: error
+
+  images-summary:
+    needs: images-publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+      - name: List every name@sha256:digest
+        run: |
+          {
+            echo "## Images pushed for ${GITHUB_SHA}"
+            echo
+            echo '```'
+            cat digests/*.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$(cat digests/*.txt | wc -l)" -eq 7

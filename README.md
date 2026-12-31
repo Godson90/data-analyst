@@ -17,6 +17,10 @@ export DATABASE_URL=postgresql://audit:audit@127.0.0.1:5433/audit_test
 .venv/bin/ruff check .
 ```
 
+## Container images
+
+Each service has one non-root (UID 10001) image: `api`, `worker`, `mcp-ledger`, `mcp-vendor`, `mcp-docs` and `jobs` are targets of the root `Dockerfile`, and `web` is built from `web/Dockerfile`. CI builds, scans (Trivy) and SBOMs every image on every pull request. On `main` it pushes them to `ghcr.io/godson90/data-analyst-<target>` tagged `sha-<commit>`, attests provenance and SBOM, and lists each `name@sha256:digest` in the job summary; deployments use the digest only. To build and check one locally: `docker build --target api --build-arg GIT_SHA=$(git rev-parse HEAD) -t local/api . && tests/images/test_images.sh local/api` (for the web image: `docker build -t local/web web`).
+
 ## Database roles
 
 Migration 0012 creates NOLOGIN group roles `mcp_reader` (read-only, narrow grants) and `app_runtime`

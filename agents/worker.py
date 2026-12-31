@@ -166,8 +166,12 @@ def _configure_verify_event_log() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the agent job worker pool.")
-    parser.add_argument("--url", required=True)
+    parser.add_argument("--url", default=None, help="database URL (default: $DATABASE_URL)")
     args = parser.parse_args()
+    # The image CMD carries no --url; with Entra auth the URL has no password (Task 3).
+    args.url = args.url or os.environ.get("DATABASE_URL")
+    if not args.url:
+        parser.error("--url or the DATABASE_URL environment variable is required")
     env = check_worker_env()
     _configure_verify_event_log()
     from agents.run_token import run_token_ttl, signer_from_env

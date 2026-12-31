@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 import uuid
@@ -44,7 +46,14 @@ def hash_frame(df: pd.DataFrame) -> str:
     return hashlib.sha256(h).hexdigest()
 
 
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
 def _code_version() -> str:
+    # Container images have no .git: CI bakes the commit in as APP_GIT_SHA.
+    baked = os.environ.get("APP_GIT_SHA", "")
+    if _FULL_SHA.fullmatch(baked):
+        return baked
     try:
         r = subprocess.run(
             ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
