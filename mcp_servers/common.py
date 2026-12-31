@@ -43,8 +43,10 @@ def bearer_token(headers: Mapping[str, str] | None) -> str | None:
     return None
 
 
-def _run_scope(ctx: Context, public_keys: Mapping[str, Any]) -> RunScope:
-    token = bearer_token(ctx.headers)
+def _run_scope(headers: Mapping[str, str] | None, public_keys: Mapping[str, Any]) -> RunScope:
+    """Verify the run token. May block on a Key Vault key refresh, so callers run it in a
+    worker thread, never on the event loop."""
+    token = bearer_token(headers)
     if token is None:
         raise ToolError("unauthorized: missing run token")
     try:
@@ -78,11 +80,12 @@ def _wrap(
     hints = inspect.get_annotations(fn, eval_str=True)
 
     async def wrapper(*, ctx: Context, **kwargs: Any) -> dict[str, Any]:
-        run = _run_scope(ctx, public_keys)
-        if tool_name not in run.tools:
-            raise ToolError("unauthorized: tool not allowed")
+        headers = ctx.headers  # read on the loop; verification below runs in the thread
 
         def call() -> dict:
+            run = _run_scope(headers, public_keys)
+            if tool_name not in run.tools:
+                raise ToolError("unauthorized: tool not allowed")
             check_run(pool, run.run_id)
             try:
                 scope = load_scope(pool, run.case_id)

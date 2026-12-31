@@ -24,8 +24,11 @@ def assert_runtime_role(pool, group: str) -> None:
                 " AND tableowner = current_user ORDER BY tablename"
             )
         ]
-        read_only = conn.execute("SELECT current_setting('default_transaction_read_only') AS v"
-                                 ).fetchone()["v"]
+        # The login's own role setting (set by provisioning), not the session value: the
+        # service's DSN also forces the session value, which would make a session check vacuous.
+        read_only = conn.execute(
+            "SELECT coalesce(rolconfig @> ARRAY['default_transaction_read_only=on'], false) AS v"
+            " FROM pg_roles WHERE rolname = current_user").fetchone()["v"]
         conn.rollback()
     name = me["name"]
     problems: list[str] = []
@@ -39,8 +42,8 @@ def assert_runtime_role(pool, group: str) -> None:
         problems.append(f"owns tables in schema public ({', '.join(owned[:3])})")
     if not me["member"]:
         problems.append(f"is not a member of {group}")
-    if group == "mcp_reader" and read_only != "on":
-        problems.append("does not default to read only transactions")
+    if group == "mcp_reader" and not read_only:
+        problems.append("is not configured to default to read only transactions")
     if problems:
         raise RuntimeError(f"database role {name!r} is not fit to run this service: "
                            + "; ".join(problems))

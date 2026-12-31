@@ -213,10 +213,12 @@ class KeyVaultPublicKeys:
             fresh = self._fetch()  # Key Vault I/O happens outside the lock
         except Exception:  # keep trusting the keys already loaded
             LOG.exception("run-token public key refresh failed")
+        finally:  # also on BaseException (cancellation, interrupt): never leave the claim set
+            with self._lock:
+                if fresh is not None:
+                    self._keys = fresh
+                self._reloading = False
         with self._lock:
-            if fresh is not None:
-                self._keys = fresh
-            self._reloading = False
             return self._keys.get(kid, default)
 
     def __bool__(self) -> bool:
@@ -242,9 +244,18 @@ def signer_from_env() -> TokenSigner:
     ``MCP_RUN_TOKEN_SIGNING_KEY``; neither is an error."""
     key_id = (os.environ.get(KEY_VAULT_KEY_ID_ENV) or "").strip()
     if key_id:
-        from azure.identity import DefaultAzureCredential
+        client_id = (os.environ.get("AZURE_CLIENT_ID") or "").strip()
+        if client_id:
+            from azure.identity import ManagedIdentityCredential
 
-        return KeyVaultSigner(key_id, DefaultAzureCredential())
+            credential: Any = ManagedIdentityCredential(client_id=client_id)
+        elif os.environ.get("APP_ENV") in ("pilot", "prod"):
+            raise RuntimeError("AZURE_CLIENT_ID is required to sign with Key Vault in pilot/prod")
+        else:  # dev only: a developer's own `az login`
+            from azure.identity import DefaultAzureCredential
+
+            credential = DefaultAzureCredential()
+        return KeyVaultSigner(key_id, credential)
     pem = os.environ.get(SIGNING_KEY_ENV)
     if pem and pem.strip():
         key = serialization.load_pem_private_key(pem.strip().encode("ascii"), password=None)

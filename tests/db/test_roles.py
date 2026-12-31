@@ -208,8 +208,16 @@ def test_wrong_group_refused(make_login):
         _check(make_login("app_runtime"), "mcp_reader")
 
 
-def test_reader_must_be_read_only(make_login):
-    with pytest.raises(RuntimeError, match="read only"):
-        _check(make_login("mcp_reader"), "mcp_reader",
-               options="-c default_transaction_read_only=off")
+def test_reader_must_be_read_only(database_url, make_login):
+    """A login whose role config lacks default_transaction_read_only=on is refused, whatever the
+    connection options say (the DSN option made the old session-level check vacuous)."""
+    from psycopg.conninfo import conninfo_to_dict
 
+    url = make_login("mcp_reader")
+    login = conninfo_to_dict(url)["user"]
+    _check(url, "mcp_reader")  # configured: accepted
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("ALTER ROLE {} RESET default_transaction_read_only")
+                     .format(sql.Identifier(login)))
+    with pytest.raises(RuntimeError, match="read only"):
+        _check(url, "mcp_reader", options="-c default_transaction_read_only=on")

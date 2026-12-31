@@ -547,3 +547,47 @@ def test_public_keys_from_env_uses_key_vault_when_set(monkeypatch):
     monkeypatch.delenv("MCP_RUN_TOKEN_PUBLIC_KEYS", raising=False)
     assert isinstance(run_token.public_keys_from_env(), Keys)
     assert seen["url"] == URL and seen["cred"] == {"client_id": "cid"}
+
+
+def test_signer_from_env_uses_the_managed_identity_by_client_id(monkeypatch):
+    import azure.identity
+    import azure.keyvault.keys.crypto as kv
+
+    made = []
+    monkeypatch.setattr(kv, "CryptographyClient", _FakeCryptographyClient)
+    monkeypatch.setattr(azure.identity, "ManagedIdentityCredential",
+                        lambda **kw: made.append(kw) or "mi-cred")
+    monkeypatch.setattr(azure.identity, "DefaultAzureCredential",
+                        lambda: pytest.fail("pilot must not use DefaultAzureCredential"))
+    monkeypatch.setenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", "https://x.vault.azure.net/keys/k/v2")
+    monkeypatch.setenv("AZURE_CLIENT_ID", "client-guid")
+    monkeypatch.setenv("APP_ENV", "pilot")
+    assert isinstance(signer_from_env(), KeyVaultSigner)
+    assert made == [{"client_id": "client-guid"}]
+    assert _FakeCryptographyClient.instances[-1].credential == "mi-cred"
+    monkeypatch.delenv("AZURE_CLIENT_ID")
+    with pytest.raises(RuntimeError, match="AZURE_CLIENT_ID"):
+        signer_from_env()  # no fallback to a broad credential chain in pilot/prod
+
+
+def test_keyvault_reloading_flag_is_cleared_when_a_reload_is_interrupted():
+    class Interrupt(BaseException):
+        pass
+
+    c, clock = _FakeKeyClient(), _Clock()
+    v1, _ = c.add("v1")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), 600, client=c, clock=clock)
+    real = c.list_properties_of_key_versions
+
+    def boom(name):
+        raise Interrupt
+
+    c.list_properties_of_key_versions = boom
+    clock.now = 601
+    with pytest.raises(Interrupt):
+        keys.get(v1)
+    assert keys._reloading is False
+    c.list_properties_of_key_versions = real
+    clock.now = 1300
+    assert keys.get(v1) is not None  # a later caller can reload; none is stuck behind the claim
+    assert c.lists == 2
