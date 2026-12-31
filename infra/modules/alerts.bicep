@@ -26,7 +26,8 @@ param budgetStartDate string
 param verifyIntervalSeconds int
 
 var workerApp = 'ca-${base}-worker'
-var staleSeconds = 2 * verifyIntervalSeconds
+// Two intervals plus 15 minutes for Container Apps console-log ingestion delay.
+var staleSeconds = 2 * verifyIntervalSeconds + 900
 
 resource ag 'Microsoft.Insights/actionGroups@2023-01-01' = {
   name: 'ag-${base}'
@@ -46,7 +47,7 @@ resource ag 'Microsoft.Insights/actionGroups@2023-01-01' = {
 }
 
 resource failedRule 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = {
-  name: 'audit chain verification failed'
+  name: 'sqr-${base}-audit-verify-failed'
   location: location
   tags: tags
   kind: 'LogAlert'
@@ -56,7 +57,10 @@ resource failedRule 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = {
     enabled: true
     severity: 1
     evaluationFrequency: 'PT5M'
-    windowSize: 'PT5M'
+    windowSize: 'PT15M'
+    muteActionsDuration: 'PT1H'
+    // The table exists only once Container Apps logs arrive (Task 14); skip create-time validation.
+    skipQueryValidation: true
     scopes: [workspaceId]
     autoMitigate: false
     criteria: {
@@ -80,21 +84,22 @@ resource failedRule 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = {
 }
 
 resource staleRule 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = {
-  name: 'audit chain verification stale'
+  name: 'sqr-${base}-audit-verify-stale'
   location: location
   tags: tags
   kind: 'LogAlert'
   properties: {
     displayName: 'audit chain verification stale'
-    description: 'No audit_verify event from the worker in two scan intervals.'
+    description: 'No audit_verify event from the worker in two intervals plus an ingestion allowance.'
     enabled: true
     severity: 2
     evaluationFrequency: 'PT5M'
     windowSize: 'PT5M'
     // The query looks back two intervals; the rule window stays at the 5-minute cadence.
     overrideQueryTimeRange: 'PT${staleSeconds}S'
+    skipQueryValidation: true
     scopes: [workspaceId]
-    autoMitigate: false
+    autoMitigate: true
     criteria: {
       allOf: [
         {

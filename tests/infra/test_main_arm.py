@@ -367,7 +367,10 @@ def test_workspace_is_private_and_query_access_is_a_parameter(arm):
     assert qa["defaultValue"] == "Disabled"
     assert set(qa["allowedValues"]) == {"Disabled", "Enabled"}
     d, _ = _module(arm, "monitor")
-    assert d["properties"]["parameters"]["queryAccess"]["value"] == "[parameters('monitorQueryAccess')]"
+    assert (
+        d["properties"]["parameters"]["queryAccess"]["value"]
+        == "[parameters('monitorQueryAccess')]"
+    )
     assert arm["parameters"]["monitorQueryAccess"]["defaultValue"] == "Disabled"
 
 
@@ -408,3 +411,30 @@ def test_alerts_cover_audit_verification_and_budget(arm):
     # An explicit start date keeps a redeploy in a later month from changing the budget.
     assert "defaultValue" not in al["parameters"]["budgetStartDate"]
     assert "utcNow" not in str(al)
+
+
+def test_alert_rule_details(arm):
+    _, al = _module(arm, "alerts")
+    by_sev = {
+        r["properties"]["severity"]: r["properties"]
+        for r in resources(al, "Microsoft.Insights/scheduledQueryRules")
+    }
+    failed, stale = by_sev[1], by_sev[2]
+    q = failed["criteria"]["allOf"][0]["query"]
+    assert "audit_verify" in q and "e.ok == false" in q
+    for p in (failed, stale):
+        assert p["scopes"] == ["[parameters('workspaceId')]"]
+        assert p["evaluationFrequency"] == "PT5M"
+        assert p["skipQueryValidation"] is True
+    assert failed["windowSize"] == "PT15M"
+    assert failed["muteActionsDuration"] == "PT1H"
+    assert stale["autoMitigate"] is True
+    assert "variables('staleSeconds')" in stale["overrideQueryTimeRange"]
+    assert (
+        al["variables"]["staleSeconds"] == "[add(mul(2, parameters('verifyIntervalSeconds')), 900)]"
+    )
+    names = [r["name"] for r in resources(al, "Microsoft.Insights/scheduledQueryRules")]
+    assert all(n.startswith("[format('sqr-{0}-audit-verify-") for n in names), names
+    _, mon = _module(arm, "monitor")
+    (sc,) = resources(mon, "Microsoft.Insights/privateLinkScopes/scopedResources")
+    assert "OperationalInsights/workspaces" in sc["properties"]["linkedResourceId"]
