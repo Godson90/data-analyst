@@ -14,8 +14,11 @@ import json
 import os
 from collections.abc import Callable
 
+from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg.rows import dict_row
+
 from db.migrate import migrate
-from db.pool import make_pool
+from db.pool import connect, make_pool
 from scripts import provision_db_roles
 
 
@@ -43,15 +46,25 @@ def _check(principals: object) -> list[dict]:
     return principals
 
 
+def create_checkpoint_tables(url: str) -> None:
+    """Create the LangGraph checkpoint tables as the admin. The runtime logins have no DDL, so
+    the worker only verifies them (``agents.pipeline.make_checkpointer``). The tables are owned
+    by this admin, the same role whose ``ALTER DEFAULT PRIVILEGES`` in migration 0012 grants
+    ``app_runtime`` DML on every table created later. Idempotent."""
+    with connect(url, autocommit=True, prepare_threshold=0, row_factory=dict_row) as conn:
+        PostgresSaver(conn).setup()
+
+
 def bootstrap(url: str, principals: list[dict], *,
               provision: Callable[..., None] = provision_db_roles.provision) -> list[str]:
-    """Validate, migrate, provision every principal; return one output line per principal."""
+    """Validate, migrate, create the checkpoint tables, provision every principal; return one output line per principal."""
     principals = _check(principals)
     pool = make_pool(url, min_size=1, max_size=2)
     try:
         migrate(pool)
     finally:
         pool.close()
+    create_checkpoint_tables(url)
     lines = []
     for p in principals:
         provision(url, login=p["login"], member_of=p["member_of"],
