@@ -479,7 +479,7 @@ def _assignments(arm):
     return sec, resources(sec, "Microsoft.Authorization/roleAssignments")
 
 
-def _triple(r: dict) -> tuple[str, str, str]:
+def _triple(r: dict, variables: dict) -> tuple[str, str, str]:
     """(principal identity key, role definition, scope resource name) of a compiled assignment."""
     principal = r["properties"]["principalId"]
     m = re.fullmatch(r"\[parameters\('identities'\)\.([a-z]+)\.principalId\]", principal)
@@ -493,28 +493,30 @@ def _triple(r: dict) -> tuple[str, str, str]:
     role = r["properties"]["roleDefinitionId"]
     if role.startswith("[subscriptionResourceId("):
         var = re.search(r"variables\('(\w+)'\)", role)[1]
-        role = {"cryptoUser": CRYPTO_USER, "secretsUser": SECRETS_USER}[var]
+        role = variables[var]  # the compiled GUID, checked against the expected built-in roles
     else:
         assert role.startswith("[resourceId('Microsoft.Authorization/roleDefinitions', guid("), role
         role = "custom"
     scope = re.fullmatch(
-        r"\[resourceId\('Microsoft.KeyVault/vaults/(?:keys|secrets)', parameters\('vaultName'\), "
+        r"\[resourceId\('Microsoft.KeyVault/vaults/(keys|secrets)', parameters\('vaultName'\), "
         r"'([a-z-]+)'\)\]",
         r["scope"],
     )
     assert scope, f"scope must be one key or secret, not the vault: {r['scope']}"
-    return who, role, scope[1]
+    return who, role, f"{scope[1]}:{scope[2]}"
 
 
 def test_key_vault_role_assignments_are_exact_principal_role_scope_triples(arm):
-    _, found = _assignments(arm)
-    assert sorted(_triple(r) for r in found) == sorted(
+    sec, found = _assignments(arm)
+    assert sec["variables"]["cryptoUser"] == CRYPTO_USER  # Key Vault Crypto User
+    assert sec["variables"]["secretsUser"] == SECRETS_USER  # Key Vault Secrets User
+    assert sorted(_triple(r, sec["variables"]) for r in found) == sorted(
         [
-            ("worker", CRYPTO_USER, "run-token"),
-            ("mcp", "custom", "run-token"),  # looped over mcp-ledger, mcp-vendor, mcp-docs
-            ("web", SECRETS_USER, "auth-secret"),
-            ("web", SECRETS_USER, "entra-web-client-secret"),
-            ("appgw", SECRETS_USER, "tls-cert"),
+            ("worker", CRYPTO_USER, "keys:run-token"),
+            ("mcp", "custom", "keys:run-token"),  # looped over mcp-ledger, mcp-vendor, mcp-docs
+            ("web", SECRETS_USER, "secrets:auth-secret"),
+            ("web", SECRETS_USER, "secrets:entra-web-client-secret"),
+            ("appgw", SECRETS_USER, "secrets:tls-cert"),
         ]
     )
     for r in found:
@@ -531,7 +533,9 @@ def test_run_token_key_is_ec_p256_with_an_expiry_and_rotation_notice(arm):
     p = key["properties"]
     assert key["name"].endswith("'run-token')]")
     assert (p["kty"], p["curveName"], p["keyOps"]) == ("EC", "P-256", ["sign", "verify"])
-    assert p["attributes"]["exp"] == "[dateTimeToEpoch(parameters('runTokenKeyExpiry'))]"
+    assert p["attributes"]["exp"] == (
+        "[dateTimeToEpoch(format('{0}T00:00:00Z', parameters('runTokenKeyExpiry')))]"
+    )
     assert p["rotationPolicy"]["attributes"]["expiryTime"] == "P1Y"
     (action,) = p["rotationPolicy"]["lifetimeActions"]
     assert action["trigger"]["timeBeforeExpiry"] == "P30D"
@@ -540,7 +544,7 @@ def test_run_token_key_is_ec_p256_with_an_expiry_and_rotation_notice(arm):
     assert "defaultValue" not in arm["parameters"]["runTokenKeyExpiry"]
     assert "defaultValue" not in sec["parameters"]["runTokenKeyExpiry"]
     assert "utcNow" not in json.dumps(sec)
-    _, d = None, _module(arm, "secrets")[0]
+    d, _ = _module(arm, "secrets")
     assert d["properties"]["parameters"]["runTokenKeyExpiry"]["value"] == (
         "[parameters('runTokenKeyExpiry')]"
     )
@@ -591,8 +595,8 @@ def test_outputs_never_expose_a_secret(arm):
             value = template["outputs"][name]["value"]
             if isinstance(value, str):
                 assert allowed.search(value), (name, value)
-            else:  # the identities map of the identities module: only identity fields
-                assert set(value) == set(IDENTITY_NAMES) or name == "identities"
+            else:
+                pytest.fail(f"output {name} must be a string expression, got {value!r}")
     # main re-exports only secrets-module outputs and identity/resource ids
     for name in ("runTokenKeyIdWithVersion", "runTokenKeyUrl", "tlsCertSecretId"):
         assert arm["outputs"][name]["value"].startswith("[reference('secrets')")

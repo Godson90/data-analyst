@@ -35,7 +35,7 @@ resource runToken 'Microsoft.KeyVault/vaults/keys@2024-11-01' = {
     attributes: {
       enabled: true
       // First version's expiry; the policy below applies to rotated versions.
-      exp: dateTimeToEpoch(runTokenKeyExpiry)
+      exp: dateTimeToEpoch('${runTokenKeyExpiry}T00:00:00Z')
     }
     // Notify 30 days before expiry.
     rotationPolicy: {
