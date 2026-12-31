@@ -1,8 +1,11 @@
 """Property tests over the compiled ARM of infra/main.bicep. Later infra tasks add assertions."""
 
+import json
+import re
+
 import pytest
 
-from .conftest import resources
+from .conftest import ROOT, resources
 
 ANY_SOURCE = {"internet", "*", "0.0.0.0/0"}
 PRIVATE_ONLY = [
@@ -50,10 +53,6 @@ def test_no_nsg_allows_inbound_from_the_internet(arm):
 
 def test_psrule_parameter_file_supplies_every_required_parameter(arm):
     """infra/main.psrule.parameters.json is PSRule's only way to expand main.bicep."""
-    import json
-
-    from .conftest import ROOT
-
     pf = json.loads((ROOT / "infra" / "main.psrule.parameters.json").read_text())
     assert (ROOT / "infra" / pf["metadata"]["template"]).is_file()
     required = {
@@ -451,6 +450,9 @@ IDENTITY_NAMES = [
     "loader",
     "appgw",
 ]
+SECURE_PARAMS = ("authSecret", "entraWebClientSecret", "tlsCert")
+CRYPTO_USER = "12338af0-0e69-4776-bea7-57ae8d297424"
+SECRETS_USER = "4633458b-17de-408a-b874-0445c86b69e6"
 
 
 def test_nine_user_assigned_identities_with_a_map_output(arm):
@@ -462,8 +464,14 @@ def test_nine_user_assigned_identities_with_a_map_output(arm):
     assert ids["variables"]["names"] == IDENTITY_NAMES
     out = ids["outputs"]["identities"]["value"]
     assert set(out) == set(IDENTITY_NAMES)
-    for entry in out.values():
+    for key, entry in out.items():
         assert set(entry) == {"id", "principalId", "clientId", "name"}
+        index = IDENTITY_NAMES.index(key)
+        # every field of an entry must point at the identity with the same key (no index slips)
+        for field, value in entry.items():
+            assert f"variables('names')[{index}]" in value, (key, field, value)
+            other = rf"variables\('names'\)\[(?!{index}\])"
+            assert not re.search(other, value), (key, field)
 
 
 def _assignments(arm):
@@ -471,45 +479,75 @@ def _assignments(arm):
     return sec, resources(sec, "Microsoft.Authorization/roleAssignments")
 
 
-def test_every_key_vault_role_assignment_is_scoped_to_one_key_or_secret(arm):
-    _, sec = _module(arm, "secrets")
-    found = resources(sec, "Microsoft.Authorization/roleAssignments")
-    assert len(found) == 1 + 1 + 2 + 1  # worker, MCP loop, web x2, appgw
-    scopes = {r["scope"] for r in found}
-    for scope in scopes:
-        assert (
-            "'Microsoft.KeyVault/vaults/keys'" in scope
-            or "'Microsoft.KeyVault/vaults/secrets'" in scope
-        )
-        assert "'Microsoft.KeyVault/vaults'," not in scope
-    assert {s.split("'")[-2] for s in scopes} == {
-        "run-token",
-        "auth-secret",
-        "entra-web-client-secret",
-        "tls-cert",
-    }
-    # no role assignment anywhere else in the template touches the vault scope
-    for r in resources(arm, "Microsoft.Authorization/roleAssignments"):
-        assert "scope" in r
+def _triple(r: dict) -> tuple[str, str, str]:
+    """(principal identity key, role definition, scope resource name) of a compiled assignment."""
+    principal = r["properties"]["principalId"]
+    m = re.fullmatch(r"\[parameters\('identities'\)\.([a-z]+)\.principalId\]", principal)
+    if m:
+        who = m[1]
+    else:
+        assert principal == (
+            "[parameters('identities')[variables('mcpServices')[copyIndex()]].principalId]"
+        ), principal
+        who = "mcp"
+    role = r["properties"]["roleDefinitionId"]
+    if role.startswith("[subscriptionResourceId("):
+        var = re.search(r"variables\('(\w+)'\)", role)[1]
+        role = {"cryptoUser": CRYPTO_USER, "secretsUser": SECRETS_USER}[var]
+    else:
+        assert role.startswith("[resourceId('Microsoft.Authorization/roleDefinitions', guid("), role
+        role = "custom"
+    scope = re.fullmatch(
+        r"\[resourceId\('Microsoft.KeyVault/vaults/(?:keys|secrets)', parameters\('vaultName'\), "
+        r"'([a-z-]+)'\)\]",
+        r["scope"],
+    )
+    assert scope, f"scope must be one key or secret, not the vault: {r['scope']}"
+    return who, role, scope[1]
+
+
+def test_key_vault_role_assignments_are_exact_principal_role_scope_triples(arm):
+    _, found = _assignments(arm)
+    assert sorted(_triple(r) for r in found) == sorted(
+        [
+            ("worker", CRYPTO_USER, "run-token"),
+            ("mcp", "custom", "run-token"),  # looped over mcp-ledger, mcp-vendor, mcp-docs
+            ("web", SECRETS_USER, "auth-secret"),
+            ("web", SECRETS_USER, "entra-web-client-secret"),
+            ("appgw", SECRETS_USER, "tls-cert"),
+        ]
+    )
     for r in found:
         assert r["properties"]["principalType"] == "ServicePrincipal"
         assert r["name"].startswith("[guid(")
+        assert "scope" in r
+    # nothing else in the whole template assigns a role at the vault (or any) scope
+    assert len(resources(arm, "Microsoft.Authorization/roleAssignments")) == len(found) == 5
 
 
-def test_run_token_key_is_ec_p256_with_rotation_notice(arm):
+def test_run_token_key_is_ec_p256_with_an_expiry_and_rotation_notice(arm):
     _, sec = _module(arm, "secrets")
     (key,) = resources(sec, "Microsoft.KeyVault/vaults/keys")
     p = key["properties"]
     assert key["name"].endswith("'run-token')]")
     assert (p["kty"], p["curveName"], p["keyOps"]) == ("EC", "P-256", ["sign", "verify"])
+    assert p["attributes"]["exp"] == "[dateTimeToEpoch(parameters('runTokenKeyExpiry'))]"
     assert p["rotationPolicy"]["attributes"]["expiryTime"] == "P1Y"
     (action,) = p["rotationPolicy"]["lifetimeActions"]
     assert action["trigger"]["timeBeforeExpiry"] == "P30D"
-    assert action["action"]["type"].lower() == "notify"
+    assert action["action"]["type"] == "Notify"
+    # stable across deploys: required, no default, no utcNow
+    assert "defaultValue" not in arm["parameters"]["runTokenKeyExpiry"]
+    assert "defaultValue" not in sec["parameters"]["runTokenKeyExpiry"]
+    assert "utcNow" not in json.dumps(sec)
+    _, d = None, _module(arm, "secrets")[0]
+    assert d["properties"]["parameters"]["runTokenKeyExpiry"]["value"] == (
+        "[parameters('runTokenKeyExpiry')]"
+    )
 
 
-def test_public_key_reader_role_is_one_data_action_and_only_for_mcp_servers(arm):
-    sec, assignments = _assignments(arm)
+def test_public_key_reader_role_is_one_data_action(arm):
+    sec, _ = _assignments(arm)
     (role,) = resources(sec, "Microsoft.Authorization/roleDefinitions")
     (perm,) = role["properties"]["permissions"]
     assert perm["actions"] == []
@@ -517,19 +555,54 @@ def test_public_key_reader_role_is_one_data_action_and_only_for_mcp_servers(arm)
     assert not perm.get("notActions") and not perm.get("notDataActions")
     assert role["properties"]["assignableScopes"] == ["[resourceGroup().id]"]
     assert role["name"].startswith("[guid(")
-    (mcp,) = [a for a in assignments if "copy" in a]
     assert sec["variables"]["mcpServices"] == ["mcp-ledger", "mcp-vendor", "mcp-docs"]
-    assert (
-        "roleDefinitions', guid(" in mcp["properties"]["roleDefinitionId"]
-        or "roleDefinitions" in (mcp["properties"]["roleDefinitionId"])
+
+
+def _walk_outputs(template: dict):
+    for name, o in template.get("outputs", {}).items():
+        yield name, json.dumps(o)
+
+
+def test_outputs_never_expose_a_secret(arm):
+    _, sec = _module(arm, "secrets")
+    assert set(sec["outputs"]) == {
+        "runTokenKeyIdWithVersion",
+        "runTokenKeyUrl",
+        "tlsCertSecretId",
+        "authSecretUri",
+        "entraWebClientSecretUri",
+    }
+    main_outputs = set(arm["outputs"])
+    assert {
+        "identities",
+        "runTokenKeyIdWithVersion",
+        "runTokenKeyUrl",
+        "tlsCertSecretId",
+    } <= main_outputs
+    allowed = re.compile(
+        r"\.(keyUriWithVersion|secretUri|vaultUri)\b"
+        r"|^\[reference\('\w+'\)\.outputs\.\w+\.value\]$"
     )
+    for template in (arm, sec):
+        for name, text in _walk_outputs(template):
+            for secure in SECURE_PARAMS:
+                assert f"parameters('{secure}')" not in text, (name, secure)
+            assert "properties.value" not in text and "listSecret" not in text, name
+            value = template["outputs"][name]["value"]
+            if isinstance(value, str):
+                assert allowed.search(value), (name, value)
+            else:  # the identities map of the identities module: only identity fields
+                assert set(value) == set(IDENTITY_NAMES) or name == "identities"
+    # main re-exports only secrets-module outputs and identity/resource ids
+    for name in ("runTokenKeyIdWithVersion", "runTokenKeyUrl", "tlsCertSecretId"):
+        assert arm["outputs"][name]["value"].startswith("[reference('secrets')")
+    for t in (arm, sec):
+        for secure in SECURE_PARAMS:
+            assert t["parameters"][secure]["type"] == "securestring"
+            assert "defaultValue" not in t["parameters"][secure]
 
 
-def test_secrets_come_from_secure_parameters_and_no_value_is_literal(arm):
-    for name in ("authSecret", "entraWebClientSecret", "tlsCert"):
-        for t in (arm, _module(arm, "secrets")[1]):
-            assert t["parameters"][name]["type"] == "securestring"
-            assert "defaultValue" not in t["parameters"][name]
+def test_secrets_come_from_secure_parameters_and_psrule_values_are_fake(arm):
     _, sec = _module(arm, "secrets")
     values = {
         r["name"].split("'")[-2]: r["properties"]
@@ -539,18 +612,15 @@ def test_secrets_come_from_secure_parameters_and_no_value_is_literal(arm):
     assert values["entra-web-client-secret"]["value"] == "[parameters('entraWebClientSecret')]"
     assert values["tls-cert"]["value"] == "[parameters('tlsCert')]"
     assert values["tls-cert"]["contentType"] == "application/x-pkcs12"
-    # the committed PSRule parameter file holds only obvious placeholders
-    import json
-
-    from .conftest import ROOT
-
     pf = json.loads((ROOT / "infra" / "main.psrule.parameters.json").read_text())["parameters"]
-    for name in ("authSecret", "entraWebClientSecret", "tlsCert"):
-        assert (
-            "placeholder" in pf[name]["value"].lower()
-            or pf[name]["value"] == "cHNydWxlLXBsYWNlaG9sZGVy"
-        )
+    assert set(SECURE_PARAMS) <= set(pf)
     assert "BEGIN" not in json.dumps(pf)
+    for name in SECURE_PARAMS:
+        value = pf[name]["value"]
+        assert value == f"psrule-fake-{name}-placeholder", name
+        # not valid-looking base64 (hyphens are outside the base64 alphabet), so never a real PFX
+        assert not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", value), name
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", pf["runTokenKeyExpiry"]["value"])
 
 
 def test_postgres_has_two_entra_admins_and_stays_entra_only(arm):
@@ -567,9 +637,7 @@ def test_postgres_has_two_entra_admins_and_stays_entra_only(arm):
     (server,) = resources(pg, "Microsoft.DBforPostgreSQL/flexibleServers")
     auth = server["properties"]["authConfig"]
     assert auth["passwordAuth"] == "Disabled" and auth["activeDirectoryAuth"] == "Enabled"
-    cfg = {
-        c["name"].split("'")[-2]: c["properties"]
-        for c in resources(pg, "Microsoft.DBforPostgreSQL/flexibleServers/configurations")
-    }
-    assert cfg["require_secure_transport"]["value"] == "on"
-    assert cfg["azure.extensions"]["value"] == ""
+    cfgs = resources(pg, "Microsoft.DBforPostgreSQL/flexibleServers/configurations")
+    cfg = {c["name"].split("'")[-2]: c["properties"] for c in cfgs}
+    assert cfg == {"require_secure_transport": {"value": "on", "source": "user-override"}}
+    assert not [c for c in cfgs if "azure.extensions" in c["name"]]

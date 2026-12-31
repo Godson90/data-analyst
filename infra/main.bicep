@@ -30,6 +30,9 @@ param postgresAdminType string = 'Group'
 @description('Foundry model endpoint host with no scheme (no https://), e.g. myfoundry.services.ai.azure.com.')
 param foundryHost string
 
+@description('Run-token key expiry date (yyyy-MM-dd). Explicit so a redeploy never changes it; rotate before it.')
+param runTokenKeyExpiry string
+
 @secure()
 @description('Web session secret (AUTH_SECRET). Supplied at deploy time; never committed.')
 param authSecret string
@@ -178,6 +181,7 @@ module secrets 'modules/secrets.bicep' = {
   params: {
     vaultName: keyvault.outputs.keyVaultName
     identities: identities.outputs.identities
+    runTokenKeyExpiry: runTokenKeyExpiry
     authSecret: authSecret
     entraWebClientSecret: entraWebClientSecret
     tlsCert: tlsCert

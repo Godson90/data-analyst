@@ -14,8 +14,9 @@
     "alertEmail": { "value": "alerts@example.invalid" },
     "budgetStartDate": { "value": "2027-01-01" },
     "foundryHost": { "value": "psrule-placeholder.services.ai.azure.com" },
-    "authSecret": { "value": "psrule-placeholder-not-a-secret" },
-    "entraWebClientSecret": { "value": "psrule-placeholder-not-a-secret" },
-    "tlsCert": { "value": "cHNydWxlLXBsYWNlaG9sZGVy" }
+    "authSecret": { "value": "psrule-fake-authSecret-placeholder" },
+    "entraWebClientSecret": { "value": "psrule-fake-entraWebClientSecret-placeholder" },
+    "runTokenKeyExpiry": { "value": "2027-12-31" },
+    "tlsCert": { "value": "psrule-fake-tlsCert-placeholder" }
   }
 }

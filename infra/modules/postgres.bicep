@@ -114,16 +114,7 @@ resource requireTls 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@20
   dependsOn: [entraAdmins]
 }
 
-// Empty allow-list: no extension may be created by any role.
-resource extensionAllowList 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2025-08-01' = {
-  parent: server
-  name: 'azure.extensions'
-  properties: {
-    value: ''
-    source: 'user-override'
-  }
-  dependsOn: [requireTls]
-}
+// azure.extensions is left at the server default (empty allow-list).
 
 resource auditDb 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2025-08-01' = {
   parent: server
@@ -133,7 +124,7 @@ resource auditDb 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2025-08-01
     collation: 'en_US.utf8'
   }
   // Server-level operations are serialized; create the database after the administrators and configuration.
-  dependsOn: [extensionAllowList]
+  dependsOn: [requireTls]
 }
 
 resource pe 'Microsoft.Network/privateEndpoints@2024-05-01' = {

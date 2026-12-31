@@ -6,6 +6,9 @@ param vaultName string
 @description('Map of service name to { principalId, ... } from identities.bicep.')
 param identities object
 
+@description('Expiry of the run-token key (yyyy-MM-dd). Explicit so a redeploy never changes it.')
+param runTokenKeyExpiry string
+
 @secure()
 param authSecret string
 @secure()
@@ -29,14 +32,19 @@ resource runToken 'Microsoft.KeyVault/vaults/keys@2024-11-01' = {
     kty: 'EC'
     curveName: 'P-256'
     keyOps: ['sign', 'verify']
-    attributes: { enabled: true }
-    // Expires one year after each version is created; notify 30 days before.
+    attributes: {
+      enabled: true
+      // First version's expiry; the policy below applies to rotated versions.
+      exp: dateTimeToEpoch(runTokenKeyExpiry)
+    }
+    // Notify 30 days before expiry.
     rotationPolicy: {
       attributes: { expiryTime: 'P1Y' }
       lifetimeActions: [
         {
           trigger: { timeBeforeExpiry: 'P30D' }
-          action: { type: 'notify' }
+          #disable-next-line BCP036 // API casing is 'Notify'; the type definition lists lower case
+          action: { type: 'Notify' }
         }
       ]
     }
