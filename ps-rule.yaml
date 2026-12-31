@@ -1,25 +1,35 @@
 # PSRule for Azure options for the CI infra job (ci.yml: infra). Module PSRule.Rules.Azure.
-# Input is infra/main.bicep, set in ci.yml. Baseline Azure.GA_2025_12 is the newest GA baseline in
-# the latest stable module release (v1.47.0, 2026-01-08); Azure.GA_2026_03 exists only in
-# pre-releases. Move the baseline forward on purpose, one dated change at a time.
-# The job fails on any rule failure. No exclusions yet. Each one added later must carry a dated
-# reason, like .checkov.yaml: the date, the rule name, why it does not apply, when to revisit.
+#
+# Input is infra/main.psrule.parameters.json, set in ci.yml. infra/main.bicep has required
+# parameters with no defaults, so PSRule cannot expand it directly; the parameter file supplies
+# placeholder values and links the template with metadata.template (docs: using-bicep.md "Using JSON
+# parameter files", using-templates.md "By metadata"). Keep its values valid for main.bicep (Task 10
+# changes the allowed locations). AZURE_BICEP_FILE_EXPANSION is not needed for this form; setting it
+# would also make PSRule try to expand each module on its own. ci.yml then checks that PSRule really
+# evaluated resources (.github/scripts/psrule_gate.py).
+#
+# Versions move together, on purpose: the module is pinned below (and installed at exactly that
+# version in ci.yml) and the baseline is the newest GA baseline in that module line. Azure.GA_2025_12
+# is in v1.47.0 (2026-01-08); Azure.GA_2026_03 exists only in pre-releases. To move forward, change
+# the install version in ci.yml, `requires` here and the baseline in ci.yml in one dated commit.
+requires:
+  PSRule.Rules.Azure: '~1.47.0' # >=1.47.0 <1.48.0
+
 configuration:
-  AZURE_BICEP_FILE_EXPANSION: true
   AZURE_PARAMETER_FILE_EXPANSION: true
   # The default 5 s can be too short for main.bicep with its modules on a cold CI runner.
   AZURE_BICEP_FILE_EXPANSION_TIMEOUT: 30
+
+# The job fails on any rule failure (execution.break defaults to OnError; explicit here).
+# No exclusions yet. Each one added later must carry a dated reason, like .checkov.yaml: the date,
+# the rule name, why it does not apply, when to revisit.
+execution:
+  break: OnError
+  # Error is the default for both; explicit so a no-input or no-rule run can never be green.
+  noValidInput: Error
+  noMatchingRules: Error
 
 # rule:
 #   exclude:
 #     # 2026-MM-DD: Azure.<Service>.<Rule>: <reason this does not apply>. Revisit: <when>.
 #     - Azure.Example.Rule
-
-execution:
-  # Fail the job when rules fail (the default for Error-level rules, made explicit).
-  breakOnFailure: Error
-  # Unprocessed objects are not a failure: the other Bicep modules are expanded through main.bicep.
-  notProcessedWarning: false
-
-output:
-  outcome: Fail

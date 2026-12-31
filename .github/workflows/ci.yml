@@ -104,16 +104,35 @@ jobs:
           # tests/conftest.py imports the project (psycopg, db); the infra tests need no database.
           pip install -e '.[dev]'
           RUN_INFRA_TESTS=1 pytest -q -p no:cacheprovider tests/infra
-      # Rule findings (including PostgreSQL flexible server checks Checkov lacks) fail the job.
-      # Configured in ps-rule.yaml. The Bicep CLI is preinstalled on GitHub-hosted runners.
+      # PSRule for Azure: rule findings (including PostgreSQL flexible server checks Checkov lacks)
+      # fail the job. Configured in ps-rule.yaml. The Bicep CLI is preinstalled on GitHub-hosted
+      # runners. The module is installed at an exact version first; the action then finds it
+      # already installed and keeps it (ps-rule.yaml `requires` enforces the same 1.47.x line).
+      - name: Install PSRule.Rules.Azure 1.47.0 (pinned)
+        shell: pwsh
+        run: Install-Module -Name PSRule.Rules.Azure -RequiredVersion 1.47.0 -Scope CurrentUser -Force -ErrorAction Stop
       - name: PSRule for Azure (baseline Azure.GA_2025_12)
         uses: microsoft/ps-rule@46451b8f5258c41beb5ae69ed7190ccbba84112c # v2.9.0
+        env:
+          # Expand with the pinned `az bicep` (v0.50.24 above), not the runner's own Bicep
+          # (docs: setup/setup-bicep.md "Using Azure CLI").
+          PSRULE_AZURE_BICEP_USE_AZURE_CLI: "true"
         with:
           modules: PSRule.Rules.Azure
           baseline: Azure.GA_2025_12
-          inputType: inputPath
-          inputPath: infra/main.bicep
+          inputPath: infra/main.psrule.parameters.json
           option: ps-rule.yaml
+          outputFormat: Json
+          outputPath: reports/ps-rule-results.json
+      # PSRule exits 0 when nothing was expanded. Fail if it evaluated no objects or no rules, or
+      # never saw the resource types this template must contain.
+      - name: PSRule evaluated resources (zero-results guard)
+        if: always()
+        run: |
+          python .github/scripts/psrule_gate.py reports/ps-rule-results.json \
+            --require-target-type Microsoft.KeyVault/vaults \
+            --require-target-type Microsoft.Storage/storageAccounts \
+            --require-target-type Microsoft.DBforPostgreSQL/flexibleServers
 
   sbom:
     runs-on: ubuntu-latest
