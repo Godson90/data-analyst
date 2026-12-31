@@ -7,6 +7,9 @@ param location string
 param tags object
 param base string
 param acaSubnetId string
+
+@description('CIDR of snet-aca. The api and tool servers accept ingress only from it (apps in this environment).')
+param acaSubnetPrefix string
 param hubVnetId string
 param spokeVnetId string
 param workspaceId string
@@ -118,6 +121,16 @@ module dns 'apps-dns.bicep' = {
 
 var domain = env.properties.defaultDomain
 
+// Internal ingress for the api and tool servers: only callers inside the environment's subnet.
+var subnetOnly = [
+  {
+    name: 'allow-snet-aca'
+    description: 'Callers inside the Container Apps subnet only'
+    ipAddressRange: acaSubnetPrefix
+    action: 'Allow'
+  }
+]
+
 // Bootstrap principals: each service identity and the group role its Postgres login joins.
 var principals = [
   { login: identities.api.name, object_id: identities.api.principalId, member_of: 'app_runtime' }
@@ -219,6 +232,7 @@ resource api 'Microsoft.App/containerApps@2025-01-01' = {
         targetPort: 8000
         transport: 'auto'
         allowInsecure: false
+        ipSecurityRestrictions: subnetOnly
       }
     }
     template: {
@@ -325,6 +339,7 @@ resource mcpLedger 'Microsoft.App/containerApps@2025-01-01' = {
         targetPort: 8080
         transport: 'auto'
         allowInsecure: false
+        ipSecurityRestrictions: subnetOnly
       }
     }
     template: {
@@ -380,6 +395,7 @@ resource mcpVendor 'Microsoft.App/containerApps@2025-01-01' = {
         targetPort: 8080
         transport: 'auto'
         allowInsecure: false
+        ipSecurityRestrictions: subnetOnly
       }
     }
     template: {
@@ -435,6 +451,7 @@ resource mcpDocs 'Microsoft.App/containerApps@2025-01-01' = {
         targetPort: 8080
         transport: 'auto'
         allowInsecure: false
+        ipSecurityRestrictions: subnetOnly
       }
     }
     template: {
@@ -545,6 +562,7 @@ resource pilotLoadJob 'Microsoft.App/jobs@2025-01-01' = {
             'USER_DIRECTORY_JSON'
             '--workdir'
             '/work'
+            '--if-empty'
           ]
           env: [
             { name: 'APP_ENV', value: 'pilot' }

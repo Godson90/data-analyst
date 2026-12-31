@@ -1,6 +1,6 @@
 """Pilot synthetic-data load job: generate, attest, detect, load, seed cases.
 
-    python -m scripts.pilot_load --url URL --users-json ENV_VAR_NAME --workdir DIR [--replace]
+    python -m scripts.pilot_load --url URL --users-json ENV_VAR_NAME --workdir DIR [--replace | --if-empty]
 
 ``ENV_VAR_NAME`` names an environment variable holding the user directory JSON (the
 ``USER_DIRECTORY_JSON`` format); its contents are never printed. Cases are assigned round-robin
@@ -9,7 +9,8 @@ to the directory's auditors. Only synthetic data is generated and loaded. Runs w
 
 Without ``--replace`` the job refuses when ``src_*`` already holds rows. ``--replace`` reloads
 ``src_*`` only while no case exists (cases are audit evidence tied to their extract; refused
-otherwise). The job never migrates (the bootstrap job owns DDL) and writes only to a fresh
+otherwise). ``--if-empty`` (the deployed job's argument, so every start is safe) exits 0 with
+"already loaded" when source data exists and loads only when it is empty. The job never migrates (the bootstrap job owns DDL) and writes only to a fresh
 subdirectory of ``--workdir``.
 """
 
@@ -75,7 +76,7 @@ def _directory(var: str) -> UserDirectory:
 
 
 def pilot_load(url: str, users: UserDirectory, workdir: Path, *, replace: bool = False,
-               payments: int = 5000) -> dict:
+               if_empty: bool = False, payments: int = 5000) -> dict:
     pool = make_pool(url, min_size=1, max_size=2)
     try:
         _require_migrated(pool)
@@ -84,6 +85,8 @@ def pilot_load(url: str, users: UserDirectory, workdir: Path, *, replace: bool =
                 "cases exist: cases are audit evidence tied to their extract, so --replace is "
                 "refused; a full reload needs a fresh database")
         if _source_rows(pool) and not replace:
+            if if_empty:
+                return {"skipped": True}
             raise SystemExit("source data is already loaded; pass --replace to reload it")
         workdir = Path(workdir)
         workdir.mkdir(parents=True, exist_ok=True)
@@ -118,13 +121,19 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--users-json", required=True, metavar="ENV_VAR_NAME",
                     help="name of the environment variable holding the user directory JSON")
     ap.add_argument("--workdir", required=True, type=Path)
-    ap.add_argument("--replace", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--replace", action="store_true")
+    mode.add_argument("--if-empty", action="store_true",
+                      help="exit 0 without loading when source data already exists")
     ap.add_argument("--payments", type=int, default=5000, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     require_job_env()
     users = _directory(args.users_json)
     out = pilot_load(args.url, users, args.workdir, replace=args.replace,
-                     payments=args.payments)
+                     if_empty=args.if_empty, payments=args.payments)
+    if out.get("skipped"):
+        print("source data already loaded; nothing to do (--if-empty)")
+        return
     print(f"pilot load done: {out['findings']} findings, {out['documents']} documents, "
           f"extract {out['extract_id']}")
 

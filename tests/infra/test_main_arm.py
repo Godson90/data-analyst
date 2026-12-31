@@ -1216,3 +1216,21 @@ def test_appgw_wiring_in_main(arm):
 def secrets_output(arm) -> str:
     _, s = _module(arm, "secrets")
     return json.dumps(s["outputs"]["tlsCertSecretId"])
+
+
+def test_internal_ingress_accepts_only_the_aca_subnet(arm):
+    template = _apps_template(arm)
+    (rule,) = template["variables"]["subnetOnly"]
+    assert rule["action"] == "Allow"
+    assert rule["ipAddressRange"] == "[parameters('acaSubnetPrefix')]"
+    for short, app in _all_apps(arm).items():
+        ingress = app["properties"]["configuration"].get("ingress")
+        if short in ("web", "worker"):
+            assert not (ingress or {}).get("ipSecurityRestrictions"), short
+            continue
+        assert ingress["ipSecurityRestrictions"] == "[variables('subnetOnly')]", short
+
+
+def test_pilot_load_job_is_safe_to_start_twice(arm):
+    (lc,) = _all_jobs(arm)["pilot-load"]["properties"]["template"]["containers"]
+    assert "--if-empty" in lc["args"] and "--replace" not in lc["args"]

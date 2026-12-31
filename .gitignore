@@ -15,3 +15,6 @@ __pycache__/
 *.py-E
 evals/recordings/*
 !evals/recordings/.gitkeep
+
+# Filled pilot parameters hold staff identity data: keep them local, never commit
+infra/*.local.json

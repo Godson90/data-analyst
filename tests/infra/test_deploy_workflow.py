@@ -112,10 +112,15 @@ def test_secure_values_are_not_passed_as_argv_and_no_run_uses_inputs():
 
 def test_wait_phases_have_separate_deadlines_and_fail_fast():
     run = "\n".join(s.get("run", "") for s in _steps(_wf()["jobs"]["deploy"]))
-    for d in ("bootstrap_deadline", "revision_deadline", "health_deadline"):
+    for d in ("deadline=$((SECONDS + 1200))", "revision_deadline", "health_deadline"):
         assert d in run
-    assert "Failed" in run.split("revision_deadline", 1)[1]
+    waits = run.split("revision_deadline", 1)[1]
+    for state in ("Failed", "Degraded", "ActivationFailed"):
+        assert state in waits
     assert "CNAME" in run
+    # the per-app deadline is set inside the app loop, so one slow app cannot starve the next
+    loop = run.split("for app in", 1)[1]
+    assert loop.index("revision_deadline=$((SECONDS") < loop.index("while true")
 
 
 def test_secure_values_are_never_echoed():
@@ -141,6 +146,10 @@ def test_plan_refuses_unreplaced_placeholders_before_anything_else_runs():
     idx = next(i for i, s in enumerate(steps) if "REPLACE-" in s.get("run", ""))
     assert idx <= 1  # after checkout only
     assert "exit 1" in steps[idx]["run"]
+    # the gate runs on the RENDERED file (committed placeholders + the environment variable)
+    assert "render-pilot-params.sh" in steps[idx]["run"]
+    assert 'grep -o \'REPLACE-[A-Za-z0-9-]*\' "$EFFECTIVE_PARAMS"' in steps[idx]["run"]
+    assert steps[idx]["env"]["PILOT_PARAMETERS_JSON"] == "${{ vars.PILOT_PARAMETERS_JSON }}"
     assert not any("uses" in s and "login" in s["uses"] for s in steps[:idx])
 
 
@@ -160,7 +169,79 @@ def test_deploy_runs_bootstrap_then_waits_for_health():
     assert "az containerapp job start" in runs
     assert runs.index("job start") > runs.index("deployment group create")
     assert "/healthz" in runs
-    assert "pilot-load" not in runs
+    # api (prod_app) refuses to start without a data extract, so the load runs before the app wait
+    assert runs.index("-bootstrap") < runs.index("-pilot-load") < runs.index("for app in")
+    assert "--args" not in runs  # --if-empty is in the job's own Bicep args (test_main_arm)
+
+
+def test_what_if_and_create_use_the_same_rendered_parameters():
+    jobs = _wf()["jobs"]
+    text = WORKFLOW.read_text()
+    assert "PARAMS_FILE" not in text and "main.parameters.pilot.json" not in text.split("jobs:")[1]
+    assert jobs["plan"]["outputs"]["params_sha"] == "${{ steps.render.outputs.params_sha }}"
+    deploy = _steps(jobs["deploy"])
+    render = next(s for s in deploy if "render-pilot-params.sh" in s.get("run", ""))
+    assert render["env"]["PLAN_PARAMS_SHA"] == "${{ needs.plan.outputs.params_sha }}"
+    assert render["env"]["PILOT_PARAMETERS_JSON"] == "${{ vars.PILOT_PARAMETERS_JSON }}"
+    assert 'if [ "$sha" != "$PLAN_PARAMS_SHA" ]' in render["run"] and "exit 1" in render["run"]
+    # rendered before any Azure login or create
+    names = [s.get("name", s.get("uses", "")) for s in deploy]
+    assert names.index(render["name"]) < next(i for i, n in enumerate(names) if "login" in n)
+    for job in jobs.values():
+        runs = "\n".join(s.get("run", "") for s in _steps(job))
+        assert runs.count('"@${EFFECTIVE_PARAMS}"') == 1
+    assert "PILOT_PARAMETERS_JSON" in "\n".join(
+        ln for ln in text.splitlines() if ln.startswith("#"))
+
+
+RENDER = ROOT / "scripts" / "azure" / "render-pilot-params.sh"
+
+
+def _render(tmp_path, override, *, raw=None):
+    out = tmp_path / "effective.json"
+    env = {**os.environ,
+           "PILOT_PARAMETERS_JSON": raw if raw is not None else json.dumps(override)}
+    res = subprocess.run(["bash", str(RENDER), str(out)], capture_output=True, text=True,
+                         env=env, check=False)
+    return res, out
+
+
+def test_render_overlays_the_variable_on_the_committed_placeholders(tmp_path):
+    res, out = _render(tmp_path, {"parameters": {"alertEmail": {"value": "ops@example.invalid"},
+                                                 "foundryDeployments": {"value": {"triage": "t"}}}})
+    assert res.returncode == 0, res.stderr
+    assert re.fullmatch(r"[0-9a-f]{64}", res.stdout.strip())
+    assert "ops@example.invalid" not in res.stdout + res.stderr  # values are never printed
+    rendered = json.loads(out.read_text())["parameters"]
+    assert rendered["alertEmail"]["value"] == "ops@example.invalid"
+    assert rendered["foundryDeployments"]["value"] == {"triage": "t"}
+    assert rendered["prefix"]["value"] == "saa"  # untouched committed values stay
+    assert rendered["postgresAdminName"]["value"].startswith("REPLACE-")  # not yet filled
+    assert (out.stat().st_mode & 0o077) == 0
+    again, _ = _render(tmp_path, {"parameters": {"alertEmail": {"value": "ops@example.invalid"},
+                                                    "foundryDeployments": {"value": {"triage": "t"}}}})
+    assert again.stdout == res.stdout  # deterministic, so plan and deploy hashes can match
+
+
+def test_render_refuses_bad_or_dangerous_variables(tmp_path):
+    ok = {"alertEmail": {"value": "x"}}
+    for bad in ({"parameters": {"images": {"value": {}}}},
+                {"parameters": {"authSecret": {"value": "x"}}},
+                {"parameters": {"notAParameter": {"value": "x"}}},
+                {"parameters": {"alertEmail": "x"}},
+                {"alertEmail": "x"}):
+        res, _ = _render(tmp_path, bad)
+        assert res.returncode != 0, bad
+    res, _ = _render(tmp_path, None, raw="not json")
+    assert res.returncode != 0
+    res, _ = _render(tmp_path, {"parameters": ok}, raw="")
+    assert res.returncode != 0 and "PILOT_PARAMETERS_JSON" in res.stderr
+
+
+def test_filled_local_parameter_files_are_git_ignored():
+    res = subprocess.run(["git", "check-ignore", "-q", "infra/main.parameters.pilot.local.json"],
+                         cwd=ROOT, check=False)
+    assert res.returncode == 0
 
 
 def test_pilot_parameters_are_placeholders_and_hold_no_secure_values():
@@ -252,3 +333,11 @@ def test_deploy_identity_has_no_role_definition_writer():
         text = path.read_text()
         assert "roleDefinitions/write" not in text, path
         assert "role-definition writer" not in text, path
+
+
+def test_images_publish_waits_for_every_gating_job():
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    jobs = ci["jobs"]
+    gates = {"python", "secrets", "codeql", "web", "infra", "sbom", "iac-scan"}
+    assert gates <= set(jobs)
+    assert gates <= set(jobs["images-publish"]["needs"])

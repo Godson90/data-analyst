@@ -29,7 +29,13 @@
 #     Crypto User, Key Vault Secrets User, the custom run-token public key reader), to service principals.
 #     The deployment creates no role definition: the user creates the custom role from
 #     infra/roles/run-token-public-key-reader.json and passes its GUID as runTokenReaderRoleId.
-#   * Fill every REPLACE- value in infra/main.parameters.pilot.json (the plan job refuses otherwise).
+#   * Staff identity values (admin group, user directory, mailbox, host name, Entra and Foundry ids) are
+#     never committed: infra/main.parameters.pilot.json stays as REPLACE- placeholders and the filled
+#     values live in ONE environment variable, PILOT_PARAMETERS_JSON, set on BOTH `pilot-plan` and
+#     `pilot`. Each job renders the effective parameters from it (scripts/azure/render-pilot-params.sh);
+#     the plan job refuses a rendered file that still has a REPLACE- value and publishes its sha256;
+#     the deploy job re-renders from its own copy of the variable and refuses if the hash differs, so
+#     what-if and create always use identical parameters.
 name: deploy-pilot
 
 on:
@@ -46,7 +52,6 @@ permissions:
   attestations: read
 
 env:
-  PARAMS_FILE: infra/main.parameters.pilot.json
   REGISTRY_PREFIX: ghcr.io/godson90/data-analyst
   IMAGE_TARGETS: api worker mcp-ledger mcp-vendor mcp-docs jobs web
 
@@ -59,17 +64,25 @@ jobs:
     outputs:
       images: ${{ steps.resolve.outputs.images }}
       commit: ${{ steps.resolve.outputs.commit }}
+      params_sha: ${{ steps.render.outputs.params_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - name: Refuse unreplaced placeholders
+      - name: Render parameters and refuse unreplaced placeholders
+        id: render
+        env:
+          PILOT_PARAMETERS_JSON: ${{ vars.PILOT_PARAMETERS_JSON }}
         run: |
-          if grep -n 'REPLACE-' "$PARAMS_FILE"; then
-            echo "::error::$PARAMS_FILE still contains REPLACE- placeholders (listed above). Fill every user value, commit it, then re-run." >&2
+          set -euo pipefail
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          sha="$(scripts/azure/render-pilot-params.sh "$EFFECTIVE_PARAMS")"
+          if grep -o 'REPLACE-[A-Za-z0-9-]*' "$EFFECTIVE_PARAMS" | sort -u | grep .; then
+            echo "::error::The rendered parameters still contain the REPLACE- placeholders listed above. Add those values to the PILOT_PARAMETERS_JSON variable of the pilot-plan and pilot environments, then re-run." >&2
             exit 1
           fi
+          echo "params_sha=${sha}" >> "$GITHUB_OUTPUT"
       - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -87,7 +100,7 @@ jobs:
             image="${REGISTRY_PREFIX}-${t}"
             digest="$(docker buildx imagetools inspect "${image}:sha-${commit}" --format '{{.Manifest.Digest}}')"
             if ! echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-              echo "::error::no valid digest for ${image}:sha-${commit} ('${digest}'). Was ci.yml images-publish run for this commit?" >&2
+              echo "::error::no valid digest for ${image}:sha-${commit} ('${digest}'). Was ci.yml images-publish run for this commit, and is each data-analyst-* package set to Public (runbook step 1b)? An anonymous registry read cannot see a private package." >&2
               exit 1
             fi
             gh attestation verify "oci://${image}@${digest}" -R Godson90/data-analyst \
@@ -103,6 +116,7 @@ jobs:
           IMAGES: ${{ steps.resolve.outputs.images }}
         run: |
           set -euo pipefail
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
           # Fixed dummy secure values: what-if never needs the real ones, and this job holds none.
           dummy="dummy-not-a-secret-what-if-only"
           secure="$RUNNER_TEMP/secure.parameters.json"
@@ -114,7 +128,7 @@ jobs:
             --name "pilot-${GITHUB_RUN_ID}" \
             --template-file infra/main.bicep \
             --validation-level ProviderNoRbac \
-            --parameters "@${PARAMS_FILE}" \
+            --parameters "@${EFFECTIVE_PARAMS}" \
             --parameters "@${RUNNER_TEMP}/images.parameters.json" \
             --parameters "@${secure}" \
             --no-pretty-print --only-show-errors > "$RUNNER_TEMP/whatif.json"
@@ -147,6 +161,18 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      - name: Render parameters and verify they match the plan
+        env:
+          PILOT_PARAMETERS_JSON: ${{ vars.PILOT_PARAMETERS_JSON }}
+          PLAN_PARAMS_SHA: ${{ needs.plan.outputs.params_sha }}
+        run: |
+          set -euo pipefail
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          sha="$(scripts/azure/render-pilot-params.sh "$EFFECTIVE_PARAMS")"
+          if [ "$sha" != "$PLAN_PARAMS_SHA" ]; then
+            echo "::error::The PILOT_PARAMETERS_JSON variable of the pilot environment renders differently from the one the plan job used. Make the variable identical in pilot-plan and pilot, then re-run." >&2
+            exit 1
+          fi
       - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -161,6 +187,7 @@ jobs:
           TLS_CERT_PFX_BASE64: ${{ secrets.TLS_CERT_PFX_BASE64 }}
         run: |
           set -euo pipefail
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
           secure="$RUNNER_TEMP/secure.parameters.json"
           trap 'rm -f "$secure" "$RUNNER_TEMP/images.parameters.json"' EXIT
           jq -n --argjson images "$IMAGES" '{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#","contentVersion":"1.0.0.0","parameters":{"images":{"value":$images}}}' > "$RUNNER_TEMP/images.parameters.json"
@@ -169,48 +196,57 @@ jobs:
             --resource-group "$RG" \
             --name "pilot-${GITHUB_RUN_ID}" \
             --template-file infra/main.bicep \
-            --parameters "@${PARAMS_FILE}" \
+            --parameters "@${EFFECTIVE_PARAMS}" \
             --parameters "@${RUNNER_TEMP}/images.parameters.json" \
             --parameters "@${secure}" \
             --only-show-errors --output none
-      - name: Run the bootstrap job and wait for it
+      - name: Run the bootstrap job, then the pilot-load job, and wait for each
         env:
           RG: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
           set -euo pipefail
-          base="$(jq -r '.parameters.prefix.value + "-" + .parameters.env.value' "$PARAMS_FILE")"
-          job="caj-${base}-bootstrap"
-          execution="$(az containerapp job start --name "$job" --resource-group "$RG" --query name --output tsv)"
-          bootstrap_deadline=$((SECONDS + 1200))
-          while true; do
-            status="$(az containerapp job execution show --name "$job" --resource-group "$RG" --job-execution-name "$execution" --query properties.status --output tsv)"
-            echo "bootstrap ${execution}: ${status}"
-            case "$status" in
-              Succeeded) break ;;
-              Failed|Stopped|Degraded) echo "::error::bootstrap job ${status}" >&2; exit 1 ;;
-            esac
-            if [ "$SECONDS" -ge "$bootstrap_deadline" ]; then echo "::error::bootstrap job timed out" >&2; exit 1; fi
-            sleep 15
-          done
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          base="$(jq -r '.parameters.prefix.value + "-" + .parameters.env.value' "$EFFECTIVE_PARAMS")"
+          run_job() {
+            local label="$1" job="$2" deadline execution status
+            execution="$(az containerapp job start --name "$job" --resource-group "$RG" --query name --output tsv)"
+            deadline=$((SECONDS + 1200))
+            while true; do
+              status="$(az containerapp job execution show --name "$job" --resource-group "$RG" --job-execution-name "$execution" --query properties.status --output tsv)"
+              echo "${label} ${execution}: ${status}"
+              case "$status" in
+                Succeeded) return 0 ;;
+                Failed|Stopped|Degraded) echo "::error::${label} job ${status}" >&2; return 1 ;;
+              esac
+              if [ "$SECONDS" -ge "$deadline" ]; then echo "::error::${label} job timed out" >&2; return 1; fi
+              sleep 15
+            done
+          }
+          # The api (prod_app) refuses to start without a data extract, so the apps cannot be Running
+          # before the load. The load job's own arguments include --if-empty, so a start is a no-op
+          # when data already exists (a re-run never reloads or fails).
+          run_job bootstrap "caj-${base}-bootstrap"
+          run_job pilot-load "caj-${base}-pilot-load"
       - name: Wait for every app revision and the public health check
         env:
           RG: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
           set -euo pipefail
-          base="$(jq -r '.parameters.prefix.value + "-" + .parameters.env.value' "$PARAMS_FILE")"
-          host="$(jq -r '.parameters.publicHostName.value' "$PARAMS_FILE")"
-          revision_deadline=$((SECONDS + 600))
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          base="$(jq -r '.parameters.prefix.value + "-" + .parameters.env.value' "$EFFECTIVE_PARAMS")"
+          host="$(jq -r '.parameters.publicHostName.value' "$EFFECTIVE_PARAMS")"
           for app in web api worker mcp-ledger mcp-vendor mcp-docs; do
             name="ca-${base}-${app}"
+            revision_deadline=$((SECONDS + 600))
             while true; do
               revision="$(az containerapp show --name "$name" --resource-group "$RG" --query properties.latestRevisionName --output tsv)"
               state="$(az containerapp revision show --name "$name" --resource-group "$RG" --revision "$revision" --query properties.runningState --output tsv)"
               echo "${name} ${revision}: ${state}"
               [ "$state" = "Running" ] && break
               case "$state" in
-                *Failed*) echo "::error::${name} revision ${revision} reported ${state}" >&2; exit 1 ;;
+                Failed|Degraded|ActivationFailed|*Failed*) echo "::error::${name} revision ${revision} reported ${state}" >&2; exit 1 ;;
               esac
-              if [ "$SECONDS" -ge "$revision_deadline" ]; then echo "::error::${name} did not reach Running in 10 minutes" >&2; exit 1; fi
+              if [ "$SECONDS" -ge "$revision_deadline" ]; then echo "::error::${name} did not reach Running in 10 minutes (last state ${state})" >&2; exit 1; fi
               sleep 15
             done
           done

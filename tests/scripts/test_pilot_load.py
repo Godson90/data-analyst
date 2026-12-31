@@ -105,3 +105,27 @@ def test_refuses_when_migrations_pending(clean_db, database_url, tmp_path, pilot
         with clean_db.connection() as conn:
             conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)",
                          (row["version"],))
+
+
+def test_pilot_load_if_empty_is_a_no_op_when_data_exists(clean_db, database_url, tmp_path,
+                                                          pilot_env, capsys):
+    pilot_load.main(_args(database_url, tmp_path))
+    capsys.readouterr()
+    with clean_db.connection() as conn:
+        before = conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"]
+    pilot_load.main(_args(database_url, tmp_path / "again", "--if-empty"))  # exits 0
+    assert "already loaded" in capsys.readouterr().out
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"] == before
+    assert not (tmp_path / "again").exists()  # nothing generated
+
+
+def test_pilot_load_if_empty_loads_when_empty(clean_db, database_url, tmp_path, pilot_env):
+    pilot_load.main(_args(database_url, tmp_path, "--if-empty"))
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"] > 0
+
+
+def test_pilot_load_if_empty_and_replace_conflict(clean_db, database_url, tmp_path, pilot_env):
+    with pytest.raises(SystemExit):
+        pilot_load.main(_args(database_url, tmp_path, "--if-empty", "--replace"))

@@ -260,6 +260,8 @@ jobs:
   # fix fails), and only then push those bytes, take the registry digest, SBOM that digest and
   # attest provenance and SBOM on it. A failure before the push pushes nothing.
   images-publish:
+    # Nothing is pushed to the registry unless every gate on this commit passed.
+    needs: [python, secrets, codeql, web, infra, sbom, iac-scan]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

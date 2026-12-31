@@ -255,6 +255,7 @@ module apps 'modules/apps.bicep' = {
     tags: tags
     base: base
     acaSubnetId: network.outputs.acaSubnetId
+    acaSubnetPrefix: network.outputs.acaSubnetPrefix
     hubVnetId: hub.outputs.vnetId
     spokeVnetId: network.outputs.vnetId
     workspaceId: monitor.outputs.workspaceId

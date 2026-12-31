@@ -143,5 +143,6 @@ resource zoneLinks 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-0
 
 output vnetId string = vnet.id
 output acaSubnetId string = '${vnet.id}/subnets/snet-aca'
+output acaSubnetPrefix string = cidrSubnet(addressPrefix, 23, 2)
 output dataSubnetId string = '${vnet.id}/subnets/snet-data'
 output peSubnetId string = '${vnet.id}/subnets/snet-pe'
