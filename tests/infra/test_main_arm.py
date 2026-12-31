@@ -281,3 +281,78 @@ def test_every_nsg_has_an_explicit_inbound_deny_from_internet(arm):
 def test_location_allows_commercial_and_government_regions(arm):
     allowed = set(arm["parameters"]["location"]["allowedValues"])
     assert {"eastus", "eastus2", "centralus", "usgovvirginia"} <= allowed
+
+
+EXPECTED_EGRESS_FQDNS = {
+    "login.microsoftonline.com",
+    "*.login.microsoftonline.com",
+    "*.login.microsoft.com",
+    "login.microsoft.com",
+    "*.identity.azure.net",
+    "ghcr.io",
+    "pkg-containers.githubusercontent.com",
+    "mcr.microsoft.com",
+    "*.data.mcr.microsoft.com",
+    "packages.aks.azure.com",
+    "acs-mirror.azureedge.net",
+}
+
+
+def test_firewall_is_basic_with_an_exact_fqdn_allow_list(arm):
+    _, fw = _module(arm, "firewall")
+    (firewall,) = resources(fw, "Microsoft.Network/azureFirewalls")
+    assert firewall["properties"]["sku"] == {"name": "AZFW_VNet", "tier": "Basic"}
+    assert firewall["properties"]["managementIpConfiguration"]
+    (policy,) = resources(fw, "Microsoft.Network/firewallPolicies")
+    assert policy["properties"]["sku"]["tier"] == "Basic"
+    assert policy["properties"]["threatIntelMode"] == "Alert"
+    pips = resources(fw, "Microsoft.Network/publicIPAddresses")
+    assert len(pips) == 2
+    for p in pips:
+        assert p["sku"]["name"] == "Standard"
+        assert p["properties"]["publicIPAllocationMethod"] == "Static"
+
+    (group,) = resources(fw, "Microsoft.Network/firewallPolicies/ruleCollectionGroups")
+    assert group["properties"]["priority"] == 200
+    (coll,) = group["properties"]["ruleCollections"]
+    assert coll["name"] == "allow-egress"
+    assert coll["ruleCollectionType"] == "FirewallPolicyFilterRuleCollection"
+    assert coll["priority"] == 210
+    assert coll["action"]["type"] == "Allow"
+    assert not [
+        c
+        for c in group["properties"]["ruleCollections"]
+        if c["ruleCollectionType"] != "FirewallPolicyFilterRuleCollection"
+        or any(r["ruleType"] == "NetworkRule" for r in c["rules"])
+    ]
+    fqdns = []
+    for rule in coll["rules"]:
+        assert rule["ruleType"] == "ApplicationRule"
+        assert rule["protocols"] == [{"protocolType": "Https", "port": 443}]
+        assert rule["sourceAddresses"] == ["[parameters('spokeAddressPrefix')]"]
+        assert rule["targetFqdns"] == "[variables('egressFqdns')]"
+        fqdns += fw["variables"]["egressFqdns"]
+    assert "*" not in fqdns
+    assert "[parameters('foundryHost')]" in fqdns
+    assert set(fqdns) - {"[parameters('foundryHost')]"} == EXPECTED_EGRESS_FQDNS
+    assert len(fqdns) == len(set(fqdns))
+
+
+def test_firewall_logs_to_the_workspace_with_resource_specific_tables(arm):
+    _, fw = _module(arm, "firewall")
+    (diag,) = resources(fw, "Microsoft.Insights/diagnosticSettings")
+    assert diag["properties"]["workspaceId"] == "[parameters('workspaceId')]"
+    assert diag["properties"]["logAnalyticsDestinationType"] == "Dedicated"
+    cats = {x["category"] for x in diag["properties"]["logs"] if x.get("enabled")}
+    assert {"AZFWApplicationRule", "AZFWNetworkRule", "AZFWThreatIntel"} <= cats
+
+
+def test_spoke_route_next_hop_is_the_firewall_private_ip(arm):
+    d, _ = _module(arm, "network")
+    nh = d["properties"]["parameters"]["firewallPrivateIp"]["value"]
+    assert nh == "[reference('firewall').outputs.privateIp.value]"
+    fw_d, _ = _module(arm, "firewall")
+    assert (
+        fw_d["properties"]["parameters"]["spokeAddressPrefix"]["value"]
+        == "[variables('spokeAddressPrefix')]"
+    )

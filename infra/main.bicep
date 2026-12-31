@@ -27,6 +27,8 @@ param postgresAdminName string
 @allowed(['User', 'Group', 'ServicePrincipal'])
 param postgresAdminType string = 'Group'
 
+@description('Foundry model endpoint host with no scheme (no https://), e.g. myfoundry.services.ai.azure.com.')
+param foundryHost string
 param postgresSkuName string = 'Standard_D2ds_v5'
 param postgresStorageGB int = 128
 
@@ -40,6 +42,8 @@ var tags = {
 }
 var suffix = uniqueString(resourceGroup().id)
 var base = '${prefix}-${env}'
+// Shared by the spoke VNet and the firewall's source filter (avoids a network <-> firewall cycle).
+var spokeAddressPrefix = '10.20.0.0/16'
 
 module monitor 'modules/monitor.bicep' = {
   name: 'monitor'
@@ -59,17 +63,30 @@ module hub 'modules/hub.bicep' = {
   }
 }
 
+module firewall 'modules/firewall.bicep' = {
+  name: 'firewall'
+  params: {
+    location: location
+    tags: tags
+    name: 'afw-${base}'
+    firewallSubnetId: hub.outputs.firewallSubnetId
+    mgmtSubnetId: hub.outputs.firewallMgmtSubnetId
+    workspaceId: monitor.outputs.workspaceId
+    foundryHost: foundryHost
+    spokeAddressPrefix: spokeAddressPrefix
+  }
+}
+
 module network 'modules/network.bicep' = {
   name: 'network'
   params: {
     location: location
     tags: tags
     vnetName: 'vnet-${base}'
+    addressPrefix: spokeAddressPrefix
     nsgName: 'nsg-${base}'
     routeTableName: 'rt-${base}-spoke'
-    // First usable address of AzureFirewallSubnet (10.10.0.0/26), which Azure assigns to the firewall.
-    // Task 11 replaces this with the firewall module's output.
-    firewallPrivateIp: '10.10.0.4'
+    firewallPrivateIp: firewall.outputs.privateIp
     hubVnetId: hub.outputs.vnetId
     hubVnetName: hub.outputs.vnetName
     zoneNames: hub.outputs.zoneNames

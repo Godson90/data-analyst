@@ -10,6 +10,7 @@
     "prefix": { "value": "saa" },
     "postgresAdminObjectId": { "value": "00000000-0000-0000-0000-000000000000" },
     "postgresAdminName": { "value": "psrule-placeholder-admin-group" },
-    "postgresAdminType": { "value": "Group" }
+    "postgresAdminType": { "value": "Group" },
+    "foundryHost": { "value": "psrule-placeholder.services.ai.azure.com" }
   }
 }
