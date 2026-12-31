@@ -311,6 +311,11 @@ def create_app(
             allow_credentials=False,
         )
 
+    @app.get("/healthz", include_in_schema=False)
+    async def healthz() -> dict[str, str]:
+        # Liveness for the platform probe: no auth, no data, not audited.
+        return {"status": "ok"}
+
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         response = await call_next(request)

@@ -4,8 +4,10 @@ Run tokens (`agents/run_token.py`) are ES256 JWS tokens. The worker signs them; 
 (ledger, vendor, docs) verify them with public keys looked up by the token header's `kid`. A
 token lives at most `MCP_RUN_TOKEN_TTL_SECONDS` (default 900 s, hard maximum 3600 s) and is
 refused as soon as its run finishes. Because servers accept every key in
-`MCP_RUN_TOKEN_PUBLIC_KEYS`, a rotation has no downtime: add the new public key first, switch
-the signer, and remove the old public key once every token it signed has expired.
+`MCP_RUN_TOKEN_PUBLIC_KEYS` (dev and CI) or every enabled version of the Key Vault key (pilot and
+prod: `MCP_RUN_TOKEN_KEY_VAULT_KEY`, read with the tool server's own identity), a rotation has no
+downtime: add the new key first, switch the signer, and retire the old key once every token it
+signed has expired.
 
 Controls: IA-5 (authenticator management), IA-9, SC-12 (key management), SC-23, AC-12.
 
@@ -36,15 +38,13 @@ az keyvault key show --vault-name <vault> --name <run-token-key> --query key.kid
 ```
 
 The versioned key id printed by the last command (`https://<vault>.vault.azure.net/keys/<name>/<version>`)
-is the new `kid`. Export its public key:
+is the new `kid`. No public key is downloaded or copied: Key Vault has public access disabled,
+and the tool servers read the public keys themselves.
 
-```
-az keyvault key download --vault-name <vault> --name <run-token-key> --version <version> \
-  --encoding PEM --file run-token-<version>.pub.pem
-```
-
-The worker's managed identity needs the `Key Vault Crypto User` role (sign) on the key; the MCP
-servers need no Key Vault access.
+The worker's managed identity needs the `Key Vault Crypto User` role (sign) on the key. Each tool
+server's identity has a custom role with only `Microsoft.KeyVault/vaults/keys/read` on this key
+(public material; no private-key operation), and `MCP_RUN_TOKEN_KEY_VAULT_KEY` is the unversioned
+key URL (`https://<vault>.vault.azure.net/keys/<name>`).
 
 Dev and CI (local key):
 
@@ -59,7 +59,12 @@ Record: new `kid`, key created.
 
 ### 2. Add the new public key to every MCP server
 
-Set `MCP_RUN_TOKEN_PUBLIC_KEYS` to a JSON object holding both keys:
+Pilot and prod: nothing to change. The ledger, vendor and docs servers load every enabled
+version at start and every 10 minutes, and reload once, at most every 30 seconds, when they see
+an unknown `kid`, so the new version is trusted within 10 minutes at the latest. Wait for that
+(or restart the servers to load it at once) before step 3.
+
+Dev and CI: set `MCP_RUN_TOKEN_PUBLIC_KEYS` to a JSON object holding both keys:
 
 ```
 {"<old kid>": "<old public PEM>", "<new kid>": "<new public PEM>"}
@@ -79,15 +84,17 @@ the servers do not hold is refused with `unauthorized: unknown key`.
 
 Record: time of the switch (T), first successful run id.
 
-### 4. Remove the old public key after the maximum TTL
+### 4. Retire the old key after the maximum TTL
 
-Wait until T + `MCP_RUN_TOKEN_TTL_SECONDS` (at most 3600 s), then set
-`MCP_RUN_TOKEN_PUBLIC_KEYS` to the new key only and restart the servers. Tokens signed by the
-old key are refused from then on (`unauthorized: unknown key`).
+Wait until T + `MCP_RUN_TOKEN_TTL_SECONDS` (at most 3600 s).
 
 Pilot and prod: disable the old Key Vault key version
 (`az keyvault key set-attributes --vault-name <vault> --name <run-token-key> --version <old version> --enabled false`).
-Dev and CI: delete the old `run_token_signing.pem`.
+The servers drop a disabled version at their next refresh (within 10 minutes; restart them to
+drop it at once). Tokens signed by it are refused from then on (`unauthorized: unknown key`).
+
+Dev and CI: set `MCP_RUN_TOKEN_PUBLIC_KEYS` to the new key only, restart the servers, and delete
+the old `run_token_signing.pem`.
 
 Record: time of removal, old version disabled or old key file deleted, runs still succeed.
 

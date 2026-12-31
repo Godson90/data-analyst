@@ -117,8 +117,15 @@ def build_server(
     maps each trusted ``kid`` to its P-256 public key."""
     if not public_keys:
         raise ValueError("at least one run-token public key is required")
-    keys = dict(public_keys)
+    keys = public_keys if hasattr(public_keys, "get") else dict(public_keys)
     server = MCPServer(name)
+
+    @server.custom_route("/healthz", methods=["GET"])
+    async def healthz(request):  # liveness probe: open, no data
+        from starlette.responses import JSONResponse
+
+        return JSONResponse({"status": "ok"})
+
     for tool_name, fn in tools.items():
         desc = (fn.__doc__ or "").strip() or None
         server.tool(name=tool_name, description=desc)(_wrap(tool_name, fn, pool, keys))
@@ -126,8 +133,9 @@ def build_server(
 
 
 def make_uvicorn_server(server: MCPServer, port: int) -> uvicorn.Server:
-    app = server.streamable_http_app(host=HOST)
-    return uvicorn.Server(uvicorn.Config(app, host=HOST, port=port, log_level="warning"))
+    host = (os.environ.get("MCP_BIND_HOST") or "").strip() or HOST
+    app = server.streamable_http_app(host=host)
+    return uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
 
 
 def mcp_dsn(env: Mapping[str, str]) -> str:

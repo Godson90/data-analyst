@@ -336,3 +336,149 @@ def test_public_keys_from_env(monkeypatch):
 def test_no_shared_secret_remains():
     assert not hasattr(run_token, "secret_from_env")
     assert "MCP_RUN_TOKEN_SECRET" not in Path(run_token.__file__).read_text(encoding="utf-8")
+
+
+# ---- Key Vault public keys (tool servers) ----
+
+class _Props:
+    def __init__(self, version, enabled=True):
+        self.version, self.enabled = version, enabled
+
+
+class _Jwk:
+    def __init__(self, pub, crv="P-256"):
+        n = pub.public_numbers()
+        self.crv, self.x, self.y = crv, n.x.to_bytes(32, "big"), n.y.to_bytes(32, "big")
+
+
+class _Fetched:
+    def __init__(self, key_id, pub, crv="P-256"):
+        self.id = key_id
+        self.key = _Jwk(pub, crv)
+
+
+class _FakeKeyClient:
+    BASE = "https://audit-kv.vault.azure.net/keys/run-token/"
+
+    def __init__(self):
+        self.versions: dict[str, tuple[bool, object, str]] = {}
+        self.lists = 0
+
+    def add(self, version, enabled=True, crv="P-256"):
+        pub = ec.generate_private_key(ec.SECP256R1()).public_key()
+        self.versions[version] = (enabled, pub, crv)
+        return self.BASE + version, pub
+
+    def list_properties_of_key_versions(self, name):
+        assert name == "run-token"
+        self.lists += 1
+        return [_Props(v, e) for v, (e, _, _) in self.versions.items()]
+
+    def get_key(self, name, version):
+        _, pub, crv = self.versions[version]
+        return _Fetched(self.BASE + version, pub, crv)
+
+
+class _Clock:
+    now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+URL = "https://audit-kv.vault.azure.net/keys/run-token"
+
+
+def test_keyvault_keys_loads_enabled_versions_only():
+    c = _FakeKeyClient()
+    v1, pub1 = c.add("v1")
+    c.add("v2", enabled=False)
+    c.add("v3", crv="P-384")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), client=c)
+    assert keys.get(v1).public_numbers() == pub1.public_numbers()
+    assert keys.get(c.BASE + "v2") is None and keys.get(c.BASE + "v3") is None
+
+
+def test_keyvault_kid_matches_signer_kid_and_verifies(monkeypatch):
+    import azure.keyvault.keys.crypto as kv
+
+    monkeypatch.setattr(kv, "CryptographyClient", _FakeCryptographyClient)
+    c = _FakeKeyClient()
+    kid = c.BASE + "v1"
+    c.versions["v1"] = (True, _FakeCryptographyClient.key.public_key(), "P-256")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), client=c)
+    tok = mint(CASE, "run-1", "vendor", ("vendor_record",), signer=KeyVaultSigner(kid, object()),
+               now=1000.0)
+    assert verify(tok, public_keys=keys, now=1100.0).run_id == "run-1"
+
+
+def test_unknown_kid_triggers_one_refresh():
+    c, clock = _FakeKeyClient(), _Clock()
+    c.add("v1")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), client=c, clock=clock)
+    assert c.lists == 1
+    v3, pub3 = c.add("v3")
+    clock.now = 5
+    assert keys.get(v3).public_numbers() == pub3.public_numbers()
+    assert c.lists == 2
+    clock.now = 10
+    assert keys.get(c.BASE + "other") is None  # second unknown within 30 s: no refresh
+    assert c.lists == 2
+    clock.now = 40
+    assert keys.get(c.BASE + "other") is None  # past 30 s: one more refresh
+    assert c.lists == 3
+
+
+def test_known_kid_refreshes_only_after_interval_and_failure_keeps_keys():
+    c, clock = _FakeKeyClient(), _Clock()
+    v1, _ = c.add("v1")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), 600, client=c, clock=clock)
+    clock.now = 599
+    assert keys.get(v1) is not None and c.lists == 1
+
+    def down(name):
+        raise OSError("down")
+
+    clock.now = 601
+    c.list_properties_of_key_versions = down
+    assert keys.get(v1) is not None  # refresh failed; old keys still trusted
+
+
+def test_keyvault_disabled_version_dropped_on_refresh():
+    c, clock = _FakeKeyClient(), _Clock()
+    v1, _ = c.add("v1")
+    keys = run_token.KeyVaultPublicKeys(URL, object(), 600, client=c, clock=clock)
+    c.versions["v1"] = (False, c.versions["v1"][1], "P-256")
+    c.add("v2")
+    clock.now = 601
+    assert keys.get(v1) is None
+
+
+def test_keyvault_requires_an_enabled_key_and_a_key_url():
+    with pytest.raises(RuntimeError):
+        run_token.KeyVaultPublicKeys(URL, object(), client=_FakeKeyClient())
+    for bad in ("", "http://v/keys/n", "https://v/keys/n/ver", "https://v/secrets/n"):
+        with pytest.raises(ValueError):
+            run_token.KeyVaultPublicKeys(bad, object(), client=_FakeKeyClient())
+
+
+def test_public_keys_from_env_uses_key_vault_when_set(monkeypatch):
+    import azure.identity as ident
+
+    seen = {}
+
+    class Cred:
+        def __init__(self, **kw):
+            seen["cred"] = kw
+
+    class Keys:
+        def __init__(self, url, cred):
+            seen["url"] = url
+
+    monkeypatch.setattr(ident, "ManagedIdentityCredential", Cred)
+    monkeypatch.setattr(run_token, "KeyVaultPublicKeys", Keys)
+    monkeypatch.setenv("MCP_RUN_TOKEN_KEY_VAULT_KEY", URL)
+    monkeypatch.setenv("AZURE_CLIENT_ID", "cid")
+    monkeypatch.delenv("MCP_RUN_TOKEN_PUBLIC_KEYS", raising=False)
+    assert isinstance(run_token.public_keys_from_env(), Keys)
+    assert seen["url"] == URL and seen["cred"] == {"client_id": "cid"}
