@@ -27,6 +27,7 @@ COPY --from=build /build/.next/static ./.next/static
 COPY --from=build /build/public ./public
 # Build output can be group/world-writable; the service user must be able to write nothing.
 RUN chmod -R go-w /app
+LABEL org.opencontainers.image.source="https://github.com/Godson90/data-analyst"
 USER 10001
 EXPOSE 3000
 CMD ["node", "server.js"]

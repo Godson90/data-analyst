@@ -7,16 +7,19 @@
 # (docker buildx imagetools inspect python:3.12-slim). Bump both together.
 FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS base
 
-ARG GIT_SHA=unknown
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    APP_GIT_SHA=$GIT_SHA
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # Install the package as root from a throwaway bind mount: nothing from the source tree stays
 # in the image, and no build/ or egg-info directory leaks into /app.
 RUN --mount=type=bind,source=.,target=/src,rw \
     cd /src && pip install --no-cache-dir .
+
+# After the install layer, so a new commit does not invalidate the pip layer.
+ARG GIT_SHA=unknown
+ENV APP_GIT_SHA=$GIT_SHA
+LABEL org.opencontainers.image.source="https://github.com/Godson90/data-analyst"
 
 # WORKDIR before USER so /app stays root-owned (read-only to the service user).
 WORKDIR /app
