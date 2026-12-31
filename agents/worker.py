@@ -182,6 +182,14 @@ def main() -> None:
                 raise
     concurrency = int(os.environ.get("AGENT_WORKERS", "4"))
     pool = make_pool(args.url, min_size=1, max_size=concurrency * 2 + 1)
+    if env in ("pilot", "prod"):
+        from db.roles import assert_runtime_role
+
+        try:
+            assert_runtime_role(pool, "app_runtime")
+        except RuntimeError:
+            pool.close()
+            raise
     stop = threading.Event()
     verify_seconds = audit_verify_seconds()
     close_dossier = configure_dossier(pool, args.url, signer)

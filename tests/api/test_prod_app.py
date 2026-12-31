@@ -25,6 +25,8 @@ def prod_env(monkeypatch, database_url):
         "AUDIT_FULL_VERIFY_SECONDS": "3600", "USER_DIRECTORY_JSON": USERS,
     }.items():
         monkeypatch.setenv(k, v)
+    # The test database login is a superuser; the real check is covered in tests/db/test_roles.py.
+    monkeypatch.setattr("db.roles.assert_runtime_role", lambda pool, group: None)
 
 
 @pytest.fixture
@@ -156,4 +158,15 @@ def test_prod_app_never_schedules_the_chain_scan_in_the_api(ready, monkeypatch, 
 def test_prod_app_still_refuses_a_bad_scan_interval(ready, monkeypatch):
     monkeypatch.setenv("AUDIT_FULL_VERIFY_SECONDS", "0")
     with pytest.raises(RuntimeError):
+        main.prod_app()
+
+
+def test_prod_app_calls_the_check(ready, monkeypatch):
+    def refuse(pool, group):
+        raise RuntimeError("role refused")
+
+    monkeypatch.setattr("db.roles.assert_runtime_role", refuse)
+    monkeypatch.setattr(main, "create_app",
+                        lambda *a, **k: pytest.fail("create_app reached"))
+    with pytest.raises(RuntimeError, match="role refused"):
         main.prod_app()

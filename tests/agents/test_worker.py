@@ -196,6 +196,14 @@ def test_worker_main_fails_fast_on_bad_ttl_and_bad_scan_setting(monkeypatch, dat
         worker.main()
 
 
+def test_pilot_worker_refuses_a_superuser_database_role(monkeypatch, database_url):
+    _prod_env(monkeypatch)
+    monkeypatch.setattr("agents.run_token.signer_from_env", lambda: object())
+    monkeypatch.setattr("sys.argv", ["worker", "--url", database_url])  # the test login: superuser
+    with pytest.raises(RuntimeError, match="superuser"):
+        worker.main()
+
+
 def test_worker_builds_one_signer_for_all_tool_clients(monkeypatch):
     from agents.tools import tool_client_from_env
 

@@ -155,6 +155,10 @@ def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: 
 
     pool = make_pool(url, min_size=1, max_size=4)
     try:
+        if os.environ.get("APP_ENV") in ("pilot", "prod"):
+            from db.roles import assert_runtime_role
+
+            assert_runtime_role(pool, "mcp_reader")
         server = build_server(name, tools, pool=pool, public_keys=public_keys)
         make_uvicorn_server(server, args.port).run()
     finally:

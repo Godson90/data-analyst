@@ -992,6 +992,9 @@ def prod_app() -> FastAPI:
 
     pool = make_pool(os.environ["DATABASE_URL"])
     try:
+        from db.roles import assert_runtime_role
+
+        assert_runtime_role(pool, "app_runtime")
         from db.migrate import MIGRATIONS_DIR
 
         expected = {p.name.split("_", 1)[0] for p in MIGRATIONS_DIR.glob("*.sql")}

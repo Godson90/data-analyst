@@ -231,3 +231,16 @@ def test_tool_server_refuses_a_key_vault_signing_key(monkeypatch):
     monkeypatch.setattr("sys.argv", ["ledger"])
     with pytest.raises(SystemExit, match="sign"):
         run_main("ledger", ledger.TOOLS, 0)
+
+
+def test_pilot_tool_server_refuses_a_superuser_role(monkeypatch, database_url):
+    from mcp_servers.common import run_main
+
+    monkeypatch.delenv("MCP_RUN_TOKEN_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", raising=False)
+    monkeypatch.setattr("mcp_servers.common.public_keys_from_env", lambda: {"k": object()})
+    monkeypatch.setenv("APP_ENV", "pilot")
+    monkeypatch.setenv("MCP_DATABASE_URL", database_url)  # the test login: superuser
+    monkeypatch.setattr("sys.argv", ["ledger"])
+    with pytest.raises(RuntimeError, match="superuser"):
+        run_main("ledger", ledger.TOOLS, 0)
