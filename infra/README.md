@@ -1,6 +1,6 @@
-# Infrastructure (Azure Government)
+# Infrastructure (Azure commercial pilot)
 
-Bicep scaffold for the audit analytics platform. Validation only: nothing is deployed until ATO.
+Bicep for the audit analytics platform: a hub-and-spoke Azure commercial pilot, synthetic data only. Azure Government remains the production target (the usgov regions stay allowed).
 
 | Module | Purpose |
 | --- | --- |
@@ -9,7 +9,7 @@ Bicep scaffold for the audit analytics platform. Validation only: nothing is dep
 | `modules/network.bicep` | Spoke VNet `10.20.0.0/16` (`snet-aca` delegated and routed `0.0.0.0/0` to the firewall, `snet-data`, `snet-pe`), NSG denying Internet inbound, two-way peering with the hub, links to the hub's DNS zones. |
 | `modules/keyvault.bicep` | RBAC-only Key Vault, purge protection, 90-day soft delete, public access disabled, private endpoint, AuditEvent diagnostics. |
 | `modules/storage.bicep` | ADLS Gen2 account (no public/shared-key access, TLS 1.2), `audit` container with unlocked time-based WORM retention (default 2555 days; confirm with the records-retention schedule), blob + dfs private endpoints, diagnostics. |
-| `modules/postgres.bicep` | PostgreSQL Flexible Server 17: public access disabled, private endpoint (`privatelink.postgres.database.usgovcloudapi.net`), Entra-only auth (password auth disabled; admin passed as object ID/name/type), geo-redundant backup, `audit` database, diagnostics, optional CMK (`customerManagedKey` object; all four fields required). SKU/storage default `Standard_D2ds_v5` / 128 GB. |
+| `modules/postgres.bicep` | PostgreSQL Flexible Server 17: public access disabled, private endpoint (zone `privatelink.postgres.database.azure.com`, or `.usgovcloudapi.net` in Azure Government; owned by `hub.bicep`), Entra-only auth (password auth disabled; admin passed as object ID/name/type), geo-redundant backup, `audit` database, diagnostics, optional CMK (`customerManagedKey` object; all four fields required). SKU/storage default `Standard_D2ds_v5` / 128 GB. |
 | `modules/monitor.bicep` | Log Analytics workspace receiving diagnostics. |
 
 The immutability policy is intentionally not locked in IaC (locking is irreversible); lock it manually after approval.

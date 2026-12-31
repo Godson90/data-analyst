@@ -10,7 +10,11 @@ param addressPrefix string = '10.10.0.0/16'
 var keyVaultZone = 'privatelink${replace(environment().suffixes.keyvaultDns, 'vault', 'vaultcore')}'
 var blobZone = 'privatelink.blob.${environment().suffixes.storage}'
 var dfsZone = 'privatelink.dfs.${environment().suffixes.storage}'
-var postgresZone = 'privatelink.postgres${environment().suffixes.sqlServerHostname}'
+// Flexible-server private endpoints use privatelink.postgres.database.azure.com (not the
+// sqlServerHostname suffix, which is database.windows.net in public cloud).
+var postgresZone = environment().name == 'AzureUSGovernment'
+  ? 'privatelink.postgres.database.usgovcloudapi.net'
+  : 'privatelink.postgres.database.azure.com'
 var zoneNames = [
   keyVaultZone
   blobZone
@@ -22,15 +26,15 @@ var zoneNames = [
   'privatelink.agentsvc.azure-automation.net'
 ]
 
-// Shared by snet-appgw and snet-ampls. The firewall subnets cannot carry an NSG.
-resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
-  name: 'nsg-${name}'
+// Application Gateway subnet. The firewall subnets cannot carry an NSG. Task 15 adds the listener allow here.
+resource appGwNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
+  name: 'nsg-${name}-appgw'
   location: location
   tags: tags
   properties: {
     securityRules: [
       {
-        // Required by Application Gateway v2 for platform management traffic (Task 15 adds the listener ports).
+        // Required by Application Gateway v2 for platform management traffic.
         name: 'allow-gatewaymanager-inbound'
         properties: {
           priority: 100
@@ -43,6 +47,30 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           destinationPortRange: '65200-65535'
         }
       }
+      {
+        name: 'deny-internet-inbound'
+        properties: {
+          priority: 4000
+          direction: 'Inbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: 'Internet'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '*'
+        }
+      }
+    ]
+  }
+}
+
+// Private-endpoint (AMPLS) subnet.
+resource amplsNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
+  name: 'nsg-${name}-ampls'
+  location: location
+  tags: tags
+  properties: {
+    securityRules: [
       {
         name: 'deny-internet-inbound'
         properties: {
@@ -85,14 +113,14 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
         name: 'snet-appgw'
         properties: {
           addressPrefix: cidrSubnet(addressPrefix, 24, 1)
-          networkSecurityGroup: { id: nsg.id }
+          networkSecurityGroup: { id: appGwNsg.id }
         }
       }
       {
         name: 'snet-ampls'
         properties: {
           addressPrefix: cidrSubnet(cidrSubnet(addressPrefix, 24, 2), 27, 0)
-          networkSecurityGroup: { id: nsg.id }
+          networkSecurityGroup: { id: amplsNsg.id }
           privateEndpointNetworkPolicies: 'Enabled'
         }
       }

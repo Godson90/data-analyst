@@ -111,53 +111,146 @@ def test_hub_and_spoke_vnets_exist_with_expected_subnets(arm):
     assert {"snet-data", "snet-pe"} <= set(spoke)
 
 
+def _module(arm, name):
+    (d,) = [r for r in resources(arm, "Microsoft.Resources/deployments") if r.get("name") == name]
+    return d, d["properties"]["template"]
+
+
 def test_peering_both_ways_without_gateway_transit(arm):
-    peerings = resources(arm, "Microsoft.Network/virtualNetworks/virtualNetworkPeerings")
-    assert len(peerings) == 2
-    names = {p["name"] for p in peerings}
-    assert any("vnetName" in n for n in names) and any("hubVnetName" in n for n in names), (
-        "one peering per direction"
-    )
+    _, spoke = _module(arm, "network")
+    found = resources(spoke, "Microsoft.Network/virtualNetworks/virtualNetworkPeerings")
+    assert len(found) == 2
+    (to_hub,) = [p for p in found if "parameters('vnetName')" in p["name"]]
+    (to_spoke,) = [p for p in found if "parameters('hubVnetName')" in p["name"]]
+    peerings = [to_hub, to_spoke]
+    # spoke -> hub: owned by the spoke VNet, remote is the hub id handed in by main
+    assert to_hub["name"].startswith("[format('{0}/{1}', parameters('vnetName')")
+    assert to_hub["properties"]["remoteVirtualNetwork"]["id"] == "[parameters('hubVnetId')]"
+    # hub -> spoke: owned by the hub VNet, remote is the spoke VNet
+    assert to_spoke["name"].startswith("[format('{0}/{1}', parameters('hubVnetName')")
+    remote = to_spoke["properties"]["remoteVirtualNetwork"]["id"]
+    assert "'Microsoft.Network/virtualNetworks'" in remote and "parameters('vnetName')" in remote
     for p in peerings:
         props = p["properties"]
         assert props["allowForwardedTraffic"] is True
-        assert not props.get("allowGatewayTransit")
-        assert not props.get("useRemoteGateways")
+        assert props["allowGatewayTransit"] is False
+        assert props["useRemoteGateways"] is False
+    # main feeds the spoke the hub's real VNet id and name
+    d, _ = _module(arm, "network")
+    params = d["properties"]["parameters"]
+    assert params["hubVnetId"]["value"] == "[reference('hub').outputs.vnetId.value]"
+    assert params["hubVnetName"]["value"] == "[reference('hub').outputs.vnetName.value]"
 
 
 def test_spoke_aca_subnet_is_delegated_and_routed_to_the_firewall(arm):
-    aca = _by_kind(arm)[1]["snet-aca"]
+    _hub, spoke = _by_kind(arm)
+    aca = spoke["snet-aca"]
     assert [d["properties"]["serviceName"] for d in aca["delegations"]] == [
         "Microsoft.App/environments"
     ]
     assert "routeTable" in aca
+    assert "routeTable" not in spoke["snet-data"]
+    assert "routeTable" not in spoke["snet-pe"]
     (rt,) = resources(arm, "Microsoft.Network/routeTables")
     assert rt["properties"]["disableBgpRoutePropagation"] is True
     (route,) = rt["properties"]["routes"]
     assert route["properties"]["addressPrefix"] == "0.0.0.0/0"
     assert route["properties"]["nextHopType"] == "VirtualAppliance"
+    assert route["properties"]["nextHopIpAddress"] == "[parameters('firewallPrivateIp')]"
+
+
+# Public-cloud values of environment().suffixes, to resolve the compiled zone-name expressions.
+PUBLIC_ZONE_EXPRESSIONS = {
+    "[format('privatelink{0}', replace(environment().suffixes.keyvaultDns, 'vault', 'vaultcore'))]": (
+        "privatelink.vaultcore.azure.net"
+    ),
+    "[format('privatelink.blob.{0}', environment().suffixes.storage)]": (
+        "privatelink.blob.core.windows.net"
+    ),
+    "[format('privatelink.dfs.{0}', environment().suffixes.storage)]": (
+        "privatelink.dfs.core.windows.net"
+    ),
+    "[if(equals(environment().name, 'AzureUSGovernment'), "
+    "'privatelink.postgres.database.usgovcloudapi.net', "
+    "'privatelink.postgres.database.azure.com')]": "privatelink.postgres.database.azure.com",
+}
+EXPECTED_ZONES = [
+    "privatelink.vaultcore.azure.net",
+    "privatelink.blob.core.windows.net",
+    "privatelink.dfs.core.windows.net",
+    "privatelink.postgres.database.azure.com",
+    "privatelink.monitor.azure.com",
+    "privatelink.oms.opinsights.azure.com",
+    "privatelink.ods.opinsights.azure.com",
+    "privatelink.agentsvc.azure-automation.net",
+]
+
+
+def _resolved_zone_names(hub: dict) -> list[str]:
+    """Resolve the hub's zoneNames variable for the public cloud.
+
+    The four environment()-derived expressions are matched by their exact compiled text (an
+    unexpected change to an expression fails the lookup), then mapped to their public-cloud value.
+    """
+    out = []
+    for item in hub["variables"]["zoneNames"]:
+        if item.startswith("[variables("):
+            var = item[len("[variables('") : -len("')]")]
+            item = hub["variables"][var]
+        out.append(PUBLIC_ZONE_EXPRESSIONS.get(item, item))
+    return out
 
 
 def test_all_eight_private_dns_zones_are_linked_to_both_vnets(arm):
-    zones = resources(arm, "Microsoft.Network/privateDnsZones")
-    links = resources(arm, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")
-    assert len(zones) == 1 and zones[0].get("copy"), "zones are a single copy loop in the hub"
-    zone_list = []
-    for d in resources(arm, "Microsoft.Resources/deployments"):
-        inner = d.get("properties", {}).get("template", {})
-        if resources(inner, "Microsoft.Network/privateDnsZones"):
-            zone_list = inner["variables"]["zoneNames"]
-    assert len(zone_list) == 8
-    assert len(links) == 2 and all(link.get("copy") for link in links), (
-        "one link loop in the hub and one in the spoke, each over all eight zones"
+    d_hub, hub = _module(arm, "hub")
+    d_spoke, spoke = _module(arm, "network")
+    assert _resolved_zone_names(hub) == EXPECTED_ZONES
+    (zones,) = resources(hub, "Microsoft.Network/privateDnsZones")
+    assert zones["copy"]["count"] == "[length(variables('zoneNames'))]"
+    assert zones["name"] == "[variables('zoneNames')[copyIndex()]]"
+    # the spoke links exactly the hub's zone list
+    assert (
+        d_spoke["properties"]["parameters"]["zoneNames"]["value"]
+        == "[reference('hub').outputs.zoneNames.value]"
     )
-    for need in (
-        "privatelink.monitor.azure.com",
-        "privatelink.oms.opinsights.azure.com",
-        "privatelink.ods.opinsights.azure.com",
-        "privatelink.agentsvc.azure-automation.net",
+    (hub_links,) = resources(hub, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")
+    (spoke_links,) = resources(spoke, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")
+    for links, zone_list, vnet_param in (
+        (hub_links, "variables('zoneNames')", "name"),
+        (spoke_links, "parameters('zoneNames')", "vnetName"),
     ):
-        assert need in zone_list, need
+        assert links["copy"]["count"] == f"[length({zone_list})]"
+        assert links["name"].startswith(f"[format('{{0}}/{{1}}', {zone_list}[copyIndex()]")
+        assert links["properties"]["registrationEnabled"] is False
+        vnet_id = links["properties"]["virtualNetwork"]["id"]
+        assert "'Microsoft.Network/virtualNetworks'" in vnet_id
+        assert f"parameters('{vnet_param}')" in vnet_id
+    # hub param `name` is the hub VNet name (main passes the -hub name), vnetName the spoke's
+    assert "-hub" in d_hub["properties"]["parameters"]["name"]["value"]
+    assert "-hub" not in d_spoke["properties"]["parameters"]["vnetName"]["value"]
+
+
+def test_hub_appgw_and_ampls_subnets_have_separate_nsgs(arm):
+    hub, _ = _by_kind(arm)
+    appgw = hub["snet-appgw"]["networkSecurityGroup"]["id"]
+    ampls = hub["snet-ampls"]["networkSecurityGroup"]["id"]
+    assert appgw != ampls
+    _, hub_t = _module(arm, "hub")
+    by_name = {n["name"]: n for n in resources(hub_t, "Microsoft.Network/networkSecurityGroups")}
+    assert len(by_name) == 2
+    gm = [
+        p
+        for p in _rules(by_name["[format('nsg-{0}-appgw', parameters('name'))]"])
+        if p.get("sourceAddressPrefix") == "GatewayManager"
+    ]
+    assert len(gm) == 1
+    assert gm[0]["access"] == "Allow" and gm[0]["direction"] == "Inbound"
+    assert gm[0]["destinationPortRange"] == "65200-65535" and gm[0]["protocol"] == "Tcp"
+    assert not [
+        p
+        for p in _rules(by_name["[format('nsg-{0}-ampls', parameters('name'))]"])
+        if p.get("access") == "Allow"
+    ]
 
 
 SPECIAL_SUBNETS = {"AzureFirewallSubnet", "AzureFirewallManagementSubnet"}
