@@ -645,3 +645,353 @@ def test_postgres_has_two_entra_admins_and_stays_entra_only(arm):
     cfg = {c["name"].split("'")[-2]: c["properties"] for c in cfgs}
     assert cfg == {"require_secure_transport": {"value": "on", "source": "user-override"}}
     assert not [c for c in cfgs if "azure.extensions" in c["name"]]
+
+
+# --- Task 14: Container Apps environment, apps and jobs -------------------------------------
+
+APP_IDENTITIES = ["web", "api", "worker", "mcp-ledger", "mcp-vendor", "mcp-docs"]
+JOB_IDENTITIES = {"bootstrap": "bootstrap", "pilot-load": "loader"}
+IMAGE_RE = re.compile(r"^ghcr\.io/godson90/data-analyst-[a-z-]+@sha256:[0-9a-f]{64}$")
+ID_REF = re.compile(r"parameters\('identities'\)(?:\.(\w+)|\['([\w-]+)'\])")
+
+
+def _apps_template(arm):
+    return _module(arm, "apps")[1]
+
+
+def _named(arm, type_, short):
+    prefix = "caj" if type_ == "Microsoft.App/jobs" else "ca"
+    want = f"{prefix}-{{0}}-{short}"
+    (one,) = [r for r in resources(_apps_template(arm), type_) if r["name"].split("'")[1] == want]
+    return one
+
+
+def _identity_key(res):
+    keys = list(res["identity"]["userAssignedIdentities"])
+    assert len(keys) == 1 and res["identity"]["type"] == "UserAssigned"
+    (m,) = ID_REF.findall(keys[0])
+    return m[0] or m[1]
+
+
+def _env(res):
+    (c,) = res["properties"]["template"]["containers"]
+    return c["env"]
+
+
+def _env_names(arm, res):
+    """Every env var name of the app, including names produced by a concat or a loop."""
+    template = _apps_template(arm)
+    text = json.dumps(_env(res))
+    for var in re.findall(r"variables\('(\w+)'\)", text):
+        text += json.dumps(template["variables"][var])
+    return set(re.findall(r'"name": "([A-Za-z0-9_]+)"', text)) | set(
+        re.findall(r"format\('([A-Z_]+)_\{0\}'", text)
+    )
+
+
+def _env_value(res, name):
+    (e,) = [e for e in _env(res) if e["name"] == name]
+    return e.get("value", e.get("secretRef"))
+
+
+def _all_apps(arm):
+    return {s: _named(arm, "Microsoft.App/containerApps", s) for s in APP_IDENTITIES}
+
+
+def _all_jobs(arm):
+    return {s: _named(arm, "Microsoft.App/jobs", s) for s in JOB_IDENTITIES}
+
+
+def test_environment_is_internal_with_peer_encryption_and_consumption_only(arm):
+    (env,) = resources(_apps_template(arm), "Microsoft.App/managedEnvironments")
+    p = env["properties"]
+    assert p["vnetConfiguration"]["internal"] is True
+    assert p["vnetConfiguration"]["infrastructureSubnetId"] == "[parameters('acaSubnetId')]"
+    assert p["peerTrafficConfiguration"]["encryption"]["enabled"] is True
+    assert p["appLogsConfiguration"]["destination"] == "azure-monitor"
+    assert [w["workloadProfileType"] for w in p["workloadProfiles"]] == ["Consumption"]
+    diag = [
+        d
+        for d in resources(_apps_template(arm), "Microsoft.Insights/diagnosticSettings")
+        if "managedEnvironments" in d.get("scope", "")
+    ]
+    assert len(diag) == 1
+    dp = diag[0]["properties"]
+    assert dp["workspaceId"] == "[parameters('workspaceId')]"
+    assert dp["logAnalyticsDestinationType"] == "Dedicated"
+    assert {x["category"] for x in dp["logs"]} >= {
+        "ContainerAppConsoleLogs",
+        "ContainerAppSystemLogs",
+    }
+
+
+def test_private_dns_zone_for_the_environment_domain_is_linked_to_hub_and_spoke(arm):
+    d, dns = _module(arm, "apps-dns")
+    (zone,) = resources(dns, "Microsoft.Network/privateDnsZones")
+    assert zone["name"] == "[parameters('zoneName')]"
+    assert d["properties"]["parameters"]["zoneName"]["value"].endswith(".defaultDomain]")
+    records = resources(dns, "Microsoft.Network/privateDnsZones/A")
+    assert sorted(r["name"].split("'")[-2] for r in records) == ["*", "@"]
+    for r in records:
+        assert r["properties"]["aRecords"] == [{"ipv4Address": "[parameters('staticIp')]"}]
+    links = resources(dns, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")
+    assert len(links) == 2
+    assert {x["properties"]["virtualNetwork"]["id"] for x in links} == {
+        "[parameters('hubVnetId')]",
+        "[parameters('spokeVnetId')]",
+    }
+
+
+def test_only_web_has_external_ingress_and_ports_match_the_images(arm):
+    ports = {"web": 3000, "api": 8000, "mcp-ledger": 8080, "mcp-vendor": 8080, "mcp-docs": 8080}
+    apps = _all_apps(arm)
+    for short, app in apps.items():
+        ingress = app["properties"]["configuration"].get("ingress")
+        if short == "worker":
+            assert not ingress, "the worker has no ingress"
+            continue
+        assert ingress["external"] is (short == "web"), short
+        assert ingress["targetPort"] == ports[short], short
+        assert ingress["transport"] == "auto" or ingress["transport"] == "http"
+        assert ingress.get("allowInsecure", False) is False
+
+
+def test_probes_only_where_there_is_ingress(arm):
+    for short, app in _all_apps(arm).items():
+        (c,) = app["properties"]["template"]["containers"]
+        kinds = {p["type"]: p for p in c.get("probes", [])}
+        if short == "worker":
+            assert not kinds
+            continue
+        assert set(kinds) == {"Liveness", "Readiness"}, short
+        for p in kinds.values():
+            assert p["httpGet"]["path"] == "/healthz", short
+    for job in _all_jobs(arm).values():
+        (c,) = job["properties"]["template"]["containers"]
+        assert not c.get("probes")
+
+
+def test_apps_run_one_replica_minimum_with_the_consumption_profile(arm):
+    for short, app in _all_apps(arm).items():
+        assert app["properties"]["template"]["scale"]["minReplicas"] == 1, short
+        assert app["properties"]["workloadProfileName"] == "Consumption", short
+
+
+def test_every_app_and_job_has_its_own_identity(arm):
+    keys = {s: _identity_key(a) for s, a in _all_apps(arm).items()}
+    assert keys == {s: s for s in APP_IDENTITIES}
+    jkeys = {s: _identity_key(j) for s, j in _all_jobs(arm).items()}
+    assert jkeys == JOB_IDENTITIES
+    assert len(set(keys.values()) | set(jkeys.values())) == 8
+    for short, app in {**_all_apps(arm), **_all_jobs(arm)}.items():
+        ident = keys.get(short) or jkeys[short]
+        cid = _env_value(app, "AZURE_CLIENT_ID")
+        assert re.search(rf"parameters\('identities'\)(\.{ident}|\['{ident}'\])\.clientId", cid)
+
+
+def test_every_app_sets_the_common_pilot_environment(arm):
+    for short, app in {**_all_apps(arm), **_all_jobs(arm)}.items():
+        names = _env_names(arm, app)
+        assert _env_value(app, "APP_ENV") == "pilot", short
+        assert "AZURE_CLIENT_ID" in names, short
+        if short == "web":
+            continue
+        assert _env_value(app, "DATABASE_ENTRA_AUTH") == "1", short
+        var = "MCP_DATABASE_URL" if short.startswith("mcp-") else "DATABASE_URL"
+        url = _env_value(app, var)
+        assert "postgresql://" in url and "/audit?sslmode=require" in url, short
+        assert "parameters('postgresHost')" in url, short
+        assert "password" not in url.lower(), short
+
+
+def test_no_dev_variable_and_no_local_signing_key_anywhere(arm):
+    for short, app in {**_all_apps(arm), **_all_jobs(arm)}.items():
+        names = _env_names(arm, app)
+        assert not [n for n in names if n.startswith("DEV_")], short
+        assert "MCP_RUN_TOKEN_SIGNING_KEY" not in names, short
+
+
+def test_worker_environment_uses_http_tools_key_vault_signing_and_foundry_entra(arm):
+    w = _all_apps(arm)["worker"]
+    names = _env_names(arm, w)
+    assert _env_value(w, "AGENT_TOOLS") == "http"
+    assert _env_value(w, "MODEL_PROVIDER") == "foundry"
+    assert _env_value(w, "FOUNDRY_AUTH") == "entra"
+    assert "ANTHROPIC_FOUNDRY_API_KEY" not in names
+    assert "parameters('foundryResourceEndpoint')" in _env_value(w, "ANTHROPIC_FOUNDRY_BASE_URL")
+    for role in ("triage", "invoice_document", "vendor", "critic", "workpaper", "judge"):
+        assert (
+            _env_value(w, f"FOUNDRY_DEPLOYMENT_{role.upper()}")
+            == f"[parameters('foundryDeployments').{role}]"
+        )
+    assert "MCP_RUN_TOKEN_KEY_VAULT_KEY" not in names
+    assert (
+        _env_value(w, "MCP_RUN_TOKEN_KEY_VAULT_KEY_ID")
+        == "[parameters('runTokenKeyIdWithVersion')]"
+    )
+    for tool, short in (("LEDGER", "mcp-ledger"), ("VENDOR", "mcp-vendor"), ("DOCS", "mcp-docs")):
+        url = _env_value(w, f"MCP_{tool}_URL")
+        assert f"-{short}.internal.{{1}}/mcp'" in url, url
+        assert "defaultDomain" in url, url
+
+
+def test_tool_servers_verify_with_the_key_vault_public_key_and_bind_all_interfaces(arm):
+    for short in ("mcp-ledger", "mcp-vendor", "mcp-docs"):
+        app = _all_apps(arm)[short]
+        names = _env_names(arm, app)
+        assert _env_value(app, "MCP_RUN_TOKEN_KEY_VAULT_KEY") == "[parameters('runTokenKeyUrl')]"
+        assert _env_value(app, "MCP_BIND_HOST") == "0.0.0.0"
+        assert "MCP_RUN_TOKEN_KEY_VAULT_KEY_ID" not in names
+        assert "DATABASE_URL" not in names
+
+
+def test_api_and_web_settings(arm):
+    api = _all_apps(arm)["api"]
+    for n in ("ENTRA_TENANT_ID", "ENTRA_API_AUDIENCE", "USER_DIRECTORY_JSON"):
+        assert n in _env_names(arm, api)
+    assert _env_value(api, "WEB_ORIGIN") == "[format('https://{0}', parameters('publicHostName'))]"
+    web = _all_apps(arm)["web"]
+    assert _env_value(web, "AUTH_URL") == "[format('https://{0}', parameters('publicHostName'))]"
+    assert _env_value(web, "AUTH_TRUST_HOST") == "true"
+    assert ".internal." in _env_value(web, "API_BASE_URL")
+    for n in (
+        "AUTH_MICROSOFT_ENTRA_ID_ID",
+        "AUTH_MICROSOFT_ENTRA_ID_ISSUER",
+        "ENTRA_API_SCOPE",
+        "AUTH_SECRET",
+        "AUTH_MICROSOFT_ENTRA_ID_SECRET",
+    ):
+        assert n in _env_names(arm, web), n
+
+
+def test_web_secrets_are_key_vault_references_with_the_web_identity(arm):
+    web = _all_apps(arm)["web"]
+    secrets = {s["name"]: s for s in web["properties"]["configuration"]["secrets"]}
+    assert set(secrets) == {"auth-secret", "entra-web-client-secret"}
+    for s in secrets.values():
+        assert set(s) == {"name", "keyVaultUrl", "identity"}, "no inline secret value"
+        assert "parameters('identities').web.id" in s["identity"]
+        assert "parameters('keyVaultUri')" in s["keyVaultUrl"]
+    assert _env_value(web, "AUTH_SECRET") == "auth-secret"
+    assert _env_value(web, "AUTH_MICROSOFT_ENTRA_ID_SECRET") == "entra-web-client-secret"
+    for short, app in {**_all_apps(arm), **_all_jobs(arm)}.items():
+        if short != "web":
+            assert not app["properties"]["configuration"].get("secrets"), short
+
+
+def test_images_are_deployed_by_digest_from_the_images_parameter(arm):
+    target = {s: s for s in APP_IDENTITIES} | {"bootstrap": "jobs", "pilot-load": "jobs"}
+    for short, res in {**_all_apps(arm), **_all_jobs(arm)}.items():
+        (c,) = res["properties"]["template"]["containers"]
+        t = target[short]
+        assert c["image"] in (f"[parameters('images').{t}]", f"[parameters('images')['{t}']]"), (
+            short
+        )
+        assert "registries" not in res["properties"]["configuration"], "public GHCR: no credentials"
+    pilot = json.loads((ROOT / "infra" / "main.parameters.pilot.json").read_text())["parameters"]
+    images = pilot["images"]["value"]
+    assert set(images) == {"api", "worker", "mcp-ledger", "mcp-vendor", "mcp-docs", "jobs", "web"}
+    for name, ref in images.items():
+        assert IMAGE_RE.match(ref), (name, ref)
+        assert f"data-analyst-{name}@" in ref
+
+
+def test_one_verify_interval_feeds_alerts_and_every_app_that_reads_it(arm):
+    top = {r["name"]: r for r in resources(arm, "Microsoft.Resources/deployments")}
+    for module in ("alerts", "apps"):
+        got = top[module]["properties"]["parameters"]["verifyIntervalSeconds"]["value"]
+        assert got == "[parameters('verifyIntervalSeconds')]", module
+    apps = _all_apps(arm)
+    for short in ("api", "worker"):
+        assert (
+            _env_value(apps[short], "AUDIT_FULL_VERIFY_SECONDS")
+            == "[string(parameters('verifyIntervalSeconds'))]"
+        )
+
+
+def test_jobs_are_manual_one_shot_and_run_the_expected_commands(arm):
+    jobs = _all_jobs(arm)
+    for job in jobs.values():
+        p = job["properties"]["configuration"]
+        assert p["triggerType"] == "Manual"
+        assert p["replicaTimeout"] == 1800 and p["replicaRetryLimit"] == 0
+    (bc,) = jobs["bootstrap"]["properties"]["template"]["containers"]
+    assert bc["command"] == ["python", "-m", "scripts.bootstrap_db"]
+    assert bc["args"][0] == "--url" and bc["args"][2] == "--principals"
+    assert "variables('principals')" in bc["args"][3]
+    (lc,) = jobs["pilot-load"]["properties"]["template"]["containers"]
+    assert lc["command"] == ["python", "-m", "scripts.pilot_load"]
+    assert lc["args"][:2] == ["--url", lc["args"][1]]
+    assert "USER_DIRECTORY_JSON" in lc["args"] and "--workdir" in lc["args"]
+    assert (
+        _env_value(jobs["pilot-load"], "USER_DIRECTORY_JSON") == "[parameters('userDirectoryJson')]"
+    )
+
+
+def test_bootstrap_principals_map_six_logins_to_their_groups(arm):
+    principals = _apps_template(arm)["variables"]["principals"]
+    got = {}
+    for p in principals:
+        (m,) = ID_REF.findall(p["login"])
+        key = m[0] or m[1]
+        assert p["login"].endswith(".name]"), p
+        assert p["object_id"].endswith(f"{key}.principalId]") or p["object_id"].endswith(
+            f"{key}'].principalId]"
+        ), p
+        got[key] = p["member_of"]
+    assert got == {
+        "api": "app_runtime",
+        "worker": "app_runtime",
+        "loader": "app_runtime",
+        "mcp-ledger": "mcp_reader",
+        "mcp-vendor": "mcp_reader",
+        "mcp-docs": "mcp_reader",
+    }
+    assert len(principals) == 6
+
+
+def test_writable_scratch_paths_are_empty_dir_volumes(arm):
+    web = _all_apps(arm)["web"]["properties"]["template"]
+    (vol,) = web["volumes"]
+    assert vol["storageType"] == "EmptyDir"
+    (mount,) = web["containers"][0]["volumeMounts"]
+    assert mount["mountPath"] == "/app/.next/cache" and mount["volumeName"] == vol["name"]
+    load = _all_jobs(arm)["pilot-load"]["properties"]["template"]
+    assert load["volumes"][0]["storageType"] == "EmptyDir"
+    assert load["containers"][0]["volumeMounts"][0]["mountPath"] == "/work"
+
+
+def test_apps_module_outputs_and_main_wiring(arm):
+    _, apps = _module(arm, "apps")
+    assert set(apps["outputs"]) == {"environmentStaticIp", "defaultDomain", "webFqdn"}
+    assert {"environmentStaticIp", "defaultDomain", "webFqdn"} <= set(arm["outputs"])
+    top = {r["name"]: r for r in resources(arm, "Microsoft.Resources/deployments")}
+    p = top["apps"]["properties"]["parameters"]
+    assert p["runTokenKeyIdWithVersion"]["value"].startswith("[reference('secrets')")
+    assert p["runTokenKeyUrl"]["value"].startswith("[reference('secrets')")
+    assert p["postgresHost"]["value"].startswith("[reference('postgres')")
+    assert p["acaSubnetId"]["value"].startswith("[reference('network')")
+    assert p["identities"]["value"].startswith("[reference('identities')")
+
+
+def test_new_parameters_are_required_and_covered_by_the_psrule_file(arm):
+    required = {
+        "images",
+        "entraTenantId",
+        "entraApiAudience",
+        "entraApiScope",
+        "entraWebClientId",
+        "publicHostName",
+        "userDirectoryJson",
+        "foundryResourceEndpoint",
+        "foundryDeployments",
+    }
+    for name in required:
+        assert "defaultValue" not in arm["parameters"][name], name
+    pf = json.loads((ROOT / "infra" / "main.psrule.parameters.json").read_text())["parameters"]
+    assert required <= set(pf)
+    assert all(
+        str(v["value"]).startswith("psrule-fake-") or isinstance(v["value"], (dict, str))
+        for k, v in pf.items()
+        if k in required
+    )

@@ -4,6 +4,7 @@
 targetScope = 'resourceGroup'
 
 import { cmkConfig } from 'modules/postgres.bicep'
+import { imageSet, foundryDeploymentSet } from 'modules/apps.bicep'
 
 @allowed(['eastus', 'eastus2', 'centralus', 'usgovvirginia', 'usgovarizona', 'usgovtexas'])
 param location string
@@ -62,6 +63,33 @@ param budgetStartDate string
 
 @description('Worker audit scan interval in seconds; must equal the worker AUDIT_FULL_VERIFY_SECONDS.')
 param verifyIntervalSeconds int = 300
+
+@description('Image per target, each ghcr.io/godson90/data-analyst-<target>@sha256:<64 hex> (digest only, never a tag). Targets: api, worker, mcp-ledger, mcp-vendor, mcp-docs, jobs, web.')
+param images imageSet
+
+@description('Entra tenant ID (GUID).')
+param entraTenantId string
+
+@description('API audience (the API app registration Application ID URI), e.g. api://<api client id>.')
+param entraApiAudience string
+
+@description('Scope the web app requests for the API, e.g. api://<api client id>/Cases.ReadWrite.')
+param entraApiScope string
+
+@description('Client ID of the web app registration (not a secret).')
+param entraWebClientId string
+
+@description('Public web host name with no scheme, e.g. audit.example.gov. Must match the certificate and the Entra redirect URI.')
+param publicHostName string
+
+@description('User directory JSON for the API and the pilot load (users, roles, object ids). Contains no secret.')
+param userDirectoryJson string
+
+@description('Foundry endpoint URL for ANTHROPIC_FOUNDRY_BASE_URL, e.g. https://myfoundry.services.ai.azure.com/anthropic.')
+param foundryResourceEndpoint string
+
+@description('Foundry deployment name per agent role (FOUNDRY_DEPLOYMENT_<ROLE>).')
+param foundryDeployments foundryDeploymentSet
 
 var tags = {
   app: 'state-audit-analytics'
@@ -215,6 +243,34 @@ module postgres 'modules/postgres.bicep' = {
   }
 }
 
+module apps 'modules/apps.bicep' = {
+  name: 'apps'
+  params: {
+    location: location
+    tags: tags
+    base: base
+    acaSubnetId: network.outputs.acaSubnetId
+    hubVnetId: hub.outputs.vnetId
+    spokeVnetId: network.outputs.vnetId
+    workspaceId: monitor.outputs.workspaceId
+    identities: identities.outputs.identities
+    images: images
+    postgresHost: postgres.outputs.fqdn
+    keyVaultUri: keyvault.outputs.vaultUri
+    runTokenKeyUrl: secrets.outputs.runTokenKeyUrl
+    runTokenKeyIdWithVersion: secrets.outputs.runTokenKeyIdWithVersion
+    entraTenantId: entraTenantId
+    entraApiAudience: entraApiAudience
+    entraApiScope: entraApiScope
+    entraWebClientId: entraWebClientId
+    publicHostName: publicHostName
+    userDirectoryJson: userDirectoryJson
+    foundryResourceEndpoint: foundryResourceEndpoint
+    foundryDeployments: foundryDeployments
+    verifyIntervalSeconds: verifyIntervalSeconds
+  }
+}
+
 output vnetId string = network.outputs.vnetId
 output hubVnetId string = hub.outputs.vnetId
 output keyVaultId string = keyvault.outputs.keyVaultId
@@ -225,3 +281,6 @@ output identities object = identities.outputs.identities
 output runTokenKeyIdWithVersion string = secrets.outputs.runTokenKeyIdWithVersion
 output runTokenKeyUrl string = secrets.outputs.runTokenKeyUrl
 output tlsCertSecretId string = secrets.outputs.tlsCertSecretId
+output environmentStaticIp string = apps.outputs.environmentStaticIp
+output defaultDomain string = apps.outputs.defaultDomain
+output webFqdn string = apps.outputs.webFqdn

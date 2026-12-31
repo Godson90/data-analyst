@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "images": {
+      "value": {
+        "api": "ghcr.io/godson90/data-analyst-api@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "worker": "ghcr.io/godson90/data-analyst-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-ledger": "ghcr.io/godson90/data-analyst-mcp-ledger@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-vendor": "ghcr.io/godson90/data-analyst-mcp-vendor@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-docs": "ghcr.io/godson90/data-analyst-mcp-docs@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "jobs": "ghcr.io/godson90/data-analyst-jobs@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "web": "ghcr.io/godson90/data-analyst-web@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
+  }
+}

@@ -11,6 +11,7 @@ Bicep for the audit analytics platform: a hub-and-spoke Azure commercial pilot, 
 | `modules/storage.bicep` | ADLS Gen2 account (no public/shared-key access, TLS 1.2), `audit` container with unlocked time-based WORM retention (default 2555 days; confirm with the records-retention schedule), blob + dfs private endpoints, diagnostics. |
 | `modules/postgres.bicep` | PostgreSQL Flexible Server 17: public access disabled, private endpoint (zone `privatelink.postgres.database.azure.com`, or `.usgovcloudapi.net` in Azure Government; owned by `hub.bicep`), Entra-only auth (password auth disabled; admin passed as object ID/name/type), geo-redundant backup, `audit` database, diagnostics, optional CMK (`customerManagedKey` object; all four fields required). SKU/storage default `Standard_D2ds_v5` / 128 GB. |
 | `modules/monitor.bicep` | Log Analytics workspace receiving diagnostics. |
+| `modules/apps.bicep` | Internal Container Apps environment (Consumption profile only, peer encryption, logs to Azure Monitor), the `web` (the only `external: true` ingress, still VNet-only), `api`, `worker` and three `mcp-*` apps, and the manual `bootstrap` and `pilot-load` jobs. One identity per app/job; images by digest from the `images` parameter (`main.parameters.pilot.json`). `apps-dns.bicep` holds the private DNS zone for the environment domain. |
 
 The immutability policy is intentionally not locked in IaC (locking is irreversible); lock it manually after approval.
 

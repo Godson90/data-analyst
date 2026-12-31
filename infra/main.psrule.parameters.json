@@ -5,18 +5,86 @@
     "template": "./main.bicep"
   },
   "parameters": {
-    "location": { "value": "eastus" },
-    "env": { "value": "dev" },
-    "prefix": { "value": "saa" },
-    "postgresAdminObjectId": { "value": "00000000-0000-0000-0000-000000000000" },
-    "postgresAdminName": { "value": "psrule-placeholder-admin-group" },
-    "postgresAdminType": { "value": "Group" },
-    "alertEmail": { "value": "alerts@example.invalid" },
-    "budgetStartDate": { "value": "2027-01-01" },
-    "foundryHost": { "value": "psrule-placeholder.services.ai.azure.com" },
-    "authSecret": { "value": "psrule-fake-authSecret-placeholder" },
-    "entraWebClientSecret": { "value": "psrule-fake-entraWebClientSecret-placeholder" },
-    "runTokenKeyExpiry": { "value": "2027-12-31" },
-    "tlsCert": { "value": "psrule-fake-tlsCert-placeholder" }
+    "location": {
+      "value": "eastus"
+    },
+    "env": {
+      "value": "dev"
+    },
+    "prefix": {
+      "value": "saa"
+    },
+    "postgresAdminObjectId": {
+      "value": "00000000-0000-0000-0000-000000000000"
+    },
+    "postgresAdminName": {
+      "value": "psrule-placeholder-admin-group"
+    },
+    "postgresAdminType": {
+      "value": "Group"
+    },
+    "alertEmail": {
+      "value": "alerts@example.invalid"
+    },
+    "budgetStartDate": {
+      "value": "2027-01-01"
+    },
+    "foundryHost": {
+      "value": "psrule-placeholder.services.ai.azure.com"
+    },
+    "authSecret": {
+      "value": "psrule-fake-authSecret-placeholder"
+    },
+    "entraWebClientSecret": {
+      "value": "psrule-fake-entraWebClientSecret-placeholder"
+    },
+    "runTokenKeyExpiry": {
+      "value": "2027-12-31"
+    },
+    "tlsCert": {
+      "value": "psrule-fake-tlsCert-placeholder"
+    },
+    "images": {
+      "value": {
+        "api": "ghcr.io/godson90/data-analyst-api@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "worker": "ghcr.io/godson90/data-analyst-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-ledger": "ghcr.io/godson90/data-analyst-mcp-ledger@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-vendor": "ghcr.io/godson90/data-analyst-mcp-vendor@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-docs": "ghcr.io/godson90/data-analyst-mcp-docs@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "jobs": "ghcr.io/godson90/data-analyst-jobs@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "web": "ghcr.io/godson90/data-analyst-web@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "entraTenantId": {
+      "value": "00000000-0000-0000-0000-000000000000"
+    },
+    "entraApiAudience": {
+      "value": "api://psrule-fake-api-audience"
+    },
+    "entraApiScope": {
+      "value": "api://psrule-fake-api-audience/Cases.ReadWrite"
+    },
+    "entraWebClientId": {
+      "value": "00000000-0000-0000-0000-000000000000"
+    },
+    "publicHostName": {
+      "value": "psrule-fake-host.example.invalid"
+    },
+    "userDirectoryJson": {
+      "value": "[]"
+    },
+    "foundryResourceEndpoint": {
+      "value": "https://psrule-fake.services.ai.azure.com/anthropic"
+    },
+    "foundryDeployments": {
+      "value": {
+        "triage": "psrule-fake-triage",
+        "invoice_document": "psrule-fake-invoice_document",
+        "vendor": "psrule-fake-vendor",
+        "critic": "psrule-fake-critic",
+        "workpaper": "psrule-fake-workpaper",
+        "judge": "psrule-fake-judge"
+      }
+    }
   }
 }
