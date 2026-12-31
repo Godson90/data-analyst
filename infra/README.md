@@ -23,4 +23,6 @@ az bicep build --file infra/main.bicep --stdout > /dev/null
 az bicep lint --file infra/main.bicep
 ```
 
-Deployment is out of scope until ATO.
+## Pilot deploy
+
+`.github/workflows/deploy.yml` (manual) verifies the published image digests and their attestations, runs `what-if` in the `pilot-plan` environment (no reviewers), then deploys in the `pilot` environment (required reviewers) and runs the bootstrap job. Fill every `REPLACE-` value in `main.parameters.pilot.json` first; the plan job refuses otherwise. The Foundry firewall host is derived from `foundryResourceEndpoint`. To save cost, the user runs `scripts/azure/pilot-stop.sh RESOURCE_GROUP` and `pilot-start.sh RESOURCE_GROUP` (both accept `--dry-run`). Start the pilot load job manually per the runbook.

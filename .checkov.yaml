@@ -15,6 +15,6 @@ skip-check:
   # 2026-12-29: ARM scan only. The storage account name is a Bicep parameter (a unique name built
   # in main.bicep), so after compilation the ARM check sees "[parameters('name')]" and cannot
   # verify the 3-24 lowercase alphanumeric rule. False positive from an unresolved parameter, not
-  # a real naming violation. 2026-12-30 (Plan B Task 9): kept; remove this skip in Task 16, when
-  # names are fixed per environment.
+  # a real naming violation. 2026-12-30 (Plan B Task 9): kept in Task 16: checkov is not installed locally, so
+  # resolution of the name could not be confirmed; remove it once the CI iac-scan passes without it.
   - CKV_AZURE_43

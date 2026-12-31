@@ -1,6 +1,6 @@
 """Fixtures for the infra property tests (compiled ARM of infra/main.bicep).
 
-Skipped unless RUN_INFRA_TESTS=1: they need the Azure CLI with Bicep (local compile only, no
+Skipped unless RUN_INFRA_TESTS=1 (except test_deploy_workflow.py, which needs no Azure CLI): they need the Azure CLI with Bicep (local compile only, no
 subscription), which the normal python CI job and local suites do not have.
 """
 
@@ -20,7 +20,10 @@ def pytest_collection_modifyitems(config, items):
         return
     skip = pytest.mark.skip(reason="set RUN_INFRA_TESTS=1 to run the infra ARM tests")
     for item in items:
-        if Path(str(item.fspath)).is_relative_to(Path(__file__).parent):
+        path = Path(str(item.fspath))
+        if path.name == "test_deploy_workflow.py":
+            continue  # reads files only (no Azure CLI), so it runs in the normal suite
+        if path.is_relative_to(Path(__file__).parent):
             item.add_marker(skip)
 
 

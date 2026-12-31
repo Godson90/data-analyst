@@ -9,7 +9,7 @@ import { imageSet, foundryDeploymentSet } from 'modules/apps.bicep'
 @allowed(['eastus', 'eastus2', 'centralus', 'usgovvirginia', 'usgovarizona', 'usgovtexas'])
 param location string
 
-@allowed(['dev', 'test', 'prod'])
+@allowed(['dev', 'test', 'pilot', 'prod'])
 param env string
 
 @minLength(3)
@@ -27,9 +27,6 @@ param postgresAdminName string
 
 @allowed(['User', 'Group', 'ServicePrincipal'])
 param postgresAdminType string = 'Group'
-
-@description('Foundry model endpoint host with no scheme (no https://), e.g. myfoundry.services.ai.azure.com.')
-param foundryHost string
 
 @description('Run-token key expiry date (yyyy-MM-dd). Explicit so a redeploy never changes it; rotate before it.')
 param runTokenKeyExpiry string
@@ -101,6 +98,8 @@ var tags = {
 }
 var suffix = uniqueString(resourceGroup().id)
 var base = '${prefix}-${env}'
+// The firewall's Foundry FQDN comes from the same endpoint the worker calls, so they cannot disagree.
+var foundryHost = split(foundryResourceEndpoint, '/')[2]
 // Shared by the spoke VNet and the firewall's source filter (avoids a network <-> firewall cycle).
 var spokeAddressPrefix = '10.20.0.0/16'
 

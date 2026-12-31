@@ -29,9 +29,6 @@
     "budgetStartDate": {
       "value": "2027-01-01"
     },
-    "foundryHost": {
-      "value": "psrule-placeholder.services.ai.azure.com"
-    },
     "authSecret": {
       "value": "psrule-fake-authSecret-placeholder"
     },

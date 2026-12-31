@@ -387,6 +387,19 @@ def test_firewall_is_basic_with_an_exact_fqdn_allow_list(arm):
     assert len(fqdns) == len(set(fqdns))
 
 
+def test_firewall_fqdn_comes_from_the_foundry_endpoint(arm):
+    """One source of truth: the firewall allow-list host is derived from foundryResourceEndpoint."""
+    assert "foundryHost" not in arm["parameters"]
+    (dep,) = [
+        r for r in resources(arm, "Microsoft.Resources/deployments") if r["name"] == "firewall"
+    ]
+    host = dep["properties"]["parameters"]["foundryHost"]["value"]
+    assert host == "[variables('foundryHost')]"
+    assert (
+        arm["variables"]["foundryHost"] == "[split(parameters('foundryResourceEndpoint'), '/')[2]]"
+    )
+
+
 def test_firewall_logs_to_the_workspace_with_resource_specific_tables(arm):
     _, fw = _module(arm, "firewall")
     (diag,) = resources(fw, "Microsoft.Insights/diagnosticSettings")
