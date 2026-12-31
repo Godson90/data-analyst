@@ -1,10 +1,11 @@
-// Azure Government foundation scaffold (Phase 0). Validation only: nothing is deployed
-// until ATO. Subscription-scope deployment is not used; deploy into an existing resource group.
+// Azure commercial pilot (hub-and-spoke), synthetic data only. Azure Government remains the
+// production target: the usgov* regions stay allowed. Subscription-scope deployment is not used;
+// deploy into an existing resource group.
 targetScope = 'resourceGroup'
 
 import { cmkConfig } from 'modules/postgres.bicep'
 
-@allowed(['usgovvirginia', 'usgovarizona', 'usgovtexas'])
+@allowed(['eastus', 'eastus2', 'centralus', 'usgovvirginia', 'usgovarizona', 'usgovtexas'])
 param location string
 
 @allowed(['dev', 'test', 'prod'])
@@ -49,6 +50,15 @@ module monitor 'modules/monitor.bicep' = {
   }
 }
 
+module hub 'modules/hub.bicep' = {
+  name: 'hub'
+  params: {
+    location: location
+    tags: tags
+    name: 'vnet-${base}-hub'
+  }
+}
+
 module network 'modules/network.bicep' = {
   name: 'network'
   params: {
@@ -56,6 +66,13 @@ module network 'modules/network.bicep' = {
     tags: tags
     vnetName: 'vnet-${base}'
     nsgName: 'nsg-${base}'
+    routeTableName: 'rt-${base}-spoke'
+    // First usable address of AzureFirewallSubnet (10.10.0.0/26), which Azure assigns to the firewall.
+    // Task 11 replaces this with the firewall module's output.
+    firewallPrivateIp: '10.10.0.4'
+    hubVnetId: hub.outputs.vnetId
+    hubVnetName: hub.outputs.vnetName
+    zoneNames: hub.outputs.zoneNames
   }
 }
 
@@ -66,7 +83,7 @@ module keyvault 'modules/keyvault.bicep' = {
     tags: tags
     name: take('kv-${prefix}-${env}-${suffix}', 24)
     peSubnetId: network.outputs.peSubnetId
-    privateDnsZoneId: network.outputs.keyVaultZoneId
+    privateDnsZoneId: hub.outputs.keyVaultZoneId
     workspaceId: monitor.outputs.workspaceId
   }
 }
@@ -78,8 +95,8 @@ module storage 'modules/storage.bicep' = {
     tags: tags
     name: take(toLower('st${prefix}${env}${suffix}'), 24)
     peSubnetId: network.outputs.peSubnetId
-    blobZoneId: network.outputs.blobZoneId
-    dfsZoneId: network.outputs.dfsZoneId
+    blobZoneId: hub.outputs.blobZoneId
+    dfsZoneId: hub.outputs.dfsZoneId
     workspaceId: monitor.outputs.workspaceId
     retentionDays: retentionDays
   }
@@ -92,7 +109,7 @@ module postgres 'modules/postgres.bicep' = {
     tags: tags
     name: take('psql-${prefix}-${env}-${suffix}', 63)
     peSubnetId: network.outputs.peSubnetId
-    privateDnsZoneId: network.outputs.postgresZoneId
+    privateDnsZoneId: hub.outputs.postgresZoneId
     workspaceId: monitor.outputs.workspaceId
     skuName: postgresSkuName
     storageSizeGB: postgresStorageGB
@@ -104,6 +121,7 @@ module postgres 'modules/postgres.bicep' = {
 }
 
 output vnetId string = network.outputs.vnetId
+output hubVnetId string = hub.outputs.vnetId
 output keyVaultId string = keyvault.outputs.keyVaultId
 output storageAccountId string = storage.outputs.storageAccountId
 output workspaceId string = monitor.outputs.workspaceId
