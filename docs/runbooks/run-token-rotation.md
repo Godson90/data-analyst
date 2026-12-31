@@ -29,17 +29,33 @@ a token or an `Authorization` header into the change log, a ticket or a chat.
 
 ### 1. Create the new key
 
-Pilot and prod (Azure Key Vault, private key never leaves the vault):
+Pilot and prod (Azure Key Vault, private key never leaves the vault). The key is `run-token` in the vault created by
+`infra/modules/secrets.bicep`; its rotation policy emails a notice 30 days before expiry (`runTokenKeyExpiry`). You rotate by creating
+a **new version** of that key:
 
 ```
-az keyvault key rotate --vault-name <vault> --name <run-token-key>
-# or, for a new key: az keyvault key create --vault-name <vault> --name <run-token-key> --kty EC --curve P-256 --ops sign verify
-az keyvault key show --vault-name <vault> --name <run-token-key> --query key.kid -o tsv
+az keyvault key rotate --vault-name <vault> --name run-token
+az keyvault key show --vault-name <vault> --name run-token --query key.kid -o tsv
 ```
 
-The versioned key id printed by the last command (`https://<vault>.vault.azure.net/keys/<name>/<version>`)
-is the new `kid`. No public key is downloaded or copied: Key Vault has public access disabled,
-and the tool servers read the public keys themselves.
+The versioned key id printed by the last command (`https://<vault>.vault.azure.net/keys/run-token/<version>`) is the new `kid`.
+No public key is downloaded or copied (`az keyvault key download` is not used): the tool servers read the public keys themselves.
+
+These are Key Vault data-plane calls, and the vault has public access disabled with no jump box in the network, so they do not work
+from a laptop. Under a change record, open the vault for your own address only for the duration of the rotation, with your own
+temporary `Key Vault Crypto Officer` role on the key, then close it again:
+
+```
+az keyvault update --name <vault> --public-network-access Enabled --default-action Deny
+az keyvault network-rule add --name <vault> --ip-address <your-public-ip>
+az role assignment create --assignee <you> --role "Key Vault Crypto Officer" --scope <vault-id>/keys/run-token
+# rotate and show, as above, then close:
+az role assignment delete --assignee <you> --role "Key Vault Crypto Officer" --scope <vault-id>/keys/run-token
+az keyvault network-rule remove --name <vault> --ip-address <your-public-ip>
+az keyvault update --name <vault> --public-network-access Disabled
+```
+
+The next deploy sets the vault back to Disabled in any case. Record the open and close times in the change log.
 
 The worker's managed identity needs the `Key Vault Crypto User` role (sign) on the key. Each tool
 server's identity has a custom role with only `Microsoft.KeyVault/vaults/keys/read` on this key
@@ -77,7 +93,9 @@ Record: servers updated, both kids listed, runs still succeed.
 
 ### 3. Switch the worker to the new key
 
-Pilot and prod: set `MCP_RUN_TOKEN_KEY_VAULT_KEY_ID` to the new versioned key id. Dev and CI:
+Pilot and prod: the worker signs with the key version named by `MCP_RUN_TOKEN_KEY_VAULT_KEY_ID` (a versioned id, the deployment
+output `runTokenKeyIdWithVersion`). It does not follow the latest version by itself: a redeploy of the pilot workflow updates it
+(check the new value after the run, and that the `ca-saa-pilot-worker` revision is the new one). Dev and CI:
 set `MCP_RUN_TOKEN_SIGNING_KEY` to the new private key. Restart the worker. Start a dossier run
 and check its tool calls succeed (`agent_steps` tool rows with outcome 200); a token whose `kid`
 the servers do not hold is refused with `unauthorized: unknown key`.
@@ -88,8 +106,9 @@ Record: time of the switch (T), first successful run id.
 
 Wait until T + `MCP_RUN_TOKEN_TTL_SECONDS` (at most 3600 s).
 
-Pilot and prod: disable the old Key Vault key version
-(`az keyvault key set-attributes --vault-name <vault> --name <run-token-key> --version <old version> --enabled false`).
+Pilot and prod: disable the old Key Vault key version, which needs the same temporary vault access as step 1 (open it again under
+the change record)
+(`az keyvault key set-attributes --vault-name <vault> --name run-token --version <old version> --enabled false`).
 The servers drop a disabled version at their next refresh (within 10 minutes; restart them to
 drop it at once). Tokens signed by it are refused from then on (`unauthorized: unknown key`).
 

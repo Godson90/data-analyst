@@ -44,6 +44,7 @@ the token does not list (`unauthorized: tool not allowed`) and any run that has 
 - Dev key pair: `.venv/bin/python -m scripts.run_token_keys --out out/dev` writes the private key
   (mode 0600, never printed) and the public-key JSON, and prints the lines to set.
 - Rotation: `docs/runbooks/run-token-rotation.md`.
+- Hosted pilot (built, not deployed; you run every step): `docs/runbooks/pilot-deploy.md`.
 
 ## Run the workbench locally
 

@@ -8,9 +8,21 @@ The State Auditor's Office reviews government spending mostly by statistical sam
 **Decisions made:** Azure Government as the host; Claude through Microsoft Foundry for the LLM (fallback: AWS Bedrock GovCloud over private link, behind a model gateway); all four data domains.
 
 **Status note (Phase 3A, Plan A, 2026-12-29).** The design below is the target. What is built and tested today is narrower:
-- Hosting: development and the planned pilot use Azure commercial with synthetic data only, because Claude is not offered in Azure Government Foundry. Production still targets Azure Government. Nothing in `infra/` has been deployed; the hosted hub-and-spoke network is Plan B.
+- Hosting: development and the pilot use Azure commercial with synthetic data only, because Claude is not offered in Azure Government Foundry. Production still targets Azure Government. **Nothing in `infra/` has been deployed, and Claude has deployed nothing.** Plan B built the hosted pilot; the user deploys it by hand from `docs/runbooks/pilot-deploy.md`.
 - Boundary: the authorisation boundary, data-flow diagram with trust boundaries, data classification and the control table (each control with its file, its test and an honest status) are in `docs/system-boundary.md`. The threats met in this plan and the residual risks are in `docs/threat-model.md`.
-- Not yet built: contract analysis, its tool server and its documents (Plan C); live Entra sign-in, Key Vault signing and the hosted network (waiting on tenant registrations and Plan B).
+- Not yet built: contract analysis, its tool server and its documents (Plan C). Built but never run live: Entra sign-in, Key Vault signing and the hosted network (Plan B; waiting on the user's tenant registrations and first deployment).
+
+**Hosted pilot (Plan B: built, not deployed).** Bicep in `infra/` (entry `main.bicep`, parameters `main.parameters.pilot.json`):
+- `hub.bicep`: hub VNet with the firewall, firewall-management, Application Gateway and link-scope subnets, their NSGs, and the eight shared private DNS zones. No Bastion, no jump box.
+- `firewall.bicep`: Azure Firewall Basic; the only way out of the spoke is an application-rule allow-list (the Foundry host derived from `foundryResourceEndpoint`, Entra ID, image registries, Container Apps platform hosts).
+- `appgw.bicep`: Application Gateway WAF_v2 (OWASP rules, Prevention mode), the only public ingress, TLS with the operator's certificate read from Key Vault by its own identity, forwarding to the web app only.
+- `network.bicep`: spoke VNet peered to the hub, default route to the firewall, NSGs that deny Internet inbound, links to the hub DNS zones.
+- `identities.bicep`, `secrets.bicep`, `keyvault.bicep`: one managed identity per service; the run-token key, the three application secrets and every role assignment scoped to one key or secret; a custom role that lets tool servers read only the public key.
+- `postgres.bicep`: Entra-only PostgreSQL Flexible Server on a private endpoint; services log in with managed-identity tokens.
+- `apps.bicep` (and `apps-dns.bicep`): internal Container Apps environment with the web, API, worker and three tool-server apps and the manual `bootstrap` (migrations) and `pilot-load` (synthetic data) jobs; images by digest.
+- `monitor.bicep`, `alerts.bicep`, `storage.bicep`: private-only Log Analytics behind a Private Link Scope, alert rules and a budget, and the audit storage account.
+- `.github/workflows/deploy.yml`: manual, OIDC federation, a read-only plan job (verifies image attestations, what-if) and a deploy job that waits for approval in the protected `pilot` environment. `scripts/azure/pilot-stop.sh` and `pilot-start.sh` stop and start the firewall and gateway to save cost.
+- The pilot shows no original invoice files (document viewing is dev-only); agents read extracted text from PostgreSQL. Blob-backed document storage comes with Plan C.
 
 ---
 
