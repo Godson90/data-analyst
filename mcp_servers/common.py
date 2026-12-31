@@ -142,6 +142,9 @@ def mcp_dsn(env: Mapping[str, str]) -> str:
 
 
 def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: int) -> None:
+    app_env = os.environ.get("APP_ENV")
+    if app_env not in ("dev", "pilot", "prod"):  # fail closed: a typo must not skip the role check
+        raise SystemExit(f"APP_ENV must be dev, pilot or prod, got {app_env!r}")
     parser = argparse.ArgumentParser(description=f"{name} MCP server (read-only, case-scoped)")
     parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args()
@@ -155,7 +158,7 @@ def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: 
 
     pool = make_pool(url, min_size=1, max_size=4)
     try:
-        if os.environ.get("APP_ENV") in ("pilot", "prod"):
+        if app_env != "dev":
             from db.roles import assert_runtime_role
 
             assert_runtime_role(pool, "mcp_reader")
