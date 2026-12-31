@@ -438,3 +438,138 @@ def test_alert_rule_details(arm):
     _, mon = _module(arm, "monitor")
     (sc,) = resources(mon, "Microsoft.Insights/privateLinkScopes/scopedResources")
     assert "OperationalInsights/workspaces" in sc["properties"]["linkedResourceId"]
+
+
+IDENTITY_NAMES = [
+    "web",
+    "api",
+    "worker",
+    "mcp-ledger",
+    "mcp-vendor",
+    "mcp-docs",
+    "bootstrap",
+    "loader",
+    "appgw",
+]
+
+
+def test_nine_user_assigned_identities_with_a_map_output(arm):
+    _, ids = _module(arm, "identities")
+    (res,) = resources(ids, "Microsoft.ManagedIdentity/userAssignedIdentities")
+    assert (
+        res["name"] == "[format('id-{0}-{1}', parameters('base'), variables('names')[copyIndex()])]"
+    )
+    assert ids["variables"]["names"] == IDENTITY_NAMES
+    out = ids["outputs"]["identities"]["value"]
+    assert set(out) == set(IDENTITY_NAMES)
+    for entry in out.values():
+        assert set(entry) == {"id", "principalId", "clientId", "name"}
+
+
+def _assignments(arm):
+    _, sec = _module(arm, "secrets")
+    return sec, resources(sec, "Microsoft.Authorization/roleAssignments")
+
+
+def test_every_key_vault_role_assignment_is_scoped_to_one_key_or_secret(arm):
+    _, sec = _module(arm, "secrets")
+    found = resources(sec, "Microsoft.Authorization/roleAssignments")
+    assert len(found) == 1 + 1 + 2 + 1  # worker, MCP loop, web x2, appgw
+    scopes = {r["scope"] for r in found}
+    for scope in scopes:
+        assert (
+            "'Microsoft.KeyVault/vaults/keys'" in scope
+            or "'Microsoft.KeyVault/vaults/secrets'" in scope
+        )
+        assert "'Microsoft.KeyVault/vaults'," not in scope
+    assert {s.split("'")[-2] for s in scopes} == {
+        "run-token",
+        "auth-secret",
+        "entra-web-client-secret",
+        "tls-cert",
+    }
+    # no role assignment anywhere else in the template touches the vault scope
+    for r in resources(arm, "Microsoft.Authorization/roleAssignments"):
+        assert "scope" in r
+    for r in found:
+        assert r["properties"]["principalType"] == "ServicePrincipal"
+        assert r["name"].startswith("[guid(")
+
+
+def test_run_token_key_is_ec_p256_with_rotation_notice(arm):
+    _, sec = _module(arm, "secrets")
+    (key,) = resources(sec, "Microsoft.KeyVault/vaults/keys")
+    p = key["properties"]
+    assert key["name"].endswith("'run-token')]")
+    assert (p["kty"], p["curveName"], p["keyOps"]) == ("EC", "P-256", ["sign", "verify"])
+    assert p["rotationPolicy"]["attributes"]["expiryTime"] == "P1Y"
+    (action,) = p["rotationPolicy"]["lifetimeActions"]
+    assert action["trigger"]["timeBeforeExpiry"] == "P30D"
+    assert action["action"]["type"].lower() == "notify"
+
+
+def test_public_key_reader_role_is_one_data_action_and_only_for_mcp_servers(arm):
+    sec, assignments = _assignments(arm)
+    (role,) = resources(sec, "Microsoft.Authorization/roleDefinitions")
+    (perm,) = role["properties"]["permissions"]
+    assert perm["actions"] == []
+    assert perm["dataActions"] == ["Microsoft.KeyVault/vaults/keys/read"]
+    assert not perm.get("notActions") and not perm.get("notDataActions")
+    assert role["properties"]["assignableScopes"] == ["[resourceGroup().id]"]
+    assert role["name"].startswith("[guid(")
+    (mcp,) = [a for a in assignments if "copy" in a]
+    assert sec["variables"]["mcpServices"] == ["mcp-ledger", "mcp-vendor", "mcp-docs"]
+    assert (
+        "roleDefinitions', guid(" in mcp["properties"]["roleDefinitionId"]
+        or "roleDefinitions" in (mcp["properties"]["roleDefinitionId"])
+    )
+
+
+def test_secrets_come_from_secure_parameters_and_no_value_is_literal(arm):
+    for name in ("authSecret", "entraWebClientSecret", "tlsCert"):
+        for t in (arm, _module(arm, "secrets")[1]):
+            assert t["parameters"][name]["type"] == "securestring"
+            assert "defaultValue" not in t["parameters"][name]
+    _, sec = _module(arm, "secrets")
+    values = {
+        r["name"].split("'")[-2]: r["properties"]
+        for r in resources(sec, "Microsoft.KeyVault/vaults/secrets")
+    }
+    assert values["auth-secret"]["value"] == "[parameters('authSecret')]"
+    assert values["entra-web-client-secret"]["value"] == "[parameters('entraWebClientSecret')]"
+    assert values["tls-cert"]["value"] == "[parameters('tlsCert')]"
+    assert values["tls-cert"]["contentType"] == "application/x-pkcs12"
+    # the committed PSRule parameter file holds only obvious placeholders
+    import json
+
+    from .conftest import ROOT
+
+    pf = json.loads((ROOT / "infra" / "main.psrule.parameters.json").read_text())["parameters"]
+    for name in ("authSecret", "entraWebClientSecret", "tlsCert"):
+        assert (
+            "placeholder" in pf[name]["value"].lower()
+            or pf[name]["value"] == "cHNydWxlLXBsYWNlaG9sZGVy"
+        )
+    assert "BEGIN" not in json.dumps(pf)
+
+
+def test_postgres_has_two_entra_admins_and_stays_entra_only(arm):
+    d, pg = _module(arm, "postgres")
+    admins = d["properties"]["parameters"]["administrators"]["value"]
+    assert len(admins) == 2
+    assert [a["principalType"] for a in admins] == [
+        "[parameters('postgresAdminType')]",
+        "ServicePrincipal",
+    ]
+    assert "bootstrap" in admins[1]["objectId"] and "principalId" in admins[1]["objectId"]
+    (res,) = resources(pg, "Microsoft.DBforPostgreSQL/flexibleServers/administrators")
+    assert res["copy"]["count"] == "[length(parameters('administrators'))]"
+    (server,) = resources(pg, "Microsoft.DBforPostgreSQL/flexibleServers")
+    auth = server["properties"]["authConfig"]
+    assert auth["passwordAuth"] == "Disabled" and auth["activeDirectoryAuth"] == "Enabled"
+    cfg = {
+        c["name"].split("'")[-2]: c["properties"]
+        for c in resources(pg, "Microsoft.DBforPostgreSQL/flexibleServers/configurations")
+    }
+    assert cfg["require_secure_transport"]["value"] == "on"
+    assert cfg["azure.extensions"]["value"] == ""

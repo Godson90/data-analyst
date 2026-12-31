@@ -1,5 +1,6 @@
 // ADLS Gen2 account: no public access, no shared keys, TLS 1.2, private endpoints (blob + dfs),
 // WORM-protected `audit` container, blob diagnostics to Log Analytics.
+// Audit export job is out of scope for the pilot, so shared-key/CKV_AZURE_36 posture is unchanged.
 param location string
 param tags object
 param name string

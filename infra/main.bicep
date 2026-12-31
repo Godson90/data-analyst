@@ -29,6 +29,18 @@ param postgresAdminType string = 'Group'
 
 @description('Foundry model endpoint host with no scheme (no https://), e.g. myfoundry.services.ai.azure.com.')
 param foundryHost string
+
+@secure()
+@description('Web session secret (AUTH_SECRET). Supplied at deploy time; never committed.')
+param authSecret string
+
+@secure()
+@description('Entra web app client secret. Supplied at deploy time; never committed.')
+param entraWebClientSecret string
+
+@secure()
+@description('Base64 PFX of the public web address certificate. Supplied at deploy time; never committed.')
+param tlsCert string
 param postgresSkuName string = 'Standard_D2ds_v5'
 param postgresStorageGB int = 128
 
@@ -152,6 +164,26 @@ module storage 'modules/storage.bicep' = {
   }
 }
 
+module identities 'modules/identities.bicep' = {
+  name: 'identities'
+  params: {
+    location: location
+    tags: tags
+    base: base
+  }
+}
+
+module secrets 'modules/secrets.bicep' = {
+  name: 'secrets'
+  params: {
+    vaultName: keyvault.outputs.keyVaultName
+    identities: identities.outputs.identities
+    authSecret: authSecret
+    entraWebClientSecret: entraWebClientSecret
+    tlsCert: tlsCert
+  }
+}
+
 module postgres 'modules/postgres.bicep' = {
   name: 'postgres'
   params: {
@@ -163,9 +195,18 @@ module postgres 'modules/postgres.bicep' = {
     workspaceId: monitor.outputs.workspaceId
     skuName: postgresSkuName
     storageSizeGB: postgresStorageGB
-    adminObjectId: postgresAdminObjectId
-    adminName: postgresAdminName
-    adminType: postgresAdminType
+    administrators: [
+      {
+        objectId: postgresAdminObjectId
+        name: postgresAdminName
+        principalType: postgresAdminType
+      }
+      {
+        objectId: identities.outputs.identities.bootstrap.principalId
+        name: identities.outputs.identities.bootstrap.name
+        principalType: 'ServicePrincipal'
+      }
+    ]
     customerManagedKey: postgresCustomerManagedKey
   }
 }
@@ -176,3 +217,7 @@ output keyVaultId string = keyvault.outputs.keyVaultId
 output storageAccountId string = storage.outputs.storageAccountId
 output workspaceId string = monitor.outputs.workspaceId
 output postgresServerId string = postgres.outputs.serverId
+output identities object = identities.outputs.identities
+output runTokenKeyIdWithVersion string = secrets.outputs.runTokenKeyIdWithVersion
+output runTokenKeyUrl string = secrets.outputs.runTokenKeyUrl
+output tlsCertSecretId string = secrets.outputs.tlsCertSecretId

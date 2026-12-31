@@ -13,6 +13,9 @@
     "postgresAdminType": { "value": "Group" },
     "alertEmail": { "value": "alerts@example.invalid" },
     "budgetStartDate": { "value": "2027-01-01" },
-    "foundryHost": { "value": "psrule-placeholder.services.ai.azure.com" }
+    "foundryHost": { "value": "psrule-placeholder.services.ai.azure.com" },
+    "authSecret": { "value": "psrule-placeholder-not-a-secret" },
+    "entraWebClientSecret": { "value": "psrule-placeholder-not-a-secret" },
+    "tlsCert": { "value": "cHNydWxlLXBsYWNlaG9sZGVy" }
   }
 }
