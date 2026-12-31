@@ -535,7 +535,7 @@ def test_run_token_key_is_ec_p256_with_an_expiry_and_rotation_notice(arm):
     assert p["rotationPolicy"]["attributes"]["expiryTime"] == "P1Y"
     (action,) = p["rotationPolicy"]["lifetimeActions"]
     assert action["trigger"]["timeBeforeExpiry"] == "P30D"
-    assert action["action"]["type"] == "Notify"
+    assert action["action"]["type"] == "notify"
     # stable across deploys: required, no default, no utcNow
     assert "defaultValue" not in arm["parameters"]["runTokenKeyExpiry"]
     assert "defaultValue" not in sec["parameters"]["runTokenKeyExpiry"]

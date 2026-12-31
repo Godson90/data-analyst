@@ -43,8 +43,7 @@ resource runToken 'Microsoft.KeyVault/vaults/keys@2024-11-01' = {
       lifetimeActions: [
         {
           trigger: { timeBeforeExpiry: 'P30D' }
-          #disable-next-line BCP036 // API casing is 'Notify'; the type definition lists lower case
-          action: { type: 'Notify' }
+          action: { type: 'notify' }
         }
       ]
     }
