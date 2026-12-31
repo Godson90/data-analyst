@@ -88,7 +88,9 @@ export default async function globalSetup() {
     // Not set on the API, which would otherwise run the scan in each of its workers too.
     AUDIT_FULL_VERIFY_SECONDS: "300",
   });
-  start("web", "npx", ["next", "dev", "-p", "3765"], WEB, {
+  // E2E_WEB=start serves an existing `next build` (production CSP) instead of `next dev`.
+  const webCmd = process.env.E2E_WEB === "start" ? "start" : "dev";
+  start("web", "npx", ["next", webCmd, "-p", "3765"], WEB, {
     APP_ENV: "dev",
     API_BASE_URL: API,
     DEV_TOKENS: read("tokens.json"),

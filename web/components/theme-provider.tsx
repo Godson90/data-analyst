@@ -8,7 +8,7 @@ import { ThemeProvider as NextThemesProvider } from "next-themes";
 // behaviour: the theme is already applied by the time React hydrates.
 const scriptProps = typeof window === "undefined" ? undefined : ({ type: "application/json" } as const);
 
-export function ThemeProvider({ children }: { children: React.ReactNode }) {
+export function ThemeProvider({ children, nonce }: { children: React.ReactNode; nonce?: string }) {
   return (
     // No stored choice: follow the operating system's light/dark preference (prefers-color-scheme).
     <NextThemesProvider
@@ -16,6 +16,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       defaultTheme="system"
       enableSystem
       disableTransitionOnChange
+      nonce={nonce}
       scriptProps={scriptProps}
     >
       {children}
