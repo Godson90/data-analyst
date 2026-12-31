@@ -26,7 +26,8 @@ var zoneNames = [
   'privatelink.agentsvc.azure-automation.net'
 ]
 
-// Application Gateway subnet. The firewall subnets cannot carry an NSG. Task 15 adds the listener allow here.
+// Application Gateway subnet. The firewall subnets cannot carry an NSG. The gateway's required inbound rules are below;
+// everything else from the Internet is denied.
 resource appGwNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   name: 'nsg-${name}-appgw'
   location: location
@@ -45,6 +46,48 @@ resource appGwNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           sourcePortRange: '*'
           destinationAddressPrefix: '*'
           destinationPortRange: '65200-65535'
+        }
+      }
+      {
+        // Required by Application Gateway v2 for the platform load balancer's health probes.
+        name: 'allow-azureloadbalancer-inbound'
+        properties: {
+          priority: 110
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: '*'
+          sourceAddressPrefix: 'AzureLoadBalancer'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '*'
+        }
+      }
+      {
+        // The only Internet allow in the deployment: the gateway's HTTPS listener (WAF-inspected).
+        name: 'allow-internet-https-inbound'
+        properties: {
+          priority: 120
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'Internet'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        // The HTTP listener only redirects to HTTPS.
+        name: 'allow-internet-http-inbound'
+        properties: {
+          priority: 130
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'Internet'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '80'
         }
       }
       {

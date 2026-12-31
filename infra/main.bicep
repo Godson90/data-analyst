@@ -82,6 +82,9 @@ param entraWebClientId string
 @description('Public web host name with no scheme, e.g. audit.example.gov. Must match the certificate and the Entra redirect URI.')
 param publicHostName string
 
+@description('DNS label for the gateway public IP (<label>.<region>.cloudapp.azure.com). The user CNAMEs publicHostName to it.')
+param dnsLabel string
+
 @description('User directory JSON for the API and the pilot load (users, roles, object ids). Contains no secret.')
 param userDirectoryJson string
 
@@ -271,6 +274,22 @@ module apps 'modules/apps.bicep' = {
   }
 }
 
+module appgw 'modules/appgw.bicep' = {
+  name: 'appgw'
+  params: {
+    location: location
+    tags: tags
+    name: 'agw-${base}'
+    subnetId: hub.outputs.appGwSubnetId
+    identityId: identities.outputs.identities.appgw.id
+    tlsCertSecretUri: secrets.outputs.tlsCertSecretId
+    publicHostName: publicHostName
+    backendFqdn: apps.outputs.webFqdn
+    workspaceId: monitor.outputs.workspaceId
+    dnsLabel: dnsLabel
+  }
+}
+
 output vnetId string = network.outputs.vnetId
 output hubVnetId string = hub.outputs.vnetId
 output keyVaultId string = keyvault.outputs.keyVaultId
@@ -284,3 +303,5 @@ output tlsCertSecretId string = secrets.outputs.tlsCertSecretId
 output environmentStaticIp string = apps.outputs.environmentStaticIp
 output defaultDomain string = apps.outputs.defaultDomain
 output webFqdn string = apps.outputs.webFqdn
+output appGwPublicIp string = appgw.outputs.publicIp
+output appGwFqdn string = appgw.outputs.fqdn

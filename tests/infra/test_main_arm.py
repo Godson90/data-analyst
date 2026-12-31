@@ -37,18 +37,68 @@ def _rules(nsg: dict) -> list[dict]:
     return [x.get("properties", {}) for x in inline]
 
 
+APPGW_NSG = "[format('nsg-{0}-appgw', parameters('name'))]"
+APPGW_PORTS = {"80", "443"}
+
+
+def _is_appgw_listener_exception(nsg: dict, p: dict) -> bool:
+    """The single deliberate exception: the hub appgw NSG admits Internet TCP 80/443 only."""
+    return (
+        nsg.get("name") == APPGW_NSG
+        and str(p.get("sourceAddressPrefix", "")).lower() == "internet"
+        and not p.get("sourceAddressPrefixes")
+        and p.get("protocol") == "Tcp"
+        and str(p.get("destinationPortRange", "")) in APPGW_PORTS
+        and not p.get("destinationPortRanges")
+        and p.get("destinationAddressPrefix") in {"*", "VirtualNetwork"}
+    )
+
+
 def test_no_nsg_allows_inbound_from_the_internet(arm):
     nsgs = resources(arm, "Microsoft.Network/networkSecurityGroups")
     assert nsgs, "no NSG in the template"
-    rules = [p for n in nsgs for p in _rules(n)]
+    rules = [(n, p) for n in nsgs for p in _rules(n)]
     rules += [
-        r.get("properties", {})
+        ({}, r.get("properties", {}))
         for r in resources(arm, "Microsoft.Network/networkSecurityGroups/securityRules")
     ]
-    for p in rules:
+    for nsg, p in rules:
         if p.get("access") == "Allow" and p.get("direction", "Inbound") == "Inbound":
             sources = [p.get("sourceAddressPrefix", ""), *p.get("sourceAddressPrefixes", [])]
-            assert not {str(x).lower() for x in sources} & ANY_SOURCE, p
+            if {str(x).lower() for x in sources} & ANY_SOURCE:
+                assert _is_appgw_listener_exception(nsg, p), (nsg.get("name"), p)
+
+
+def test_appgw_nsg_internet_allows_are_exactly_tcp_80_and_443(arm):
+    _, hub_t = _module(arm, "hub")
+    by_name = {n["name"]: n for n in resources(hub_t, "Microsoft.Network/networkSecurityGroups")}
+    inbound = [p for p in _rules(by_name[APPGW_NSG]) if p.get("access") == "Allow"]
+    internet = [p for p in inbound if p["sourceAddressPrefix"] == "Internet"]
+    assert {p["destinationPortRange"] for p in internet} == APPGW_PORTS
+    assert all(_is_appgw_listener_exception(by_name[APPGW_NSG], p) for p in internet)
+    assert {p["sourceAddressPrefix"] for p in inbound} == {
+        "Internet",
+        "GatewayManager",
+        "AzureLoadBalancer",
+    }
+    assert [p for p in _rules(by_name[APPGW_NSG]) if p["access"] == "Deny"]
+
+
+def test_the_internet_exception_does_not_cover_other_nsgs_or_ports(arm):
+    base = {
+        "access": "Allow",
+        "direction": "Inbound",
+        "protocol": "Tcp",
+        "sourceAddressPrefix": "Internet",
+        "destinationAddressPrefix": "*",
+        "destinationPortRange": "443",
+    }
+    appgw = {"name": APPGW_NSG}
+    assert _is_appgw_listener_exception(appgw, base)
+    assert not _is_appgw_listener_exception({"name": "other"}, base)
+    assert not _is_appgw_listener_exception(appgw, {**base, "destinationPortRange": "22"})
+    assert not _is_appgw_listener_exception(appgw, {**base, "destinationPortRange": "*"})
+    assert not _is_appgw_listener_exception(appgw, {**base, "protocol": "*"})
 
 
 def test_psrule_parameter_file_supplies_every_required_parameter(arm):
@@ -995,3 +1045,142 @@ def test_new_parameters_are_required_and_covered_by_the_psrule_file(arm):
         for k, v in pf.items()
         if k in required
     )
+
+
+def _appgw(arm):
+    _, t = _module(arm, "appgw")
+    (gw,) = resources(t, "Microsoft.Network/applicationGateways")
+    (waf,) = resources(t, "Microsoft.Network/ApplicationGatewayWebApplicationFirewallPolicies")
+    return t, gw["properties"], waf["properties"]
+
+
+def test_appgw_is_waf_v2_in_prevention_with_drs_21_and_bot_manager(arm):
+    _, gw, waf = _appgw(arm)
+    assert gw["sku"] == {"name": "WAF_v2", "tier": "WAF_v2"}
+    assert gw["autoscaleConfiguration"] == {"minCapacity": 1, "maxCapacity": 2}
+    assert gw["firewallPolicy"]["id"]
+    assert waf["policySettings"]["mode"] == "Prevention"
+    assert waf["policySettings"]["state"] == "Enabled"
+    assert waf["policySettings"]["requestBodyCheck"] is True
+    assert waf["policySettings"]["maxRequestBodySizeInKb"] == 128
+    assert waf["policySettings"]["fileUploadLimitInMb"] == 1
+    sets = {(s["ruleSetType"], s["ruleSetVersion"]) for s in waf["managedRules"]["managedRuleSets"]}
+    assert sets == {("Microsoft_DefaultRuleSet", "2.1"), ("Microsoft_BotManagerRuleSet", "1.1")}
+
+
+def test_appgw_listeners_redirect_http_and_terminate_tls_with_the_key_vault_cert(arm):
+    _, gw, _ = _appgw(arm)
+    assert gw["sslPolicy"] == {"policyType": "Predefined", "policyName": "AppGwSslPolicy20220101S"}
+    (cert,) = gw["sslCertificates"]
+    assert cert["properties"]["keyVaultSecretId"] == "[parameters('tlsCertSecretUri')]"
+    listeners = {x["name"]: x["properties"] for x in gw["httpListeners"]}
+    https = next(v for v in listeners.values() if v["protocol"] == "Https")
+    http = next(v for v in listeners.values() if v["protocol"] == "Http")
+    assert "frontendPorts/port-443" in https["frontendPort"]["id"]
+    assert "frontendPorts/port-80" in http["frontendPort"]["id"]
+    assert https["hostName"] == "[parameters('publicHostName')]"
+    assert https["sslCertificate"]["id"]
+    assert "sslCertificate" not in http
+    rules = {r["name"]: r["properties"] for r in gw["requestRoutingRules"]}
+    http_name = next(n for n, v in listeners.items() if v is http)
+    http_rules = [
+        r
+        for r in rules.values()
+        if r["httpListener"]["id"].startswith(f"[format('{{0}}httpListeners/{http_name}'")
+    ]
+    assert len(http_rules) == 1
+    (rule,) = http_rules
+    assert rule["ruleType"] == "Basic" and rule["redirectConfiguration"]
+    assert "backendAddressPool" not in rule and "backendHttpSettings" not in rule
+    (redirect,) = gw["redirectConfigurations"]
+    assert redirect["properties"]["redirectType"] == "Permanent"
+    assert redirect["properties"]["includePath"] is True
+    assert redirect["properties"]["includeQueryString"] is True
+    assert all("priority" in r for r in rules.values())
+    assert len({r["priority"] for r in rules.values()}) == len(rules)
+
+
+def test_appgw_backend_is_https_to_the_web_fqdn_with_a_healthz_probe(arm):
+    _, gw, _ = _appgw(arm)
+    (pool,) = gw["backendAddressPools"]
+    assert pool["properties"]["backendAddresses"] == [{"fqdn": "[parameters('backendFqdn')]"}]
+    (settings,) = gw["backendHttpSettingsCollection"]
+    sp = settings["properties"]
+    assert sp["protocol"] == "Https" and sp["port"] == 443
+    assert sp["pickHostNameFromBackendAddress"] is True
+    assert sp["probe"]["id"]
+    (probe,) = gw["probes"]
+    pp = probe["properties"]
+    assert pp["protocol"] == "Https" and pp["path"] == "/healthz"
+    assert pp["pickHostNameFromBackendHttpSettings"] is True
+    assert pp["match"]["statusCodes"] == ["200"]
+
+
+def test_appgw_sets_x_forwarded_host_on_the_https_route(arm):
+    _, gw, _ = _appgw(arm)
+    (rs,) = gw["rewriteRuleSets"]
+    (rule,) = rs["properties"]["rewriteRules"]
+    (hdr,) = rule["actionSet"]["requestHeaderConfigurations"]
+    assert hdr == {
+        "headerName": "X-Forwarded-Host",
+        "headerValue": "[parameters('publicHostName')]",
+    }
+    routed = [r for r in gw["requestRoutingRules"] if "rewriteRuleSet" in r["properties"]]
+    assert len(routed) == 1 and routed[0]["properties"]["backendAddressPool"]
+
+
+def test_appgw_uses_the_appgw_identity_and_logs_to_the_workspace(arm):
+    t, _, _ = _appgw(arm)
+    (gw,) = resources(t, "Microsoft.Network/applicationGateways")
+    assert list(gw["identity"]["userAssignedIdentities"]) == [
+        "[format('{0}', parameters('identityId'))]"
+    ]
+    assert gw["identity"]["type"] == "UserAssigned"
+    (diag,) = resources(t, "Microsoft.Insights/diagnosticSettings")
+    assert diag["properties"]["workspaceId"] == "[parameters('workspaceId')]"
+    cats = {x["category"] for x in diag["properties"]["logs"] if x.get("enabled")}
+    assert {"ApplicationGatewayAccessLog", "ApplicationGatewayFirewallLog"} <= cats
+    (pip,) = resources(t, "Microsoft.Network/publicIPAddresses")
+    assert pip["properties"]["dnsSettings"]["domainNameLabel"] == "[parameters('dnsLabel')]"
+
+
+def test_exactly_three_standard_static_public_ips_each_owned_by_its_consumer(arm):
+    owners = {}
+    for d in resources(arm, "Microsoft.Resources/deployments"):
+        inner = d["properties"]["template"]
+        pips = resources(inner, "Microsoft.Network/publicIPAddresses")
+        if pips:
+            owners[d["name"]] = pips
+    assert {k: len(v) for k, v in owners.items()} == {"firewall": 2, "appgw": 1}
+    total = [p for v in owners.values() for p in v]
+    assert len(total) == 3
+    for p in total:
+        assert p["sku"]["name"] == "Standard"
+        assert p["properties"]["publicIPAllocationMethod"] == "Static"
+    # Only the gateway references its IP from a frontend configuration.
+    _, gw, _ = _appgw(arm)
+    (fe,) = gw["frontendIPConfigurations"]
+    assert "publicIPAddress" in fe["properties"] and "subnet" not in fe["properties"]
+    assert len(resources(arm, "Microsoft.Network/publicIPAddresses")) == 3
+
+
+def test_appgw_wiring_in_main(arm):
+    top = {r["name"]: r for r in resources(arm, "Microsoft.Resources/deployments")}
+    p = top["appgw"]["properties"]["parameters"]
+    assert p["subnetId"]["value"].startswith("[reference('hub')")
+    assert p["identityId"]["value"].startswith("[reference('identities')")
+    assert p["tlsCertSecretUri"]["value"].startswith("[reference('secrets')")
+    assert p["backendFqdn"]["value"].startswith("[reference('apps')")
+    assert p["workspaceId"]["value"].startswith("[reference('monitor')")
+    assert p["publicHostName"]["value"] == "[parameters('publicHostName')]"
+    assert p["dnsLabel"]["value"] == "[parameters('dnsLabel')]"
+    assert "defaultValue" not in arm["parameters"]["dnsLabel"]
+    pf = json.loads((ROOT / "infra" / "main.psrule.parameters.json").read_text())["parameters"]
+    assert "dnsLabel" in pf
+    assert {"appGwPublicIp", "appGwFqdn"} <= set(arm["outputs"])
+    assert "'/versions/" not in secrets_output(arm)
+
+
+def secrets_output(arm) -> str:
+    _, s = _module(arm, "secrets")
+    return json.dumps(s["outputs"]["tlsCertSecretId"])

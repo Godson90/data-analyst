@@ -12,6 +12,9 @@
         "jobs": "ghcr.io/godson90/data-analyst-jobs@sha256:0000000000000000000000000000000000000000000000000000000000000000",
         "web": "ghcr.io/godson90/data-analyst-web@sha256:0000000000000000000000000000000000000000000000000000000000000000"
       }
+    },
+    "dnsLabel": {
+      "value": "replace-with-your-dns-label"
     }
   }
 }
