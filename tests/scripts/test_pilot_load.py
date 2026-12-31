@@ -62,3 +62,46 @@ def test_pilot_load_needs_an_auditor(clean_db, database_url, tmp_path, monkeypat
     monkeypatch.setenv("PILOT_USERS", json.dumps({"s": {"display_name": "S", "roles": ["supervisor"]}}))
     with pytest.raises(SystemExit, match="auditor"):
         pilot_load.main(_args(database_url, tmp_path))
+
+
+def test_replace_refused_when_cases_exist(clean_db, database_url, tmp_path, pilot_env):
+    pilot_load.main(_args(database_url, tmp_path))
+    with clean_db.connection() as conn:
+        before = conn.execute("SELECT extract_id FROM data_extracts").fetchall()
+    with pytest.raises(SystemExit, match="cases exist"):
+        pilot_load.main(_args(database_url, tmp_path / "again", "--replace"))
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT extract_id FROM data_extracts").fetchall() == before
+
+
+def test_replace_reloads_when_no_cases(clean_db, database_url, tmp_path, pilot_env):
+    pilot_load.main(_args(database_url, tmp_path))
+    with clean_db.connection() as conn:
+        conn.execute("DELETE FROM cases")
+    pilot_load.main(_args(database_url, tmp_path / "again", "--replace"))
+    with clean_db.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"] > 0
+        assert conn.execute("SELECT count(*) AS n FROM data_extracts").fetchone()["n"] == 2
+
+
+def test_workdir_contents_survive(clean_db, database_url, tmp_path, pilot_env):
+    w = tmp_path / "w"
+    w.mkdir()
+    (w / "keep.txt").write_text("x")
+    pilot_load.main(_args(database_url, tmp_path))
+    assert (w / "keep.txt").read_text() == "x"
+    assert any(p.name.startswith("pilot-load-") for p in w.iterdir())
+
+
+def test_refuses_when_migrations_pending(clean_db, database_url, tmp_path, pilot_env):
+    with clean_db.connection() as conn:
+        row = conn.execute("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
+                           ).fetchone()
+        conn.execute("DELETE FROM schema_migrations WHERE version = %s", (row["version"],))
+    try:
+        with pytest.raises(SystemExit, match="bootstrap"):
+            pilot_load.main(_args(database_url, tmp_path))
+    finally:
+        with clean_db.connection() as conn:
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)",
+                         (row["version"],))

@@ -7,22 +7,24 @@
 to the directory's auditors. Only synthetic data is generated and loaded. Runs with
 ``APP_ENV=pilot`` (or ``prod``); dev, unset and other values are refused.
 
-Without ``--replace`` the job refuses when ``src_*`` already holds rows. With it the source
-tables are reloaded; cases that already exist keep their state (seeding adds only absent ones).
+Without ``--replace`` the job refuses when ``src_*`` already holds rows. ``--replace`` reloads
+``src_*`` only while no case exists (cases are audit evidence tied to their extract; refused
+otherwise). The job never migrates (the bootstrap job owns DDL) and writes only to a fresh
+subdirectory of ``--workdir``.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import shutil
+import tempfile
 from datetime import date
 from pathlib import Path
 
 from api.cases import CaseStore, _assign_round_robin
 from api.users import UserDirectory
 from db.documents import load_documents
-from db.migrate import migrate
+from db.migrate import MIGRATIONS_DIR
 from db.pool import make_pool
 from db.source import latest_extract_id, load_inputs_to_db
 from detection.run import load_inputs, read_findings, run_detection, write_run
@@ -42,6 +44,23 @@ def _source_rows(pool) -> int:
                    for t in _SRC_TABLES)
 
 
+def _require_migrated(pool) -> None:
+    """The bootstrap job owns DDL: refuse (never migrate) when a migration is missing."""
+    expected = {p.name.split("_", 1)[0] for p in MIGRATIONS_DIR.glob("*.sql")}
+    with pool.connection() as conn:
+        exists = conn.execute("SELECT to_regclass('public.schema_migrations') AS t").fetchone()["t"]
+        applied = ({r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
+                   if exists else set())
+    pending = sorted(expected - applied)
+    if pending:
+        raise SystemExit(f"pending migrations: {', '.join(pending)}; run the bootstrap job first")
+
+
+def _case_count(pool) -> int:
+    with pool.connection() as conn:
+        return conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"]
+
+
 def _directory(var: str) -> UserDirectory:
     raw = os.environ.get(var)
     if not raw:
@@ -59,12 +78,16 @@ def pilot_load(url: str, users: UserDirectory, workdir: Path, *, replace: bool =
                payments: int = 5000) -> dict:
     pool = make_pool(url, min_size=1, max_size=2)
     try:
-        migrate(pool)
+        _require_migrated(pool)
+        if replace and _case_count(pool):
+            raise SystemExit(
+                "cases exist: cases are audit evidence tied to their extract, so --replace is "
+                "refused; a full reload needs a fresh database")
         if _source_rows(pool) and not replace:
             raise SystemExit("source data is already loaded; pass --replace to reload it")
         workdir = Path(workdir)
-        if workdir.exists():
-            shutil.rmtree(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        workdir = Path(tempfile.mkdtemp(dir=workdir, prefix="pilot-load-"))
         data_dir, docs_dir, runs_dir = workdir / "data", workdir / "docs", workdir / "runs"
         data = generate(SEED, payments)
         write_dataset(data, data_dir, seed=SEED)
