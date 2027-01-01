@@ -6,7 +6,7 @@ Bicep for the audit analytics platform: a hub-and-spoke Azure commercial pilot, 
 
 ## Layout
 
-`main.bicep` is the entry point (resource-group scope). Its pilot parameters are `main.parameters.pilot.json`, committed as `REPLACE-` placeholders only: the filled values live in the `PILOT_PARAMETERS_JSON` environment variable (never in git; see `docs/runbooks/pilot-deploy.md` step 4), and the plan job refuses to run while one placeholder remains in the rendered file. `main.parameters.json` is **dev only** (the older generic file, not used by the pilot workflow), and the digests in the `images` block are replaced by the workflow.
+`main.bicep` is the entry point (resource-group scope). Its pilot parameters are `main.parameters.pilot.json`, committed as `REPLACE-` placeholders only: the filled values live in the `PILOT_PARAMETERS_B64` environment secret, the base64 of a git-ignored local file (never in git; see `docs/runbooks/pilot-deploy.md` step 4), and the plan job refuses to run while one placeholder remains in the rendered file. `main.parameters.json` is **dev only** (the older generic file, not used by the pilot workflow), and the digests in the `images` block are replaced by the workflow.
 
 | Module | Purpose |
 | --- | --- |

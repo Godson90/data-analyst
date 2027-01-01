@@ -74,10 +74,14 @@ def test_every_action_is_pinned_to_a_commit_sha():
 
 def test_only_the_deploy_job_reads_secrets_and_only_in_the_create_step():
     wf = _wf()
-    assert "secrets." not in json.dumps(wf["jobs"]["plan"])
+    # the plan job holds no credential; its only secret is the (masked) parameters blob
+    plan_secrets = set(re.findall(r"secrets\.(\w+)", json.dumps(wf["jobs"]["plan"])))
+    assert plan_secrets == {"PILOT_PARAMETERS_B64"}
     assert "secrets." not in json.dumps({k: v for k, v in wf.items() if k != "jobs"})
     holders = [s["name"] for s in _steps(wf["jobs"]["deploy"]) if "secrets." in json.dumps(s)]
-    assert holders == ["Create deployment"]
+    assert holders == ["Render parameters and verify they match the plan", "Create deployment"]
+    render = next(s for s in _steps(wf["jobs"]["deploy"]) if "render-pilot-params.sh" in s.get("run", ""))
+    assert set(re.findall(r"secrets\.(\w+)", json.dumps(render))) == {"PILOT_PARAMETERS_B64"}
     for step in _steps(wf["jobs"]["deploy"]):
         assert "secrets." not in step.get("run", ""), "secrets only via env:"
 
@@ -149,7 +153,7 @@ def test_plan_refuses_unreplaced_placeholders_before_anything_else_runs():
     # the gate runs on the RENDERED file (committed placeholders + the environment variable)
     assert "render-pilot-params.sh" in steps[idx]["run"]
     assert 'grep -o \'REPLACE-[A-Za-z0-9-]*\' "$EFFECTIVE_PARAMS"' in steps[idx]["run"]
-    assert steps[idx]["env"]["PILOT_PARAMETERS_JSON"] == "${{ vars.PILOT_PARAMETERS_JSON }}"
+    assert steps[idx]["env"]["PILOT_PARAMETERS_B64"] == "${{ secrets.PILOT_PARAMETERS_B64 }}"
     assert not any("uses" in s and "login" in s["uses"] for s in steps[:idx])
 
 
@@ -182,7 +186,7 @@ def test_what_if_and_create_use_the_same_rendered_parameters():
     deploy = _steps(jobs["deploy"])
     render = next(s for s in deploy if "render-pilot-params.sh" in s.get("run", ""))
     assert render["env"]["PLAN_PARAMS_SHA"] == "${{ needs.plan.outputs.params_sha }}"
-    assert render["env"]["PILOT_PARAMETERS_JSON"] == "${{ vars.PILOT_PARAMETERS_JSON }}"
+    assert render["env"]["PILOT_PARAMETERS_B64"] == "${{ secrets.PILOT_PARAMETERS_B64 }}"
     assert 'if [ "$sha" != "$PLAN_PARAMS_SHA" ]' in render["run"] and "exit 1" in render["run"]
     # rendered before any Azure login or create
     names = [s.get("name", s.get("uses", "")) for s in deploy]
@@ -190,8 +194,41 @@ def test_what_if_and_create_use_the_same_rendered_parameters():
     for job in jobs.values():
         runs = "\n".join(s.get("run", "") for s in _steps(job))
         assert runs.count('"@${EFFECTIVE_PARAMS}"') == 1
-    assert "PILOT_PARAMETERS_JSON" in "\n".join(
+    assert "PILOT_PARAMETERS_B64" in "\n".join(
         ln for ln in text.splitlines() if ln.startswith("#"))
+
+
+def test_parameters_never_travel_as_an_unmasked_variable_and_are_masked_in_both_jobs():
+    text = WORKFLOW.read_text()
+    assert "vars.PILOT_PARAMETERS_JSON" not in text
+    assert "PILOT_PARAMETERS_JSON:" not in text  # no step env carries the decoded values
+    for name in ("plan", "deploy"):
+        render = next(s for s in _steps(_wf()["jobs"][name]) if "render-pilot-params.sh" in s.get("run", ""))
+        assert render["env"]["PILOT_PARAMETERS_B64"] == "${{ secrets.PILOT_PARAMETERS_B64 }}"
+        run = render["run"]
+        assert "base64 -d" in run and "jq" in run and "::error::" in run
+        assert "::add-mask::" in run
+        # masks are registered after decoding and before the render script sees the values
+        assert run.index("base64 -d") < run.index("::add-mask::") < run.index("render-pilot-params.sh")
+        assert "set -x" not in run and "cat " not in run
+        assert not re.search(r"echo[^\n]*\$\{?(PILOT_PARAMETERS_B64|decoded)", run)
+    assert "set -x" not in text
+
+
+def test_what_if_goes_to_a_file_and_only_a_summary_is_printed():
+    plan = _steps(_wf()["jobs"]["plan"])
+    step = next(s for s in plan if s.get("name") == "What-if")
+    run = step["run"]
+    assert '"$RUNNER_TEMP/whatif.json"' in run and "--no-pretty-print" in run
+    assert re.search(r"--no-pretty-print[^\n]*>\s*\"\$RUNNER_TEMP/whatif.json\"", run)
+    assert "changeType" in run and "resourceType" in run  # counts and type list only
+    assert "cat whatif" not in run and 'cat "$RUNNER_TEMP/whatif.json' not in run
+    assert "GITHUB_STEP_SUMMARY" in run
+    # nothing prints resource ids/names: the id is only used to derive the type
+    printed = [ln for ln in run.splitlines() if "resourceId" in ln]
+    assert printed and all("capture" in ln or "split" in ln for ln in printed)
+    assert not any("upload-artifact" in s.get("uses", "") for s in plan)
+    assert "whatif.txt" not in WORKFLOW.read_text()
 
 
 RENDER = ROOT / "scripts" / "azure" / "render-pilot-params.sh"
@@ -345,8 +382,10 @@ def test_images_publish_waits_for_every_gating_job():
 
 def test_runbook_covers_package_visibility_parameters_and_role_rights():
     text = (ROOT / "docs" / "runbooks" / "pilot-deploy.md").read_text()
-    assert text.count("gh variable set PILOT_PARAMETERS_JSON") == 2
+    assert "PILOT_PARAMETERS_JSON" not in text
+    assert text.count("gh secret set PILOT_PARAMETERS_B64") == 2
     assert "--env pilot-plan" in text and "--env pilot " in text
+    assert "tr -d '\\n'" in text and "identical" in text
     assert "Never commit the filled values" in text
     assert "docker manifest inspect" in text and "Change visibility" in text
     assert "User Access Administrator" in text

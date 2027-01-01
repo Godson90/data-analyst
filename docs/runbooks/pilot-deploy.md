@@ -53,7 +53,7 @@ The deployment also creates a monthly budget on the resource group (`budget-saa-
 The budget warns; it does not stop spending.
 
 Create an **empty** resource group in `eastus` (Firewall Basic must be offered there; if it is not, use `eastus2` and set `location`
-in `PILOT_PARAMETERS_JSON` (step 4)):
+in the local parameters file (step 4)):
 
 ```
 az login --tenant "$TENANT"
@@ -95,7 +95,7 @@ The workflow uses two identities so the approval gate cannot be bypassed (see th
 
 | Identity | GitHub environment | Federated subject | Roles on the resource group |
 |---|---|---|---|
-| `pilot-plan` app registration | `pilot-plan` (no reviewers, no secrets) | `repo:Godson90/data-analyst:environment:pilot-plan` | Reader, plus the custom role `Pilot what-if` |
+| `pilot-plan` app registration | `pilot-plan` (no reviewers, no credentials; only the masked parameters secret) | `repo:Godson90/data-analyst:environment:pilot-plan` | Reader, plus the custom role `Pilot what-if` |
 | `pilot-deploy` app registration | `pilot` (required reviewers, the secrets) | `repo:Godson90/data-analyst:environment:pilot` | Contributor, plus Role Based Access Control Administrator with a condition (three fixed roles, service principals only) |
 
 Each federated credential binds one environment. A role belongs to the identity, so never give the plan identity a write role.
@@ -226,9 +226,9 @@ gh variable set AZURE_SUBSCRIPTION_ID --env pilot --repo "$REPO" --body "$SUB"
 gh variable set AZURE_RESOURCE_GROUP  --env pilot --repo "$REPO" --body "$RG"
 ```
 
-`PILOT_PARAMETERS_JSON` (the filled parameters, step 4) is a variable on **both** environments. It is set in step 4.
+`PILOT_PARAMETERS_B64` (the filled parameters, step 4) is a secret on **both** environments, not a variable: variables are not masked and step environment values are printed in public logs. It is set in step 4.
 
-Secrets on **`pilot` only** (the plan job never sees a real secret):
+Secrets on **`pilot` only** (the plan job holds no credential; its one secret is the masked parameters blob from step 4):
 
 ```
 openssl rand -base64 32 | gh secret set AUTH_SECRET --env pilot --repo "$REPO"
@@ -261,20 +261,22 @@ group, user directory, mailbox, host name and Entra and Foundry ids are staff id
 
    Edit the copy and replace every `REPLACE-...` value (table below). Leave `images`, `location`, `env` and `prefix` as they are
    (unless you changed region: then set `location`). You may delete every parameter you did not change; the workflow lays the
-   variable over the committed file, so a full filled copy and a partial one both work. The variable may not set `images` or a secure value
+   secret over the committed file, so a full filled copy and a partial one both work. The file may not set `images` or a secure value
    (`authSecret`, `entraWebClientSecret`, `tlsCert`); the render step refuses them.
-2. Store the **same** file in the variable `PILOT_PARAMETERS_JSON` on **both** environments:
+2. Store the **same** file, as base64 on one line (so GitHub masks it whole), in the secret `PILOT_PARAMETERS_B64` on **both** environments:
 
    ```
-   gh variable set PILOT_PARAMETERS_JSON --env pilot-plan --repo "$REPO" < infra/main.parameters.pilot.local.json
-   gh variable set PILOT_PARAMETERS_JSON --env pilot      --repo "$REPO" < infra/main.parameters.pilot.local.json
+   base64 < infra/main.parameters.pilot.local.json | tr -d '\n' | gh secret set PILOT_PARAMETERS_B64 --env pilot-plan --repo "$REPO"
+   base64 < infra/main.parameters.pilot.local.json | tr -d '\n' | gh secret set PILOT_PARAMETERS_B64 --env pilot      --repo "$REPO"
    ```
 
-   Both jobs render the effective parameters from their own copy. The plan job refuses while any `REPLACE-` remains in the rendered
-   file and publishes its sha256; the deploy job renders again and stops if the hash differs, so what-if and create always use
-   identical parameters. Change the variable on both environments together, before you re-run.
+   Both must be identical: the deploy job refuses otherwise. Each job decodes its own copy, registers every value in it as a masked
+   value, and renders the effective parameters. The plan job refuses while any `REPLACE-` remains in the rendered file and publishes
+   its sha256; the deploy job renders again and stops if the hash differs, so what-if and create always use identical parameters.
+   Change the secret on both environments together, before you re-run.
 3. Keep the local copy outside git (it is ignored; do not rename it to a name the pattern misses) and do not paste it anywhere.
-   Workflow logs show only placeholder names, never your values.
+   Workflow logs never show your values: every value in the file is registered as masked at the start of each job, and the what-if
+   step prints only change counts and resource types (the full result stays on the runner and is not uploaded).
 
 | Parameter | What to put |
 |---|---|
@@ -325,8 +327,9 @@ az role assignment create --assignee-object-id "$WORKER_PRINCIPAL" --assignee-pr
 ## 8. Run the deploy workflow
 
 1. Actions > `deploy-pilot` > Run workflow, `ref` = `main` (or a commit whose images CI published).
-2. The **plan** job (environment `pilot-plan`, no secrets) verifies every image digest and its attestation, then runs what-if.
-   Open the run summary. It lists each change as `Create`, `Modify` and so on with the resource id. On a first deploy everything is
+2. The **plan** job (environment `pilot-plan`, no credentials) verifies every image digest and its attestation, then runs what-if.
+   Open the run summary. It shows the count per change type (`Create`, `Modify`, `Delete` and so on) and the resource types changed;
+   it deliberately omits resource names and property values, because this repository is public. On a first deploy everything is
    `Create`. Read it. Nothing unexpected should be `Delete`.
 3. Nothing role-related to prepare here: the reader role and the constrained assignment exist from step 2. If the deploy fails with an
    authorization error on a role assignment, read it against the condition in step 2c.

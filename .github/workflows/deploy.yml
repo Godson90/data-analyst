@@ -3,14 +3,15 @@
 #
 # One-time setup by the repository admin (the user), outside this file. Two environments, two
 # separate identities, so the approval gate cannot be bypassed:
-#   * Environment `pilot-plan` (no reviewers, no secrets). Deployment branch policy: only `main`.
+#   * Environment `pilot-plan` (no reviewers, no credentials; the only secret is the masked
+#     PILOT_PARAMETERS_B64). Deployment branch policy: only `main`.
 #     Variables AZURE_CLIENT_ID (the separate read-only PLAN identity, its own app registration),
-#     AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_RESOURCE_GROUP. The plan job never holds a real
-#     secret; what-if gets fixed dummy secure values.
+#     AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_RESOURCE_GROUP. The plan job holds no credential;
+#     what-if gets fixed dummy secure values.
 #   * Environment `pilot`: required reviewers configured; deployment branch policy: only `main`.
 #     Variables AZURE_CLIENT_ID (the DEPLOY identity), AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID,
-#     AZURE_RESOURCE_GROUP; secrets AUTH_SECRET, ENTRA_WEB_CLIENT_SECRET, TLS_CERT_PFX_BASE64. Only
-#     the deploy job reads these.
+#     AZURE_RESOURCE_GROUP; secrets AUTH_SECRET, ENTRA_WEB_CLIENT_SECRET, TLS_CERT_PFX_BASE64,
+#     PILOT_PARAMETERS_B64. Only the deploy job reads these.
 #   * One federated credential per identity, subjects
 #     repo:Godson90/data-analyst:environment:pilot-plan (plan identity) and
 #     repo:Godson90/data-analyst:environment:pilot (deploy identity). A role belongs to the identity,
@@ -31,11 +32,16 @@
 #     infra/roles/run-token-public-key-reader.json and passes its GUID as runTokenReaderRoleId.
 #   * Staff identity values (admin group, user directory, mailbox, host name, Entra and Foundry ids) are
 #     never committed: infra/main.parameters.pilot.json stays as REPLACE- placeholders and the filled
-#     values live in ONE environment variable, PILOT_PARAMETERS_JSON, set on BOTH `pilot-plan` and
-#     `pilot`. Each job renders the effective parameters from it (scripts/azure/render-pilot-params.sh);
-#     the plan job refuses a rendered file that still has a REPLACE- value and publishes its sha256;
-#     the deploy job re-renders from its own copy of the variable and refuses if the hash differs, so
-#     what-if and create always use identical parameters.
+#     values live in ONE environment SECRET, PILOT_PARAMETERS_B64 (base64 of the filled parameters JSON on
+#     a single line), set identically on BOTH `pilot-plan` and `pilot`. Create the file locally as
+#     infra/main.parameters.pilot.local.json (git-ignored), then for each environment:
+#       base64 < infra/main.parameters.pilot.local.json | tr -d '\n' | gh secret set PILOT_PARAMETERS_B64 --env pilot-plan
+#     A variable is not used: variables are not masked and step env is printed in public logs. Each job
+#     decodes the secret, registers every value with ::add-mask::, and renders the effective parameters
+#     (scripts/azure/render-pilot-params.sh); the plan job refuses a rendered file that still has a REPLACE-
+#     value and publishes its sha256; the deploy job re-renders from its own copy of the secret and refuses
+#     if the hash differs, so what-if and create always use identical parameters. The what-if result is
+#     written to the runner temp directory and only change counts and resource types are printed.
 name: deploy-pilot
 
 on:
@@ -73,13 +79,28 @@ jobs:
       - name: Render parameters and refuse unreplaced placeholders
         id: render
         env:
-          PILOT_PARAMETERS_JSON: ${{ vars.PILOT_PARAMETERS_JSON }}
+          PILOT_PARAMETERS_B64: ${{ secrets.PILOT_PARAMETERS_B64 }}
         run: |
           set -euo pipefail
+          # Decode the parameters secret. The value is never echoed; a failure names only the secret.
+          if [ -z "${PILOT_PARAMETERS_B64:-}" ]; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret is empty or missing in this environment (docs/runbooks/pilot-deploy.md step 4)." >&2
+            exit 1
+          fi
+          if ! decoded="$(printf '%s' "$PILOT_PARAMETERS_B64" | base64 -d 2>/dev/null)" || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$decoded"; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret is not base64 of a JSON object. Re-create it as one line with no newlines (docs/runbooks/pilot-deploy.md step 4)." >&2
+            exit 1
+          fi
+          # Mask every leaf string (and the strings and keys of any JSON embedded in a string, e.g. the user object ids in userDirectoryJson), line by line,
+          # before anything else runs, so later steps of this job cannot print them. Masks are per job.
+          jq -r 'def leaves: .. | strings | (., (try (fromjson | (leaves, (.. | objects | keys[]))) catch empty)); leaves | split("\n")[] | gsub("^\\s+|\\s+$"; "") | select(length >= 4)' <<<"$decoded" | sort -u | while IFS= read -r value; do
+            echo "::add-mask::${value}"
+          done
+          export PILOT_PARAMETERS_JSON="$decoded"
           EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
           sha="$(scripts/azure/render-pilot-params.sh "$EFFECTIVE_PARAMS")"
           if grep -o 'REPLACE-[A-Za-z0-9-]*' "$EFFECTIVE_PARAMS" | sort -u | grep .; then
-            echo "::error::The rendered parameters still contain the REPLACE- placeholders listed above. Add those values to the PILOT_PARAMETERS_JSON variable of the pilot-plan and pilot environments, then re-run." >&2
+            echo "::error::The rendered parameters still contain the REPLACE- placeholders listed above. Add those values to the local parameters file, re-create the PILOT_PARAMETERS_B64 secret on the pilot-plan and pilot environments, then re-run." >&2
             exit 1
           fi
           echo "params_sha=${sha}" >> "$GITHUB_OUTPUT"
@@ -132,20 +153,24 @@ jobs:
             --parameters "@${RUNNER_TEMP}/images.parameters.json" \
             --parameters "@${secure}" \
             --no-pretty-print --only-show-errors > "$RUNNER_TEMP/whatif.json"
-          jq -r '.changes[] | "\(.changeType)\t\(.resourceId)"' "$RUNNER_TEMP/whatif.json" | sort > whatif.txt
+          # Print only change counts and resource types (the resourceType is derived from the id). The full result stays in $RUNNER_TEMP (never printed,
+          # never uploaded: this repository is public and the payloads carry principal ids and names).
+          summary="$RUNNER_TEMP/whatif-summary.txt"
+          {
+            echo "Change counts:"
+            jq -r '.changes | group_by(.changeType) | map("\(.[0].changeType)\t\(length)")[]' "$RUNNER_TEMP/whatif.json" | sort
+            echo
+            echo "Changes by resource type:"
+            jq -r '.changes[] | (.resourceId | split("/providers/") | last | split("/")) as $s | "\(.changeType)\t\($s[0])/\([range(1; ($s | length); 2)] | map($s[.]) | join("/"))"' "$RUNNER_TEMP/whatif.json" | sort | uniq -c
+          } > "$summary"
+          cat "$summary"
           {
             echo "### What-if for commit ${GITHUB_SHA}"
             echo
             echo '```'
-            cat whatif.txt
+            cat "$summary"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload what-if output
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: whatif
-          path: whatif.txt
-          if-no-files-found: error
 
   deploy:
     name: Deploy (approval required)
@@ -163,14 +188,29 @@ jobs:
           persist-credentials: false
       - name: Render parameters and verify they match the plan
         env:
-          PILOT_PARAMETERS_JSON: ${{ vars.PILOT_PARAMETERS_JSON }}
+          PILOT_PARAMETERS_B64: ${{ secrets.PILOT_PARAMETERS_B64 }}
           PLAN_PARAMS_SHA: ${{ needs.plan.outputs.params_sha }}
         run: |
           set -euo pipefail
+          # Decode the parameters secret. The value is never echoed; a failure names only the secret.
+          if [ -z "${PILOT_PARAMETERS_B64:-}" ]; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret is empty or missing in this environment (docs/runbooks/pilot-deploy.md step 4)." >&2
+            exit 1
+          fi
+          if ! decoded="$(printf '%s' "$PILOT_PARAMETERS_B64" | base64 -d 2>/dev/null)" || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$decoded"; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret is not base64 of a JSON object. Re-create it as one line with no newlines (docs/runbooks/pilot-deploy.md step 4)." >&2
+            exit 1
+          fi
+          # Mask every leaf string (and the strings and keys of any JSON embedded in a string, e.g. the user object ids in userDirectoryJson), line by line,
+          # before anything else runs, so later steps of this job cannot print them. Masks are per job.
+          jq -r 'def leaves: .. | strings | (., (try (fromjson | (leaves, (.. | objects | keys[]))) catch empty)); leaves | split("\n")[] | gsub("^\\s+|\\s+$"; "") | select(length >= 4)' <<<"$decoded" | sort -u | while IFS= read -r value; do
+            echo "::add-mask::${value}"
+          done
+          export PILOT_PARAMETERS_JSON="$decoded"
           EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
           sha="$(scripts/azure/render-pilot-params.sh "$EFFECTIVE_PARAMS")"
           if [ "$sha" != "$PLAN_PARAMS_SHA" ]; then
-            echo "::error::The PILOT_PARAMETERS_JSON variable of the pilot environment renders differently from the one the plan job used. Make the variable identical in pilot-plan and pilot, then re-run." >&2
+            echo "::error::The PILOT_PARAMETERS_B64 secret of the pilot environment renders differently from the one the plan job used. Make the secret identical in pilot-plan and pilot, then re-run." >&2
             exit 1
           fi
       - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
