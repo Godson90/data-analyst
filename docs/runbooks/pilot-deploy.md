@@ -259,10 +259,11 @@ group, user directory, mailbox, host name and Entra and Foundry ids are staff id
    cp infra/main.parameters.pilot.json infra/main.parameters.pilot.local.json
    ```
 
-   Edit the copy and replace every `REPLACE-...` value (table below). Leave `images`, `location`, `env` and `prefix` as they are
-   (unless you changed region: then set `location`). You may delete every parameter you did not change; the workflow lays the
-   secret over the committed file, so a full filled copy and a partial one both work. The file may not set `images` or a secure value
-   (`authSecret`, `entraWebClientSecret`, `tlsCert`); the render step refuses them.
+   Edit the copy and replace every `REPLACE-...` value (table below). **Delete the `images` parameter** from the copy (the
+   workflow supplies the verified digests and the render step refuses a file that sets it). Leave `location`, `env` and `prefix`
+   as they are (unless you changed region: then set `location`). You may delete every other parameter you did not change; the
+   workflow lays the secret over the committed file, so a full filled copy and a partial one both work. The file may not set a
+   secure value either (`authSecret`, `entraWebClientSecret`, `tlsCert`); the render step refuses them.
 2. Store the **same** file, as base64 on one line (so GitHub masks it whole), in the secret `PILOT_PARAMETERS_B64` on **both** environments:
 
    ```

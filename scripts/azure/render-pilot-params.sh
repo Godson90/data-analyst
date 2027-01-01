@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Render the effective pilot parameters file: the committed placeholders in
-# infra/main.parameters.pilot.json with the staff-identity values from the GitHub environment
-# variable PILOT_PARAMETERS_JSON laid over them. Those values (admin group, user directory,
+# infra/main.parameters.pilot.json with the staff-identity values laid over them. The workflow
+# decodes the masked environment secret PILOT_PARAMETERS_B64 and passes the JSON to this script
+# in the shell variable PILOT_PARAMETERS_JSON. Those values (admin group, user directory,
 # addresses) must never be committed to this public repository.
 #
 # PILOT_PARAMETERS_JSON is an ARM parameters document, {"parameters": {"<name>": {"value": ...}}}.
