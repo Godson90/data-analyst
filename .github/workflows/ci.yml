@@ -105,18 +105,22 @@ jobs:
           pip install -e '.[dev]'
           RUN_INFRA_TESTS=1 pytest -q -p no:cacheprovider tests/infra
       # PSRule for Azure: rule findings (including PostgreSQL flexible server checks Checkov lacks)
-      # fail the job. Configured in ps-rule.yaml. The Bicep CLI is preinstalled on GitHub-hosted
-      # runners. The module is installed at an exact version first; the action then finds it
+      # fail the job. Configured in ps-rule.yaml. Bicep is the pinned az-installed binary (below).
+      # The module is installed at an exact version first; the action then finds it
       # already installed and keeps it (ps-rule.yaml `requires` enforces the same 1.47.x line).
       - name: Install PSRule.Rules.Azure 1.47.0 (pinned)
         shell: pwsh
         run: Install-Module -Name PSRule.Rules.Azure -RequiredVersion 1.47.0 -Scope CurrentUser -Force -ErrorAction Stop
+      # Expand with the pinned Bicep that `az bicep install` put in ~/.azure/bin (v0.50.24 above),
+      # not the runner's own Bicep. PSRULE_AZURE_BICEP_USE_AZURE_CLI did not find it on the runner
+      # ("Bicep CLI can not be found"), so pass the binary's path explicitly.
+      - name: Point PSRule at the pinned Bicep
+        run: |
+          bicep_bin="$HOME/.azure/bin/bicep"
+          "$bicep_bin" --version | grep -F "0.50.24"
+          echo "PSRULE_AZURE_BICEP_PATH=$bicep_bin" >> "$GITHUB_ENV"
       - name: PSRule for Azure (baseline Azure.GA_2025_12)
         uses: microsoft/ps-rule@46451b8f5258c41beb5ae69ed7190ccbba84112c # v2.9.0
-        env:
-          # Expand with the pinned `az bicep` (v0.50.24 above), not the runner's own Bicep
-          # (docs: setup/setup-bicep.md "Using Azure CLI").
-          PSRULE_AZURE_BICEP_USE_AZURE_CLI: "true"
         with:
           modules: PSRule.Rules.Azure
           baseline: Azure.GA_2025_12

@@ -25,8 +25,12 @@ WORKDIR /app
 COPY --from=build /build/.next/standalone ./
 COPY --from=build /build/.next/static ./.next/static
 COPY --from=build /build/public ./public
+# The server runs `node server.js` only. Remove the base image's bundled npm/npx/corepack: they are
+# never used at runtime and their vendored dependencies (e.g. tar) carry fixable HIGH CVEs.
 # Build output can be group/world-writable; the service user must be able to write nothing.
-RUN chmod -R go-w /app
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+    && chmod -R go-w /app
 LABEL org.opencontainers.image.source="https://github.com/Godson90/data-analyst"
 USER 10001
 EXPOSE 3000
