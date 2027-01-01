@@ -1,0 +1,14 @@
+.next
+node_modules
+**/node_modules
+test-results
+playwright-report
+e2e
+.env*
+**/.env*
+*.pem
+**/*.pem
+*.key
+**/*.key
+.git
+*.tsbuildinfo

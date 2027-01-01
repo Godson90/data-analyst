@@ -142,16 +142,38 @@ def check_worker_env() -> str:
                 f"refusing to start with dev settings present: {', '.join(dev_vars)}")
         if os.environ.get(SIGNING_KEY_ENV):
             raise RuntimeError(f"{SIGNING_KEY_ENV} must not be set in {env}: use Key Vault")
+        if os.environ.get("AGENT_TOOLS", "http").strip().lower() == "inprocess":
+            raise RuntimeError(f"AGENT_TOOLS=inprocess is not allowed in {env}")
         if not (os.environ.get(KEY_VAULT_KEY_ID_ENV) or "").strip():
             raise RuntimeError(f"{KEY_VAULT_KEY_ID_ENV} is required in {env}")
     return env
 
 
+def _configure_verify_event_log() -> None:
+    """Plain stdout handler so each ``audit.verify`` line is valid JSON."""
+    import sys
+
+    event_log = logging.getLogger("audit.verify")
+    if any(getattr(h, "_audit_verify", False) for h in event_log.handlers):
+        return
+    handler = logging.StreamHandler(sys.stdout)
+    handler._audit_verify = True  # type: ignore[attr-defined]
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    event_log.addHandler(handler)
+    event_log.setLevel(logging.INFO)
+    event_log.propagate = False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the agent job worker pool.")
-    parser.add_argument("--url", required=True)
+    parser.add_argument("--url", default=None, help="database URL (default: $DATABASE_URL)")
     args = parser.parse_args()
+    # The image CMD carries no --url; with Entra auth the URL has no password (Task 3).
+    args.url = args.url or os.environ.get("DATABASE_URL")
+    if not args.url:
+        parser.error("--url or the DATABASE_URL environment variable is required")
     env = check_worker_env()
+    _configure_verify_event_log()
     from agents.run_token import run_token_ttl, signer_from_env
 
     run_token_ttl()  # fail fast on a bad MCP_RUN_TOKEN_TTL_SECONDS
@@ -164,6 +186,14 @@ def main() -> None:
                 raise
     concurrency = int(os.environ.get("AGENT_WORKERS", "4"))
     pool = make_pool(args.url, min_size=1, max_size=concurrency * 2 + 1)
+    if env in ("pilot", "prod"):
+        from db.roles import assert_runtime_role
+
+        try:
+            assert_runtime_role(pool, "app_runtime")
+        except RuntimeError:
+            pool.close()
+            raise
     stop = threading.Event()
     verify_seconds = audit_verify_seconds()
     close_dossier = configure_dossier(pool, args.url, signer)

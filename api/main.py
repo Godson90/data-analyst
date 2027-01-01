@@ -40,11 +40,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from agents.gateway import daily_tokens_used, utc_today
-from agents.pipeline import provenance as agent_provenance
 from agents.queue import ActiveJobExists, enqueue
 from api import dossier as dossier_db
 from api import export, review, settings_api
@@ -58,6 +56,7 @@ from api.cases import (
     NotPermitted,
     ReviewNoteNotFound,
     ReviewNotesOpen,
+    _assign_round_robin,
 )
 from api.evidence import EvidenceIndex
 from api.stats import compute_stats
@@ -312,6 +311,11 @@ def create_app(
             allow_headers=["Authorization", "Content-Type"],
             allow_credentials=False,
         )
+
+    @app.get("/healthz", include_in_schema=False)
+    async def healthz() -> dict[str, str]:
+        # Liveness for the platform probe: no auth, no data, not audited.
+        return {"status": "ok"}
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
@@ -682,9 +686,9 @@ def create_app(
             with pool.connection() as conn, bound(conn):
                 job_id = enqueue(pool, "dossier", {"run_id": run_id}, case_id=case_id)
                 conn.execute(
-                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by, provenance)"
-                    " VALUES (%s, %s, %s, %s, %s)",
-                    (run_id, case_id, job_id, p.user_id, Jsonb(agent_provenance())))
+                    "INSERT INTO agent_runs (run_id, case_id, job_id, requested_by)"
+                    " VALUES (%s, %s, %s, %s)",  # provenance is the worker's to record
+                    (run_id, case_id, job_id, p.user_id))
                 audit.append(p.user_id, "dossier_run_requested", audit_target(case_id),
                              {"outcome": 202, "run_id": run_id})
         except ActiveJobExists:
@@ -843,12 +847,6 @@ def create_app(
     return app
 
 
-def _assign_round_robin(case_ids: list[str], auditors: list[str]) -> dict[str, set[str]]:
-    if not auditors:
-        raise RuntimeError("DEV_USERS must include at least one user with the auditor role")
-    return {cid: {auditors[i % len(auditors)]} for i, cid in enumerate(case_ids)}
-
-
 def _newest_run(runs_dir: Path) -> Path:
     runs = [d for d in runs_dir.iterdir() if (d / "manifest.json").is_file()]
     if not runs:
@@ -994,6 +992,9 @@ def prod_app() -> FastAPI:
 
     pool = make_pool(os.environ["DATABASE_URL"])
     try:
+        from db.roles import assert_runtime_role
+
+        assert_runtime_role(pool, "app_runtime")
         from db.migrate import MIGRATIONS_DIR
 
         expected = {p.name.split("_", 1)[0] for p in MIGRATIONS_DIR.glob("*.sql")}

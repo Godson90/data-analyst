@@ -1,0 +1,67 @@
+# PSRule for Azure options for the CI infra job (ci.yml: infra). Module PSRule.Rules.Azure.
+#
+# Input is infra/main.psrule.parameters.json, set in ci.yml. infra/main.bicep has required
+# parameters with no defaults, so PSRule cannot expand it directly; the parameter file supplies
+# placeholder values and links the template with metadata.template (docs: using-bicep.md "Using JSON
+# parameter files", using-templates.md "By metadata"). Keep its values valid for main.bicep (Task 10
+# changes the allowed locations). AZURE_BICEP_FILE_EXPANSION is not needed for this form; setting it
+# would also make PSRule try to expand each module on its own. ci.yml then checks that PSRule really
+# evaluated resources (.github/scripts/psrule_gate.py).
+#
+# Versions move together, on purpose: the module is pinned below (and installed at exactly that
+# version in ci.yml) and the baseline is the newest GA baseline in that module line. Azure.GA_2025_12
+# is in v1.47.0 (2026-01-08); Azure.GA_2026_03 exists only in pre-releases. To move forward, change
+# the install version in ci.yml, `requires` here and the baseline in ci.yml in one dated commit.
+requires:
+  PSRule.Rules.Azure: '~1.47.0' # >=1.47.0 <1.48.0
+
+configuration:
+  AZURE_PARAMETER_FILE_EXPANSION: true
+  # The default 5 s can be too short for main.bicep with its modules on a cold CI runner.
+  AZURE_BICEP_FILE_EXPANSION_TIMEOUT: 30
+
+# The job fails on any rule failure (execution.break defaults to OnError; explicit here).
+# Each exclusion carries a dated reason, like .checkov.yaml: the date, the rule name, why it does
+# not apply, when to revisit. Reviewed 2026-12-31 (Plan B final review) by running PSRule.Rules.Azure
+# 1.47.0 with baseline Azure.GA_2025_12 over infra/main.psrule.parameters.json.
+execution:
+  break: OnError
+  # Error is the default for both; explicit so a no-input or no-rule run can never be green.
+  noValidInput: Error
+  noMatchingRules: Error
+
+rule:
+  exclude:
+    # 2026-12-31: single-zone pilot, by design (one replica of everything, cost guide in spec 5.5).
+    # Zone redundancy and a second replica double several line items for a synthetic-data pilot.
+    # Revisit before any production decision.
+    - Azure.ContainerApp.AvailabilityZone
+    - Azure.ContainerApp.MinReplicas
+    - Azure.PostgreSQL.ZoneRedundantHA
+    - Azure.PublicIP.AvailabilityZone
+    - Azure.Firewall.AvailabilityZone
+    # 2026-12-31: Azure.Firewall.PolicyMode. Firewall Basic only supports threat-intelligence mode
+    # Alert. Revisit if the pilot moves to the Standard SKU.
+    - Azure.Firewall.PolicyMode
+    # 2026-12-31: Azure.KeyVault.AutoRotationPolicy. The run-token key has a notify-only rotation
+    # policy on purpose: the worker signs with an explicit key version and rotation is a reviewed
+    # runbook step (docs/runbooks/run-token-rotation.md). Revisit if rotation is automated.
+    - Azure.KeyVault.AutoRotationPolicy
+    # 2026-12-31: Azure.VNET.PrivateSubnet (default outbound access disabled). All spoke egress goes
+    # to the firewall by user-defined route and the hub subnets hold Application Gateway and the
+    # monitor private link scope; whether Container Apps and Application Gateway v2 subnets support
+    # defaultOutboundAccess false could not be confirmed without a deployment. Revisit after the
+    # first successful deploy.
+    - Azure.VNET.PrivateSubnet
+    # 2026-12-31: Azure.Log.Replication (workspace replication to a second region). Preview feature;
+    # the pilot is single-region with synthetic data. Revisit before production.
+    - Azure.Log.Replication
+    # 2026-12-31: Azure.ContainerApp.RestrictIngress on the web app. It is reachable only from
+    # Application Gateway: the environment is internal, the spoke NSG denies internet inbound and
+    # the hub has no other route in. An IP restriction needs the gateway subnet as the ingress
+    # sees it, which cannot be confirmed before a deployment. Revisit after the first deploy
+    # (the api and tool servers already allow only the Container Apps subnet).
+    - Azure.ContainerApp.RestrictIngress
+    # 2026-12-31: Azure.ContainerApp.Storage. The web app mounts an EmptyDir only for the Next.js
+    # build cache; it holds no data worth persisting.
+    - Azure.ContainerApp.Storage

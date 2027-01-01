@@ -1,0 +1,301 @@
+# Pilot deploy: what-if first, then create only after approval of the protected `pilot` environment.
+# Manual only. Azure access is OIDC federation (no stored cloud credential).
+#
+# One-time setup by the repository admin (the user), outside this file. Two environments, two
+# separate identities, so the approval gate cannot be bypassed:
+#   * Environment `pilot-plan` (no reviewers, no credentials; the only secret is the masked
+#     PILOT_PARAMETERS_B64). Deployment branch policy: only `main`.
+#     Variables AZURE_CLIENT_ID (the separate read-only PLAN identity, its own app registration),
+#     AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_RESOURCE_GROUP. The plan job holds no credential;
+#     what-if gets fixed dummy secure values.
+#   * Environment `pilot`: required reviewers configured; deployment branch policy: only `main`.
+#     Variables AZURE_CLIENT_ID (the DEPLOY identity), AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID,
+#     AZURE_RESOURCE_GROUP; secrets AUTH_SECRET, ENTRA_WEB_CLIENT_SECRET, TLS_CERT_PFX_BASE64,
+#     PILOT_PARAMETERS_B64. Only the deploy job reads these.
+#   * One federated credential per identity, subjects
+#     repo:Godson90/data-analyst:environment:pilot-plan (plan identity) and
+#     repo:Godson90/data-analyst:environment:pilot (deploy identity). A role belongs to the identity,
+#     not to the credential, so the plan identity must never be granted write roles.
+#   * Plan identity roles on the resource group: Reader plus this custom role (what-if runs with
+#     --validation-level ProviderNoRbac, which checks read permission only):
+#       {"Name": "Pilot what-if", "IsCustom": true,
+#        "Description": "Run ARM what-if without write access.",
+#        "Actions": ["Microsoft.Resources/deployments/whatIf/action",
+#                    "Microsoft.Resources/deployments/validate/action",
+#                    "Microsoft.Resources/deployments/read",
+#                    "Microsoft.Resources/deployments/operationStatuses/read"],
+#        "NotActions": [], "AssignableScopes": ["/subscriptions/<id>/resourceGroups/<group>"]}
+#   * Deploy identity roles on the resource group: Contributor plus Role Based Access Control
+#     Administrator constrained by an ABAC condition to the three roles this template assigns (Key Vault
+#     Crypto User, Key Vault Secrets User, the custom run-token public key reader), to service principals.
+#     The deployment creates no role definition: the user creates the custom role from
+#     infra/roles/run-token-public-key-reader.json and passes its GUID as runTokenReaderRoleId.
+#   * Staff identity values (admin group, user directory, mailbox, host name, Entra and Foundry ids) are
+#     never committed: infra/main.parameters.pilot.json stays as REPLACE- placeholders and the filled
+#     values live in ONE environment SECRET, PILOT_PARAMETERS_B64 (base64 of the filled parameters JSON on
+#     a single line), set identically on BOTH `pilot-plan` and `pilot`. Create the file locally as
+#     infra/main.parameters.pilot.local.json (git-ignored), then for each environment:
+#       base64 < infra/main.parameters.pilot.local.json | tr -d '\n' | gh secret set PILOT_PARAMETERS_B64 --env pilot-plan
+#     A variable is not used: variables are not masked and step env is printed in public logs. Each job
+#     decodes the secret, registers every value with ::add-mask::, and renders the effective parameters
+#     (scripts/azure/render-pilot-params.sh); the plan job refuses a rendered file that still has a REPLACE-
+#     value and publishes its sha256; the deploy job re-renders from its own copy of the secret and refuses
+#     if the hash differs, so what-if and create always use identical parameters. The what-if result is
+#     written to the runner temp directory and only change counts and resource types are printed.
+name: deploy-pilot
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref (branch, tag or commit) whose published images are deployed
+        required: false
+        default: main
+
+permissions:
+  id-token: write
+  contents: read
+  attestations: read
+
+env:
+  REGISTRY_PREFIX: ghcr.io/godson90/data-analyst
+  IMAGE_TARGETS: api worker mcp-ledger mcp-vendor mcp-docs jobs web
+
+jobs:
+  plan:
+    name: Plan (verify images, what-if)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: pilot-plan
+    outputs:
+      images: ${{ steps.resolve.outputs.images }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      params_sha: ${{ steps.render.outputs.params_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Render parameters and refuse unreplaced placeholders
+        id: render
+        env:
+          PILOT_PARAMETERS_B64: ${{ secrets.PILOT_PARAMETERS_B64 }}
+        run: |
+          set -euo pipefail
+          # Decode the parameters secret. The value is never echoed; a failure names only the secret.
+          if [ -z "${PILOT_PARAMETERS_B64:-}" ]; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret is empty or missing in this environment (docs/runbooks/pilot-deploy.md step 4)." >&2
+            exit 1
+          fi
+          if ! decoded="$(printf '%s' "$PILOT_PARAMETERS_B64" | base64 -d 2>/dev/null)" || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$decoded"; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret is not base64 of a JSON object. Re-create it as one line with no newlines (docs/runbooks/pilot-deploy.md step 4)." >&2
+            exit 1
+          fi
+          # Mask every leaf string (and the strings and keys of any JSON embedded in a string, e.g. the user object ids in userDirectoryJson), line by line,
+          # before anything else runs, so later steps of this job cannot print them. Masks are per job.
+          jq -r 'def leaves: .. | strings | (., (try (fromjson | (leaves, (.. | objects | keys[]))) catch empty)); leaves | split("\n")[] | gsub("^\\s+|\\s+$"; "") | select(length >= 4)' <<<"$decoded" | sort -u | while IFS= read -r value; do
+            echo "::add-mask::${value}"
+          done
+          export PILOT_PARAMETERS_JSON="$decoded"
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          sha="$(scripts/azure/render-pilot-params.sh "$EFFECTIVE_PARAMS")"
+          if grep -o 'REPLACE-[A-Za-z0-9-]*' "$EFFECTIVE_PARAMS" | sort -u | grep .; then
+            echo "::error::The rendered parameters still contain the REPLACE- placeholders listed above. Add those values to the local parameters file, re-create the PILOT_PARAMETERS_B64 secret on the pilot-plan and pilot environments, then re-run." >&2
+            exit 1
+          fi
+          echo "params_sha=${sha}" >> "$GITHUB_OUTPUT"
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Resolve and verify image digests
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          images='{}'
+          for t in $IMAGE_TARGETS; do
+            image="${REGISTRY_PREFIX}-${t}"
+            digest="$(docker buildx imagetools inspect "${image}:sha-${commit}" --format '{{.Manifest.Digest}}')"
+            if ! echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+              echo "::error::no valid digest for ${image}:sha-${commit} ('${digest}'). Was ci.yml images-publish run for this commit, and is each data-analyst-* package set to Public (runbook step 1b)? An anonymous registry read cannot see a private package." >&2
+              exit 1
+            fi
+            gh attestation verify "oci://${image}@${digest}" -R Godson90/data-analyst \
+              --signer-workflow Godson90/data-analyst/.github/workflows/ci.yml \
+              --source-digest "$commit"
+            images="$(jq -c --arg t "$t" --arg v "${image}@${digest}" '. + {($t): $v}' <<<"$images")"
+          done
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "images=${images}" >> "$GITHUB_OUTPUT"
+      - name: What-if
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          IMAGES: ${{ steps.resolve.outputs.images }}
+        run: |
+          set -euo pipefail
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          # Fixed dummy secure values: what-if never needs the real ones, and this job holds none.
+          dummy="dummy-not-a-secret-what-if-only"
+          secure="$RUNNER_TEMP/secure.parameters.json"
+          trap 'rm -f "$secure" "$RUNNER_TEMP/images.parameters.json"' EXIT
+          jq -n --argjson images "$IMAGES" '{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#","contentVersion":"1.0.0.0","parameters":{"images":{"value":$images}}}' > "$RUNNER_TEMP/images.parameters.json"
+          jq -n --arg v "$dummy" '{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#","contentVersion":"1.0.0.0","parameters":{"authSecret":{"value":$v},"entraWebClientSecret":{"value":$v},"tlsCert":{"value":$v}}}' > "$secure"
+          az deployment group what-if \
+            --resource-group "$RG" \
+            --name "pilot-${GITHUB_RUN_ID}" \
+            --template-file infra/main.bicep \
+            --validation-level ProviderNoRbac \
+            --parameters "@${EFFECTIVE_PARAMS}" \
+            --parameters "@${RUNNER_TEMP}/images.parameters.json" \
+            --parameters "@${secure}" \
+            --no-pretty-print --only-show-errors > "$RUNNER_TEMP/whatif.json"
+          # Print only change counts and resource types (the resourceType is derived from the id). The full result stays in $RUNNER_TEMP (never printed,
+          # never uploaded: this repository is public and the payloads carry principal ids and names).
+          summary="$RUNNER_TEMP/whatif-summary.txt"
+          {
+            echo "Change counts:"
+            jq -r '.changes | group_by(.changeType) | map("\(.[0].changeType)\t\(length)")[]' "$RUNNER_TEMP/whatif.json" | sort
+            echo
+            echo "Changes by resource type:"
+            jq -r '.changes[] | (.resourceId | split("/providers/") | last | split("/")) as $s | "\(.changeType)\t\($s[0])/\([range(1; ($s | length); 2)] | map($s[.]) | join("/"))"' "$RUNNER_TEMP/whatif.json" | sort | uniq -c
+          } > "$summary"
+          cat "$summary"
+          {
+            echo "### What-if for commit ${GITHUB_SHA}"
+            echo
+            echo '```'
+            cat "$summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy (approval required)
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: pilot
+    concurrency:
+      group: pilot-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Render parameters and verify they match the plan
+        env:
+          PILOT_PARAMETERS_B64: ${{ secrets.PILOT_PARAMETERS_B64 }}
+          PLAN_PARAMS_SHA: ${{ needs.plan.outputs.params_sha }}
+        run: |
+          set -euo pipefail
+          # Decode the parameters secret. The value is never echoed; a failure names only the secret.
+          if [ -z "${PILOT_PARAMETERS_B64:-}" ]; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret is empty or missing in this environment (docs/runbooks/pilot-deploy.md step 4)." >&2
+            exit 1
+          fi
+          if ! decoded="$(printf '%s' "$PILOT_PARAMETERS_B64" | base64 -d 2>/dev/null)" || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$decoded"; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret is not base64 of a JSON object. Re-create it as one line with no newlines (docs/runbooks/pilot-deploy.md step 4)." >&2
+            exit 1
+          fi
+          # Mask every leaf string (and the strings and keys of any JSON embedded in a string, e.g. the user object ids in userDirectoryJson), line by line,
+          # before anything else runs, so later steps of this job cannot print them. Masks are per job.
+          jq -r 'def leaves: .. | strings | (., (try (fromjson | (leaves, (.. | objects | keys[]))) catch empty)); leaves | split("\n")[] | gsub("^\\s+|\\s+$"; "") | select(length >= 4)' <<<"$decoded" | sort -u | while IFS= read -r value; do
+            echo "::add-mask::${value}"
+          done
+          export PILOT_PARAMETERS_JSON="$decoded"
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          sha="$(scripts/azure/render-pilot-params.sh "$EFFECTIVE_PARAMS")"
+          if [ "$sha" != "$PLAN_PARAMS_SHA" ]; then
+            echo "::error::The PILOT_PARAMETERS_B64 secret of the pilot environment renders differently from the one the plan job used. Make the secret identical in pilot-plan and pilot, then re-run." >&2
+            exit 1
+          fi
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Create deployment
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          IMAGES: ${{ needs.plan.outputs.images }}
+          AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
+          ENTRA_WEB_CLIENT_SECRET: ${{ secrets.ENTRA_WEB_CLIENT_SECRET }}
+          TLS_CERT_PFX_BASE64: ${{ secrets.TLS_CERT_PFX_BASE64 }}
+        run: |
+          set -euo pipefail
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          secure="$RUNNER_TEMP/secure.parameters.json"
+          trap 'rm -f "$secure" "$RUNNER_TEMP/images.parameters.json"' EXIT
+          jq -n --argjson images "$IMAGES" '{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#","contentVersion":"1.0.0.0","parameters":{"images":{"value":$images}}}' > "$RUNNER_TEMP/images.parameters.json"
+          (umask 077; jq -n --arg a "$AUTH_SECRET" --arg e "$ENTRA_WEB_CLIENT_SECRET" --arg t "$TLS_CERT_PFX_BASE64" '{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#","contentVersion":"1.0.0.0","parameters":{"authSecret":{"value":$a},"entraWebClientSecret":{"value":$e},"tlsCert":{"value":$t}}}' > "$secure")
+          az deployment group create \
+            --resource-group "$RG" \
+            --name "pilot-${GITHUB_RUN_ID}" \
+            --template-file infra/main.bicep \
+            --parameters "@${EFFECTIVE_PARAMS}" \
+            --parameters "@${RUNNER_TEMP}/images.parameters.json" \
+            --parameters "@${secure}" \
+            --only-show-errors --output none
+      - name: Run the bootstrap job, then the pilot-load job, and wait for each
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          set -euo pipefail
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          base="$(jq -r '.parameters.prefix.value + "-" + .parameters.env.value' "$EFFECTIVE_PARAMS")"
+          run_job() {
+            local label="$1" job="$2" deadline execution status
+            execution="$(az containerapp job start --name "$job" --resource-group "$RG" --query name --output tsv)"
+            deadline=$((SECONDS + 1200))
+            while true; do
+              status="$(az containerapp job execution show --name "$job" --resource-group "$RG" --job-execution-name "$execution" --query properties.status --output tsv)"
+              echo "${label} ${execution}: ${status}"
+              case "$status" in
+                Succeeded) return 0 ;;
+                Failed|Stopped|Degraded) echo "::error::${label} job ${status}" >&2; return 1 ;;
+              esac
+              if [ "$SECONDS" -ge "$deadline" ]; then echo "::error::${label} job timed out" >&2; return 1; fi
+              sleep 15
+            done
+          }
+          # The api (prod_app) refuses to start without a data extract, so the apps cannot be Running
+          # before the load. The load job's own arguments include --if-empty, so a start is a no-op
+          # when data already exists (a re-run never reloads or fails).
+          run_job bootstrap "caj-${base}-bootstrap"
+          run_job pilot-load "caj-${base}-pilot-load"
+      - name: Wait for every app revision and the public health check
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          set -euo pipefail
+          EFFECTIVE_PARAMS="$RUNNER_TEMP/effective.parameters.json"
+          base="$(jq -r '.parameters.prefix.value + "-" + .parameters.env.value' "$EFFECTIVE_PARAMS")"
+          host="$(jq -r '.parameters.publicHostName.value' "$EFFECTIVE_PARAMS")"
+          for app in web api worker mcp-ledger mcp-vendor mcp-docs; do
+            name="ca-${base}-${app}"
+            revision_deadline=$((SECONDS + 600))
+            while true; do
+              revision="$(az containerapp show --name "$name" --resource-group "$RG" --query properties.latestRevisionName --output tsv)"
+              state="$(az containerapp revision show --name "$name" --resource-group "$RG" --revision "$revision" --query properties.runningState --output tsv)"
+              echo "${name} ${revision}: ${state}"
+              [ "$state" = "Running" ] && break
+              case "$state" in
+                Failed|Degraded|ActivationFailed|*Failed*) echo "::error::${name} revision ${revision} reported ${state}" >&2; exit 1 ;;
+              esac
+              if [ "$SECONDS" -ge "$revision_deadline" ]; then echo "::error::${name} did not reach Running in 10 minutes (last state ${state})" >&2; exit 1; fi
+              sleep 15
+            done
+          done
+          health_deadline=$((SECONDS + 600))
+          until curl -fsS --max-time 10 -o /dev/null "https://${host}/healthz"; do
+            if [ "$SECONDS" -ge "$health_deadline" ]; then
+              echo "::error::The deployment succeeded and every app is Running, but https://${host}/healthz did not return 200 in 10 minutes. Check that the DNS CNAME for ${host} points at the gateway's public address and that the certificate matches." >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "https://${host}/healthz returned 200"

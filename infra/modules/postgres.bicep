@@ -13,6 +13,12 @@ type cmkConfig = {
   geoBackupIdentityId: string
 }
 
+type entraAdmin = {
+  objectId: string
+  name: string
+  principalType: 'User' | 'Group' | 'ServicePrincipal'
+}
+
 param location string
 param tags object
 param name string
@@ -30,14 +36,8 @@ param storageSizeGB int = 128
 @maxValue(35)
 param backupRetentionDays int = 35
 
-@description('Entra administrator: object ID of the user, group or service principal.')
-param adminObjectId string
-
-@description('Entra administrator: display name (group name, user UPN or service principal name).')
-param adminName string
-
-@allowed(['User', 'Group', 'ServicePrincipal'])
-param adminType string = 'Group'
+@description('Entra administrators: objectId, display name (group name, UPN or service principal name) and principal type.')
+param administrators entraAdmin[]
 
 @description('Customer-managed key settings. Null keeps the service-managed key. All fields are required when set (geo-redundant backup needs its own key and identity).')
 param customerManagedKey cmkConfig?
@@ -66,6 +66,12 @@ resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2025-08-01' = {
     storage: {
       storageSizeGB: storageSizeGB
     }
+    maintenanceWindow: {
+      customWindow: 'Enabled'
+      dayOfWeek: 0
+      startHour: 3
+      startMinute: 0
+    }
     backup: {
       backupRetentionDays: backupRetentionDays
       geoRedundantBackup: 'Enabled'
@@ -90,15 +96,31 @@ resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2025-08-01' = {
   }
 }
 
-resource entraAdmin 'Microsoft.DBforPostgreSQL/flexibleServers/administrators@2025-08-01' = {
-  parent: server
-  name: adminObjectId
-  properties: {
-    principalName: adminName
-    principalType: adminType
-    tenantId: tenant().tenantId
+// Server-level operations are serialized, so administrators deploy one at a time.
+@batchSize(1)
+resource entraAdmins 'Microsoft.DBforPostgreSQL/flexibleServers/administrators@2025-08-01' = [
+  for a in administrators: {
+    parent: server
+    name: a.objectId
+    properties: {
+      principalName: a.name
+      principalType: a.principalType
+      tenantId: tenant().tenantId
+    }
   }
+]
+
+resource requireTls 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2025-08-01' = {
+  parent: server
+  name: 'require_secure_transport'
+  properties: {
+    value: 'on'
+    source: 'user-override'
+  }
+  dependsOn: [entraAdmins]
 }
+
+// azure.extensions is left at the server default (empty allow-list).
 
 resource auditDb 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2025-08-01' = {
   parent: server
@@ -107,8 +129,8 @@ resource auditDb 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2025-08-01
     charset: 'UTF8'
     collation: 'en_US.utf8'
   }
-  // Server-level operations are serialized; create the database after the admin.
-  dependsOn: [entraAdmin]
+  // Server-level operations are serialized; create the database after the administrators and configuration.
+  dependsOn: [requireTls]
 }
 
 resource pe 'Microsoft.Network/privateEndpoints@2024-05-01' = {

@@ -217,6 +217,7 @@ def test_server_refuses_to_start_without_public_keys(world):
 def test_tool_server_refuses_a_private_key(monkeypatch):
     from mcp_servers.common import run_main
 
+    monkeypatch.setenv("APP_ENV", "dev")
     monkeypatch.setenv("MCP_RUN_TOKEN_SIGNING_KEY", "-----BEGIN PRIVATE KEY-----")
     monkeypatch.setattr("sys.argv", ["ledger"])
     with pytest.raises(SystemExit, match="private"):
@@ -226,8 +227,54 @@ def test_tool_server_refuses_a_private_key(monkeypatch):
 def test_tool_server_refuses_a_key_vault_signing_key(monkeypatch):
     from mcp_servers.common import run_main
 
+    monkeypatch.setenv("APP_ENV", "dev")
     monkeypatch.delenv("MCP_RUN_TOKEN_SIGNING_KEY", raising=False)
     monkeypatch.setenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", "https://vault.example/keys/k/1")
     monkeypatch.setattr("sys.argv", ["ledger"])
     with pytest.raises(SystemExit, match="sign"):
         run_main("ledger", ledger.TOOLS, 0)
+
+
+def test_pilot_tool_server_refuses_a_superuser_role(monkeypatch, database_url):
+    from mcp_servers.common import run_main
+
+    monkeypatch.delenv("MCP_RUN_TOKEN_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", raising=False)
+    monkeypatch.setattr("mcp_servers.common.public_keys_from_env", lambda: {"k": object()})
+    monkeypatch.setenv("APP_ENV", "pilot")
+    monkeypatch.setenv("MCP_DATABASE_URL", database_url)  # the test login: superuser
+    monkeypatch.setattr("sys.argv", ["ledger"])
+    with pytest.raises(RuntimeError, match="superuser"):
+        run_main("ledger", ledger.TOOLS, 0)
+
+
+@pytest.mark.parametrize("value", [None, "Pilot", " pilot", "production", ""])
+def test_tool_server_refuses_unknown_app_env(monkeypatch, value):
+    from mcp_servers.common import run_main
+
+    if value is None:
+        monkeypatch.delenv("APP_ENV", raising=False)
+    else:
+        monkeypatch.setenv("APP_ENV", value)
+    monkeypatch.setattr("sys.argv", ["ledger"])
+    with pytest.raises(SystemExit, match="APP_ENV"):
+        run_main("ledger", ledger.TOOLS, 0)
+
+
+def test_dev_tool_server_skips_the_role_check(monkeypatch, database_url):
+    from mcp_servers import common
+
+    monkeypatch.delenv("MCP_RUN_TOKEN_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("MCP_RUN_TOKEN_KEY_VAULT_KEY_ID", raising=False)
+    monkeypatch.setattr(common, "public_keys_from_env", lambda: {"k": object()})
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("MCP_DATABASE_URL", database_url)
+    monkeypatch.setattr("sys.argv", ["ledger"])
+    monkeypatch.setattr("db.roles.assert_runtime_role",
+                        lambda *a: pytest.fail("role check must not run in dev"))
+    started = []
+    monkeypatch.setattr(common, "build_server", lambda *a, **k: object())
+    monkeypatch.setattr(common, "make_uvicorn_server",
+                        lambda server, port: type("S", (), {"run": lambda self: started.append(1)})())
+    common.run_main("ledger", ledger.TOOLS, 0)
+    assert started == [1]

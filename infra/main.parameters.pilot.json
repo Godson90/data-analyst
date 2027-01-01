@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "location": { "value": "eastus" },
+    "env": { "value": "pilot" },
+    "prefix": { "value": "saa" },
+    "postgresAdminObjectId": { "value": "REPLACE-admin-group-object-id" },
+    "postgresAdminName": { "value": "REPLACE-admin-group-display-name" },
+    "postgresAdminType": { "value": "Group" },
+    "alertEmail": { "value": "REPLACE-alert-mailbox" },
+    "budgetStartDate": { "value": "REPLACE-first-day-of-month-yyyy-MM-01" },
+    "signerExpiry": { "value": "REPLACE-run-token-key-expiry-yyyy-MM-dd" },
+    "runTokenReaderRoleId": { "value": "REPLACE-run-token-reader-role-guid" },
+    "entraTenantId": { "value": "REPLACE-entra-tenant-id" },
+    "entraApiAudience": { "value": "REPLACE-api-application-id-uri" },
+    "entraApiScope": { "value": "REPLACE-api-scope" },
+    "entraWebClientId": { "value": "REPLACE-web-app-client-id" },
+    "publicHostName": { "value": "REPLACE-public-host-name" },
+    "dnsLabel": { "value": "REPLACE-dns-label" },
+    "userDirectoryJson": { "value": "REPLACE-user-directory-json" },
+    "foundryResourceEndpoint": { "value": "REPLACE-foundry-endpoint-url" },
+    "foundryDeployments": {
+      "value": {
+        "triage": "REPLACE-triage-deployment",
+        "invoice_document": "REPLACE-invoice-document-deployment",
+        "vendor": "REPLACE-vendor-deployment",
+        "critic": "REPLACE-critic-deployment",
+        "workpaper": "REPLACE-workpaper-deployment",
+        "judge": "REPLACE-judge-deployment"
+      }
+    },
+    "images": {
+      "value": {
+        "api": "ghcr.io/godson90/data-analyst-api@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "worker": "ghcr.io/godson90/data-analyst-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-ledger": "ghcr.io/godson90/data-analyst-mcp-ledger@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-vendor": "ghcr.io/godson90/data-analyst-mcp-vendor@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "mcp-docs": "ghcr.io/godson90/data-analyst-mcp-docs@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "jobs": "ghcr.io/godson90/data-analyst-jobs@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "web": "ghcr.io/godson90/data-analyst-web@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
+  }
+}

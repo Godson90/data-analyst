@@ -41,6 +41,7 @@ include = ["common*", "detection*", "scripts*", "api*", "db*", "agents*", "mcp_s
 
 [tool.setuptools.package-data]
 agents = ["prompts/*.md"]
+db = ["migrations/*.sql"]
 evals = ["prompts/*.md"]
 
 [tool.pytest.ini_options]

@@ -12,6 +12,7 @@ result reaches every API worker. A bad result is sticky: a later good scan never
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import signal
 import threading
@@ -21,6 +22,7 @@ from common.settings import SettingMissing, audit_verify_seconds
 from db.pool import make_pool
 
 LOG = logging.getLogger(__name__)
+EVENT_LOG = logging.getLogger("audit.verify")  # one JSON line per scan; alerts query it
 
 # ok stays false once false; the first bad seq is kept; counters always refresh.
 _UPSERT = """
@@ -56,6 +58,10 @@ def run_full_verify(
         )
     if not ok:
         LOG.error("audit chain verification FAILED at seq %s", bad)
+    EVENT_LOG.info(json.dumps({
+        "event": "audit_verify", "ok": ok, "bad_seq": bad, "head_seq": head_seq,
+        "interval_seconds": int(interval),
+    }))
     return ok, bad
 
 

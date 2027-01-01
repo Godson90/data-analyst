@@ -159,3 +159,29 @@ def test_every_rule_sets_parameters_and_they_do_not_change_identity(data, tmp_pa
     run_dir = write_run(result, tmp_path / "runs")
     back = {x.finding_id: x for x in read_findings(run_dir)}
     assert all(back[x.finding_id].parameters == x.parameters for x in result.findings)
+
+
+def test_code_version_prefers_app_git_sha(monkeypatch):
+    from detection import run as run_mod
+
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    monkeypatch.setenv("APP_GIT_SHA", sha)
+    monkeypatch.setattr(
+        run_mod.subprocess, "run", lambda *a, **k: pytest.fail("git must not be called")
+    )
+    assert run_mod._code_version() == sha
+
+
+@pytest.mark.parametrize("bad", ["", "abc123", "G" * 40, "A" * 40, "a" * 41, "unknown"])
+def test_code_version_ignores_malformed_app_git_sha(monkeypatch, bad):
+    from detection import run as run_mod
+
+    monkeypatch.setenv("APP_GIT_SHA", bad)
+    seen = []
+
+    class R:
+        stdout = "f" * 40 + "\n"
+
+    monkeypatch.setattr(run_mod.subprocess, "run", lambda *a, **k: seen.append(a) or R())
+    assert run_mod._code_version() == "f" * 40
+    assert seen

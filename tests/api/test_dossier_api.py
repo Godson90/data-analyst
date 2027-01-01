@@ -231,12 +231,14 @@ def test_eval_run_never_shadows_dossier_run(dclient, auth, case_ids, clean_db):
     assert run["run_id"] == done and run["status"] == "succeeded"
 
 
-def test_request_run_records_provenance_and_dossier_returns_it(dclient, auth, case_ids, clean_db):
+def test_dossier_request_leaves_provenance_null(dclient, auth, case_ids, clean_db):
     h = auth("auditor-1", "auditor")
-    run_id = dclient.post(f"/cases/{case_ids['a1']}/dossier/runs", headers=h).json()["run_id"]
+    resp = dclient.post(f"/cases/{case_ids['a1']}/dossier/runs", headers=h)
+    assert resp.status_code == 202
+    run_id = resp.json()["run_id"]
     with clean_db.connection() as conn:
         stored = conn.execute("SELECT provenance FROM agent_runs WHERE run_id = %s",
                               (run_id,)).fetchone()["provenance"]
-    assert stored["graph_version"] == "3a.1" and stored["prompts"] and stored["models"]
+    assert stored is None
     body = dclient.get(f"/cases/{case_ids['a1']}/dossier", headers=h).json()
-    assert body["provenance"] == stored
+    assert body["provenance"] is None

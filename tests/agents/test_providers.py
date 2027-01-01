@@ -195,3 +195,44 @@ def test_foundry_client_gets_retry_count(monkeypatch):
     monkeypatch.setenv("FOUNDRY_MAX_RETRIES", "5")
     FoundryProvider()
     assert seen == {"max_retries": 5}
+
+
+def test_foundry_entra_uses_token_provider(monkeypatch):
+    import anthropic
+    import azure.identity as ident
+
+    seen: dict = {}
+    creds: list = []
+
+    class FakeFoundry:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    class FakeCredential:
+        def __init__(self, **kwargs):
+            creds.append(kwargs)
+
+        def get_token(self, *scopes, **kw):
+            seen["scopes"] = scopes
+            return type("T", (), {"token": "tok", "expires_on": 4_102_444_800})()
+
+    monkeypatch.setattr(anthropic, "AnthropicFoundry", FakeFoundry)
+    monkeypatch.setattr(ident, "ManagedIdentityCredential", FakeCredential)
+    monkeypatch.setenv("FOUNDRY_AUTH", "entra")
+    monkeypatch.setenv("AZURE_CLIENT_ID", "client-1")
+    monkeypatch.setenv("FOUNDRY_MAX_RETRIES", "4")
+    FoundryProvider()
+    assert creds == [{"client_id": "client-1"}]
+    assert "api_key" not in seen and seen["max_retries"] == 4
+    assert seen["azure_ad_token_provider"]() == "tok"
+    assert seen["scopes"] == ("https://cognitiveservices.azure.com/.default",)
+
+
+def test_foundry_default_auth_is_unchanged(monkeypatch):
+    import anthropic
+
+    seen: dict = {}
+    monkeypatch.setattr(anthropic, "AnthropicFoundry", lambda **kw: seen.update(kw))
+    monkeypatch.delenv("FOUNDRY_AUTH", raising=False)
+    FoundryProvider()
+    assert "azure_ad_token_provider" not in seen

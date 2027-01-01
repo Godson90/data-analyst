@@ -1,22 +1,18 @@
-// VNet with app/data/private-endpoint subnets, an NSG that blocks Internet inbound,
-// and the Azure Government private DNS zones used by the private endpoints.
+// Spoke VNet: Container Apps (delegated, routed to the hub firewall), data and private-endpoint
+// subnets, an NSG that blocks Internet inbound, bidirectional peering with the hub and links to the
+// hub's shared private DNS zones.
 param location string
 param tags object
 param vnetName string
 param nsgName string
+param routeTableName string
 param addressPrefix string = '10.20.0.0/16'
-
-// Zone names derive from the cloud's suffixes (usgovcloudapi.net in Azure Government).
-var keyVaultZone = 'privatelink${replace(environment().suffixes.keyvaultDns, 'vault', 'vaultcore')}'
-var blobZone = 'privatelink.blob.${environment().suffixes.storage}'
-var dfsZone = 'privatelink.dfs.${environment().suffixes.storage}'
-var postgresZone = 'privatelink.postgres${environment().suffixes.sqlServerHostname}'
-var zoneNames = [
-  keyVaultZone
-  blobZone
-  dfsZone
-  postgresZone
-]
+@description('Next hop for 0.0.0.0/0 from snet-aca (the hub firewall private IP).')
+param firewallPrivateIp string
+param hubVnetId string
+param hubVnetName string
+@description('Names of the hub-owned private DNS zones to link to this VNet.')
+param zoneNames array
 
 resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   name: nsgName
@@ -37,6 +33,39 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           destinationPortRange: '*'
         }
       }
+      {
+        // No remote-administration ports between machines in the virtual network.
+        name: 'deny-lateral-traversal-outbound'
+        properties: {
+          priority: 4010
+          direction: 'Outbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'VirtualNetwork'
+          destinationPortRanges: ['22', '3389', '5985', '5986']
+        }
+      }
+    ]
+  }
+}
+
+resource routeTable 'Microsoft.Network/routeTables@2024-05-01' = {
+  name: routeTableName
+  location: location
+  tags: tags
+  properties: {
+    disableBgpRoutePropagation: true
+    routes: [
+      {
+        name: 'default-via-firewall'
+        properties: {
+          addressPrefix: '0.0.0.0/0'
+          nextHopType: 'VirtualAppliance'
+          nextHopIpAddress: firewallPrivateIp
+        }
+      }
     ]
   }
 }
@@ -51,10 +80,17 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
     }
     subnets: [
       {
-        name: 'snet-app'
+        name: 'snet-aca'
         properties: {
-          addressPrefix: cidrSubnet(addressPrefix, 24, 0)
+          addressPrefix: cidrSubnet(addressPrefix, 23, 2)
           networkSecurityGroup: { id: nsg.id }
+          routeTable: { id: routeTable.id }
+          delegations: [
+            {
+              name: 'aca-environments'
+              properties: { serviceName: 'Microsoft.App/environments' }
+            }
+          ]
         }
       }
       {
@@ -76,13 +112,35 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   }
 }
 
-resource zones 'Microsoft.Network/privateDnsZones@2024-06-01' = [
-  for z in zoneNames: {
-    name: z
-    location: 'global'
-    tags: tags
+resource hubVnet 'Microsoft.Network/virtualNetworks@2024-05-01' existing = {
+  name: hubVnetName
+}
+
+resource spokeToHub 'Microsoft.Network/virtualNetworks/virtualNetworkPeerings@2024-05-01' = {
+  parent: vnet
+  name: 'peer-to-hub'
+  properties: {
+    remoteVirtualNetwork: { id: hubVnetId }
+    allowVirtualNetworkAccess: true
+    allowForwardedTraffic: true
+    allowGatewayTransit: false
+    useRemoteGateways: false
   }
-]
+}
+
+resource hubToSpoke 'Microsoft.Network/virtualNetworks/virtualNetworkPeerings@2024-05-01' = {
+  parent: hubVnet
+  name: 'peer-to-spoke'
+  properties: {
+    remoteVirtualNetwork: { id: vnet.id }
+    allowVirtualNetworkAccess: true
+    allowForwardedTraffic: true
+    allowGatewayTransit: false
+    useRemoteGateways: false
+  }
+}
+
+resource zones 'Microsoft.Network/privateDnsZones@2024-06-01' existing = [for z in zoneNames: { name: z }]
 
 resource zoneLinks 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = [
   for (z, i) in zoneNames: {
@@ -98,10 +156,7 @@ resource zoneLinks 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-0
 ]
 
 output vnetId string = vnet.id
-output appSubnetId string = '${vnet.id}/subnets/snet-app'
+output acaSubnetId string = '${vnet.id}/subnets/snet-aca'
+output acaSubnetPrefix string = cidrSubnet(addressPrefix, 23, 2)
 output dataSubnetId string = '${vnet.id}/subnets/snet-data'
 output peSubnetId string = '${vnet.id}/subnets/snet-pe'
-output keyVaultZoneId string = zones[0].id
-output blobZoneId string = zones[1].id
-output dfsZoneId string = zones[2].id
-output postgresZoneId string = zones[3].id

@@ -130,3 +130,18 @@ def test_synth_cli_payments_flag(tmp_path):
 
     main(["--out", str(tmp_path), "--payments", "300"])
     assert len(pd.read_csv(tmp_path / "payments.csv")) < 5000
+
+
+def test_generator_version_prefers_the_baked_commit(monkeypatch):
+    from scripts import synth
+
+    sha = "ab12cd34" + "e" * 32
+    monkeypatch.setenv("APP_GIT_SHA", sha)
+    monkeypatch.setattr(synth.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("git consulted")))
+    assert synth._git_short_sha() == sha[:7]
+    for bad in ("ABCDEF" + "0" * 34, "abc123", "x" * 40):
+        monkeypatch.setenv("APP_GIT_SHA", bad)
+        monkeypatch.setattr(synth.subprocess, "run",
+                            lambda *a, **k: (_ for _ in ()).throw(OSError()))
+        assert synth._git_short_sha() == "unknown"  # a malformed value is ignored

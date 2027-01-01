@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
 import subprocess
 from datetime import date, timedelta
 from decimal import Decimal
@@ -214,7 +216,14 @@ def control_totals(data: dict[str, pd.DataFrame]) -> dict[str, dict]:
 MANIFEST_FILE = "generator_manifest.json"
 
 
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
 def _git_short_sha() -> str:
+    # Container images have no .git: CI bakes the commit in as APP_GIT_SHA (as detection/run.py).
+    baked = os.environ.get("APP_GIT_SHA", "")
+    if _FULL_SHA.fullmatch(baked):
+        return baked[:7]
     try:
         r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], check=False,
                            capture_output=True, text=True, timeout=10, cwd=Path(__file__).parent)

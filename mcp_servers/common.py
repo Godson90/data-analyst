@@ -43,8 +43,10 @@ def bearer_token(headers: Mapping[str, str] | None) -> str | None:
     return None
 
 
-def _run_scope(ctx: Context, public_keys: Mapping[str, Any]) -> RunScope:
-    token = bearer_token(ctx.headers)
+def _run_scope(headers: Mapping[str, str] | None, public_keys: Mapping[str, Any]) -> RunScope:
+    """Verify the run token. May block on a Key Vault key refresh, so callers run it in a
+    worker thread, never on the event loop."""
+    token = bearer_token(headers)
     if token is None:
         raise ToolError("unauthorized: missing run token")
     try:
@@ -78,11 +80,12 @@ def _wrap(
     hints = inspect.get_annotations(fn, eval_str=True)
 
     async def wrapper(*, ctx: Context, **kwargs: Any) -> dict[str, Any]:
-        run = _run_scope(ctx, public_keys)
-        if tool_name not in run.tools:
-            raise ToolError("unauthorized: tool not allowed")
+        headers = ctx.headers  # read on the loop; verification below runs in the thread
 
         def call() -> dict:
+            run = _run_scope(headers, public_keys)
+            if tool_name not in run.tools:
+                raise ToolError("unauthorized: tool not allowed")
             check_run(pool, run.run_id)
             try:
                 scope = load_scope(pool, run.case_id)
@@ -117,8 +120,15 @@ def build_server(
     maps each trusted ``kid`` to its P-256 public key."""
     if not public_keys:
         raise ValueError("at least one run-token public key is required")
-    keys = dict(public_keys)
+    keys = public_keys if hasattr(public_keys, "get") else dict(public_keys)
     server = MCPServer(name)
+
+    @server.custom_route("/healthz", methods=["GET"])
+    async def healthz(request):  # liveness probe: open, no data
+        from starlette.responses import JSONResponse
+
+        return JSONResponse({"status": "ok"})
+
     for tool_name, fn in tools.items():
         desc = (fn.__doc__ or "").strip() or None
         server.tool(name=tool_name, description=desc)(_wrap(tool_name, fn, pool, keys))
@@ -126,8 +136,9 @@ def build_server(
 
 
 def make_uvicorn_server(server: MCPServer, port: int) -> uvicorn.Server:
-    app = server.streamable_http_app(host=HOST)
-    return uvicorn.Server(uvicorn.Config(app, host=HOST, port=port, log_level="warning"))
+    host = (os.environ.get("MCP_BIND_HOST") or "").strip() or HOST
+    app = server.streamable_http_app(host=host)
+    return uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
 
 
 def mcp_dsn(env: Mapping[str, str]) -> str:
@@ -142,6 +153,9 @@ def mcp_dsn(env: Mapping[str, str]) -> str:
 
 
 def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: int) -> None:
+    app_env = os.environ.get("APP_ENV")
+    if app_env not in ("dev", "pilot", "prod"):  # fail closed: a typo must not skip the role check
+        raise SystemExit(f"APP_ENV must be dev, pilot or prod, got {app_env!r}")
     parser = argparse.ArgumentParser(description=f"{name} MCP server (read-only, case-scoped)")
     parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args()
@@ -155,6 +169,10 @@ def run_main(name: str, tools: Mapping[str, Callable[..., dict]], default_port: 
 
     pool = make_pool(url, min_size=1, max_size=4)
     try:
+        if app_env != "dev":
+            from db.roles import assert_runtime_role
+
+            assert_runtime_role(pool, "mcp_reader")
         server = build_server(name, tools, pool=pool, public_keys=public_keys)
         make_uvicorn_server(server, args.port).run()
     finally:

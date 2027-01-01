@@ -1,12 +1,7 @@
 import { expect, test as base, type Locator, type Page } from "@playwright/test";
 
 /** Genuine dev-only noise that may be ignored; each entry must say why. Nothing else is allowed. */
-const ALLOWED: RegExp[] = [
-  // React 19 dev-only warning about next-themes' inline theme script (next-themes 0.4.6 renders a <script>
-  // in a client provider). The script is server-rendered and does run (the theme applies before paint),
-  // and the warning does not occur in production builds. Remove when next-themes ships the fix.
-  /^console\.error: Encountered a script tag while rendering React component/,
-];
+const ALLOWED: RegExp[] = [];
 
 /** Document paths of deliberate 404 navigations in the running test (workers run one test at a time). */
 const expectedNotFound = new Set<string>();

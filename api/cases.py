@@ -157,6 +157,12 @@ def _case_from_rows(row: dict, assignees, history, notes) -> Case:
     )
 
 
+def _assign_round_robin(case_ids: list[str], auditors: list[str]) -> dict[str, set[str]]:
+    if not auditors:
+        raise RuntimeError("the user directory must include at least one user with the auditor role")
+    return {cid: {auditors[i % len(auditors)]} for i, cid in enumerate(case_ids)}
+
+
 LOCK_TIMEOUT = "5s"
 STATEMENT_TIMEOUT = "15s"
 

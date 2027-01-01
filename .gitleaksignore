@@ -1,0 +1,4 @@
+# False positives (generic-api-key): the public, documented Azure built-in role definition id for
+# "Key Vault Secrets User" (4633458b-17de-408a-b874-0445c86b69e6). Not a credential.
+cab705ef0e3042dfc22a862cb7b50a2201758007:infra/modules/secrets.bicep:generic-api-key:18
+2233c0b87d6bd7448d4d2bbbd7f94ad4b4ef17e3:tests/infra/test_main_arm.py:generic-api-key:455

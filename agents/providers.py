@@ -50,7 +50,8 @@ class Provider(Protocol):
     def complete(self, req: ModelRequest) -> ModelResponse: ...
 
 
-def request_key(req: ModelRequest) -> str:
+def request_body_bytes(req: ModelRequest) -> bytes:
+    """The canonical request body the gateway hashes (and sizes for timeout estimates)."""
     body = {
         "model": req.model,
         "system": req.system,
@@ -59,7 +60,11 @@ def request_key(req: ModelRequest) -> str:
         "output_schema": req.output_schema,
         "effort": req.effort,
     }
-    return hashlib.sha256(canonical_json(body)).hexdigest()
+    return canonical_json(body)
+
+
+def request_key(req: ModelRequest) -> str:
+    return hashlib.sha256(request_body_bytes(req)).hexdigest()
 
 
 def usage_tokens(usage: dict) -> int:
@@ -113,6 +118,7 @@ class RecordingProvider:
 
 
 DEFAULT_FOUNDRY_MAX_RETRIES = 8
+FOUNDRY_TOKEN_SCOPE = "https://cognitiveservices.azure.com/.default"
 
 
 def foundry_max_retries() -> int:
@@ -138,7 +144,19 @@ class FoundryProvider:
         if client is None:
             from anthropic import AnthropicFoundry
 
-            client = AnthropicFoundry(max_retries=foundry_max_retries())
+            if os.environ.get("FOUNDRY_AUTH", "").strip().lower() == "entra":
+                # Hosted: the service's managed identity, no stored key (needs the
+                # Cognitive Services User role on the Foundry resource).
+                from azure.identity import ManagedIdentityCredential, get_bearer_token_provider
+
+                credential = ManagedIdentityCredential(client_id=os.environ["AZURE_CLIENT_ID"])
+                client = AnthropicFoundry(
+                    azure_ad_token_provider=get_bearer_token_provider(
+                        credential, FOUNDRY_TOKEN_SCOPE),
+                    max_retries=foundry_max_retries(),
+                )
+            else:
+                client = AnthropicFoundry(max_retries=foundry_max_retries())
         self._client = client
 
     @staticmethod

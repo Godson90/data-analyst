@@ -15,6 +15,7 @@ from agents.gateway import (
     ModelRefusal,
 )
 from agents.pipeline import PipelineDeps, build_graph, run_input
+from agents.pipeline import provenance as agent_provenance
 from agents.providers import ReplayMiss
 from agents.queue import Job
 from api.audit import AuditLog
@@ -102,6 +103,16 @@ def _store(pool, audit: AuditLog, run_id: str, case_id: str, dossier: dict) -> b
         return inserted is not None
 
 
+def record_provenance(pool, run_id: str) -> None:
+    """Stamp the prompts and models of this worker's image on the run, once: a retry or a
+    resume (possibly on a newer image) keeps the first value."""
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE agent_runs SET provenance = %s WHERE run_id = %s AND provenance IS NULL",
+            (Jsonb(agent_provenance()), run_id),
+        )
+
+
 def run_dossier(job: Job, deps: PipelineDeps) -> None:
     run_id = str(job.payload["run_id"])
     pool = deps.pool
@@ -117,6 +128,7 @@ def run_dossier(job: Job, deps: PipelineDeps) -> None:
     if run["error"] is not None or run["done"]:
         return
     case_id = run["case_id"]
+    record_provenance(pool, run_id)
     config = {"configurable": {"thread_id": run_id}}
     graph = build_graph(deps, deps.checkpointer)
     try:

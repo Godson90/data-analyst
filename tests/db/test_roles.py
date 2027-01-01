@@ -174,3 +174,50 @@ def test_review_notes_only_resolution_columns_updatable(make_login, clean_db):
 @pytest.mark.parametrize("table", ["review_notes", "independence_statements", "referral_approvals"])
 def test_mcp_reader_has_no_access_to_referral_tables(make_login, table):
     _refused(make_login("mcp_reader"), f"SELECT * FROM {table}")
+
+
+# --- start-up self-check (db.roles.assert_runtime_role) ---
+
+
+def _check(url: str, group: str, **kw) -> None:
+    from db.pool import make_pool
+    from db.roles import assert_runtime_role
+
+    pool = make_pool(make_conninfo(url, **kw), min_size=1, max_size=1)
+    try:
+        assert_runtime_role(pool, group)
+    finally:
+        pool.close()
+
+
+def test_owner_refused(database_url):
+    with pytest.raises(RuntimeError, match="superuser"):
+        _check(database_url, "app_runtime")
+
+
+def test_app_runtime_member_ok(make_login):
+    _check(make_login("app_runtime"), "app_runtime")
+
+
+def test_mcp_reader_member_ok(make_login):
+    _check(make_login("mcp_reader"), "mcp_reader")
+
+
+def test_wrong_group_refused(make_login):
+    with pytest.raises(RuntimeError, match="not a member of mcp_reader"):
+        _check(make_login("app_runtime"), "mcp_reader")
+
+
+def test_reader_must_be_read_only(database_url, make_login):
+    """A login whose role config lacks default_transaction_read_only=on is refused, whatever the
+    connection options say (the DSN option made the old session-level check vacuous)."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    url = make_login("mcp_reader")
+    login = conninfo_to_dict(url)["user"]
+    _check(url, "mcp_reader")  # configured: accepted
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("ALTER ROLE {} RESET default_transaction_read_only")
+                     .format(sql.Identifier(login)))
+    with pytest.raises(RuntimeError, match="read only"):
+        _check(url, "mcp_reader", options="-c default_transaction_read_only=on")

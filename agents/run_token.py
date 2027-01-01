@@ -19,10 +19,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
+import threading
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -30,12 +32,15 @@ import jwt
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
+LOG = logging.getLogger(__name__)
+
 ALG = "ES256"
 TYP = "run+jwt"
 TTL_ENV = "MCP_RUN_TOKEN_TTL_SECONDS"
 SIGNING_KEY_ENV = "MCP_RUN_TOKEN_SIGNING_KEY"
 KEY_VAULT_KEY_ID_ENV = "MCP_RUN_TOKEN_KEY_VAULT_KEY_ID"
 PUBLIC_KEYS_ENV = "MCP_RUN_TOKEN_PUBLIC_KEYS"
+KEY_VAULT_KEY_NAME_ENV = "MCP_RUN_TOKEN_KEY_VAULT_KEY"
 DEFAULT_TTL = 900
 MAX_TTL = 3600
 CLOCK_SKEW = 30  # seconds a token's iat may be ahead of the verifier's clock
@@ -129,6 +134,97 @@ class KeyVaultSigner:
         return bytes(sig)
 
 
+class KeyVaultPublicKeys:
+    """Run-token public keys read from Azure Key Vault (public material only).
+
+    ``key_url`` is the unversioned key URL (``https://<vault>.vault.azure.net/keys/<name>``).
+    The mapping holds every enabled P-256 version, keyed by the versioned key id, which is the
+    ``kid`` that ``KeyVaultSigner`` puts in its tokens. ``get(kid)`` reloads at most every
+    ``refresh_seconds``, and once on an unknown ``kid`` (at most one such reload per 30 s), so
+    a new key version is trusted without a restart. A failed reload keeps the keys already
+    loaded; only the first load must succeed."""
+
+    UNKNOWN_KID_REFRESH_SECONDS = 30
+
+    def __init__(
+        self,
+        key_url: str,
+        credential: Any,
+        refresh_seconds: int = 600,
+        *,
+        client: Any = None,
+        clock: Any = time.monotonic,
+    ) -> None:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit((key_url or "").strip())
+        segments = [p for p in parts.path.split("/") if p]
+        if parts.scheme != "https" or not parts.netloc or len(segments) != 2 \
+                or segments[0] != "keys":
+            raise ValueError(f"{KEY_VAULT_KEY_NAME_ENV} must be https://<vault>/keys/<name>")
+        self._name = segments[1]
+        if client is None:
+            from azure.keyvault.keys import KeyClient
+
+            client = KeyClient(f"https://{parts.netloc}", credential)
+        self._client = client
+        self._refresh_seconds = refresh_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._unknown_refresh_at: float | None = None
+        self._reloading = False
+        self._keys = self._fetch()  # fail at start, not on the first request
+        self._attempt_at = self._clock()
+        if not self._keys:
+            raise RuntimeError(f"Key Vault key {self._name!r} has no enabled P-256 version")
+
+    def _fetch(self) -> dict[str, ec.EllipticCurvePublicKey]:
+        keys: dict[str, ec.EllipticCurvePublicKey] = {}
+        for props in self._client.list_properties_of_key_versions(self._name):
+            if not props.enabled or not props.version:
+                continue
+            fetched = self._client.get_key(self._name, props.version)
+            jwk = fetched.key
+            if str(getattr(jwk.crv, "value", jwk.crv)) != "P-256" or not jwk.x or not jwk.y:
+                continue
+            numbers = ec.EllipticCurvePublicNumbers(
+                int.from_bytes(jwk.x, "big"), int.from_bytes(jwk.y, "big"), ec.SECP256R1())
+            keys[fetched.id] = numbers.public_key()
+        return keys
+
+    def get(self, kid: str, default: Any = None) -> Any:
+        with self._lock:
+            now = self._clock()
+            periodic = now - self._attempt_at >= self._refresh_seconds
+            if kid in self._keys and not periodic:
+                return self._keys[kid]
+            if self._reloading:  # another caller is refreshing; use the cached keys meanwhile
+                return self._keys.get(kid, default)
+            if not periodic and self._unknown_refresh_at is not None \
+                    and now - self._unknown_refresh_at < self.UNKNOWN_KID_REFRESH_SECONDS:
+                return default  # an unknown kid reloaded recently; do not hammer Key Vault
+            # Claim the reload; the attempt counts whether or not it succeeds.
+            self._reloading = True
+            self._attempt_at = now
+            if kid not in self._keys:
+                self._unknown_refresh_at = now
+        fresh = None
+        try:
+            fresh = self._fetch()  # Key Vault I/O happens outside the lock
+        except Exception:  # keep trusting the keys already loaded
+            LOG.exception("run-token public key refresh failed")
+        finally:  # also on BaseException (cancellation, interrupt): never leave the claim set
+            with self._lock:
+                if fresh is not None:
+                    self._keys = fresh
+                self._reloading = False
+        with self._lock:
+            return self._keys.get(kid, default)
+
+    def __bool__(self) -> bool:
+        return bool(self._keys)
+
+
 def run_token_ttl() -> int:
     """``MCP_RUN_TOKEN_TTL_SECONDS``: default 900; must be an integer in 1..3600."""
     raw = os.environ.get(TTL_ENV)
@@ -148,9 +244,18 @@ def signer_from_env() -> TokenSigner:
     ``MCP_RUN_TOKEN_SIGNING_KEY``; neither is an error."""
     key_id = (os.environ.get(KEY_VAULT_KEY_ID_ENV) or "").strip()
     if key_id:
-        from azure.identity import DefaultAzureCredential
+        client_id = (os.environ.get("AZURE_CLIENT_ID") or "").strip()
+        if client_id:
+            from azure.identity import ManagedIdentityCredential
 
-        return KeyVaultSigner(key_id, DefaultAzureCredential())
+            credential: Any = ManagedIdentityCredential(client_id=client_id)
+        elif os.environ.get("APP_ENV") in ("pilot", "prod"):
+            raise RuntimeError("AZURE_CLIENT_ID is required to sign with Key Vault in pilot/prod")
+        else:  # dev only: a developer's own `az login`
+            from azure.identity import DefaultAzureCredential
+
+            credential = DefaultAzureCredential()
+        return KeyVaultSigner(key_id, credential)
     pem = os.environ.get(SIGNING_KEY_ENV)
     if pem and pem.strip():
         key = serialization.load_pem_private_key(pem.strip().encode("ascii"), password=None)
@@ -159,8 +264,16 @@ def signer_from_env() -> TokenSigner:
     raise RuntimeError(f"set {KEY_VAULT_KEY_ID_ENV} or {SIGNING_KEY_ENV} to sign run tokens")
 
 
-def public_keys_from_env() -> dict[str, ec.EllipticCurvePublicKey]:
-    """``MCP_RUN_TOKEN_PUBLIC_KEYS``: JSON ``{kid: public key PEM}``, at least one key."""
+def public_keys_from_env() -> Any:
+    """Key Vault public keys when ``MCP_RUN_TOKEN_KEY_VAULT_KEY`` is set (every enabled version,
+    refreshed), else ``MCP_RUN_TOKEN_PUBLIC_KEYS``: JSON ``{kid: public key PEM}``, at least
+    one key."""
+    key_url = (os.environ.get(KEY_VAULT_KEY_NAME_ENV) or "").strip()
+    if key_url:
+        from azure.identity import ManagedIdentityCredential
+
+        return KeyVaultPublicKeys(
+            key_url, ManagedIdentityCredential(client_id=os.environ["AZURE_CLIENT_ID"]))
     raw = os.environ.get(PUBLIC_KEYS_ENV)
     if not raw:
         raise RuntimeError(f"{PUBLIC_KEYS_ENV} is not set")
@@ -217,7 +330,7 @@ def _is_int(v: Any) -> bool:
 def verify(
     token: str,
     *,
-    public_keys: Mapping[str, ec.EllipticCurvePublicKey],
+    public_keys: Any,
     now: float | None = None,
 ) -> RunScope:
     if not isinstance(token, str) or token.count(".") != 2:

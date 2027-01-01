@@ -9,11 +9,13 @@ dossier section names.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
+import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from psycopg.rows import dict_row
@@ -35,6 +37,7 @@ from agents.grounding import (
 )
 from agents.tools import ToolClient, untrusted
 from api.audit import AuditLog, canonical_json
+from db.pool import pool_kwargs
 from mcp_servers.scope import load_scope
 
 GRAPH_VERSION = "3a.1"
@@ -126,7 +129,7 @@ def checkpoint_pool(url: str, *, max_size: int = 5) -> ConnectionPool:
     langgraph-checkpoint-postgres requires."""
     return ConnectionPool(
         url, min_size=1, max_size=max_size,
-        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        kwargs=pool_kwargs(autocommit=True, prepare_threshold=0, row_factory=dict_row),
         check=ConnectionPool.check_connection, open=True,
     )
 
@@ -134,10 +137,32 @@ def checkpoint_pool(url: str, *, max_size: int = 5) -> ConnectionPool:
 def make_checkpointer(conn) -> PostgresSaver:
     """``conn`` is a psycopg connection, or a pool from :func:`checkpoint_pool`; a bare
     connection must have ``autocommit=True``, ``prepare_threshold=0`` and
-    ``row_factory=dict_row`` (langgraph-checkpoint-postgres)."""
+    ``row_factory=dict_row`` (langgraph-checkpoint-postgres).
+
+    Dev creates the checkpoint tables here. In pilot/prod the runtime login has no DDL, so the
+    tables are created by the bootstrap job (``scripts.bootstrap_db``) and this only verifies
+    they are at the expected version."""
     saver = PostgresSaver(conn)
-    saver.setup()
+    if os.environ.get("APP_ENV") in ("pilot", "prod"):
+        _require_checkpoint_schema(saver)
+    else:
+        saver.setup()
     return saver
+
+
+def _require_checkpoint_schema(saver: PostgresSaver) -> None:
+    expected = len(PostgresSaver.MIGRATIONS) - 1
+    try:
+        with saver._cursor() as cur:
+            cur.execute("SELECT v FROM checkpoint_migrations ORDER BY v DESC LIMIT 1")
+            row = cur.fetchone()
+    except psycopg.errors.UndefinedTable:
+        row = None
+    if row is None or row["v"] != expected:
+        found = "missing" if row is None else f"version {row['v']}"
+        raise RuntimeError(
+            f"checkpoint tables are {found}, expected version {expected}: run the bootstrap "
+            "job (scripts.bootstrap_db) before starting the worker")
 
 
 run_input = finding_record  # the only case data sent to a model: the finding, never notes
